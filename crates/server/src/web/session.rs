@@ -200,6 +200,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_api_path_is_401_without_cookie() {
+        let (addr, state) = start().await;
+        let answer = send(addr, "GET", "/api/nope/deeper", "", "").await;
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        let key = key(&state.store).unwrap();
+        let cookie = format!("cookie: rt_session={key}\r\n");
+        let answer = send(addr, "GET", "/api/nope/deeper", &cookie, "").await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+        assert!(answer.ends_with(r#"{"error":"not found"}"#), "{answer}");
+        let ping = send(addr, "GET", "/api/ping", &cookie, "").await;
+        assert!(ping.starts_with("HTTP/1.1 200"), "{ping}");
+    }
+
+    #[tokio::test]
     async fn api_with_cookie_passes() {
         let (addr, state) = start().await;
         let key = key(&state.store).unwrap();

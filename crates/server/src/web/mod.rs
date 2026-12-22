@@ -56,9 +56,19 @@ pub fn routes(state: Arc<WebState>) -> Router {
         .with_state(state)
 }
 
-/// Every `/api/*` route but `POST /api/session` goes in here, behind the session layer.
+/// Every `/api/*` route but `POST /api/session` goes in here, behind the session layer. The
+/// catch-all keeps unknown `/api/` paths behind it too: 401 signed out, 404 signed in.
 fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
-    let routes = Router::new();
+    let routes = Router::new().route(
+        "/api/{*rest}",
+        axum::routing::any(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                [(CONTENT_TYPE, "application/json")],
+                r#"{"error":"not found"}"#,
+            )
+        }),
+    );
     #[cfg(test)]
     let routes = routes.route("/api/ping", axum::routing::any(|| async { "pong" }));
     routes.layer(from_fn_with_state(state, session::require_session))
