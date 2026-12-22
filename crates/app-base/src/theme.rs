@@ -8,8 +8,8 @@ mod schemes;
 
 pub use schemes::{
     ColorScheme, HIGH_CONTRAST, Palette, SCHEMES, Shade, active_palette as palette,
-    active_scheme as scheme, active_shade as shade, default_scheme, palettes, scheme_by_id,
-    set_active_scheme, set_active_shade, set_thread_scheme, set_thread_shade,
+    active_scheme as scheme, active_shade as shade, default_scheme, palette_css, palettes,
+    scheme_by_id, set_active_scheme, set_active_shade, set_thread_scheme, set_thread_shade,
 };
 
 const FONT_FAMILY: &str = "Google Sans Flex";
