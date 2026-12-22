@@ -10,7 +10,7 @@ const MAX_POSITION: f64 = 100_000.0;
 const MAX_DELTA: f64 = 10_000.0;
 
 /// One JSON text message from the sign-in page.
-/// `Debug` is written by hand so the `Auth` token never reaches a log.
+/// `Debug` is written by hand so neither the `Auth` token nor typed text reaches a log.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ClientMessage {
@@ -74,10 +74,22 @@ impl fmt::Debug for ClientMessage {
                 .field("event", event)
                 .field("key", key)
                 .field("code", code)
-                .field("text", text)
+                .field("text", &ByteCount(text))
                 .finish(),
-            Self::Text { text } => f.debug_struct("Text").field("text", text).finish(),
+            Self::Text { text } => f
+                .debug_struct("Text")
+                .field("text", &ByteCount(text))
+                .finish(),
         }
+    }
+}
+
+/// Typed text shown as its length only: it may be a password.
+struct ByteCount<'a>(&'a str);
+
+impl fmt::Debug for ByteCount<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
     }
 }
 
@@ -334,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_the_auth_token() {
+    fn debug_redacts_the_auth_token_and_typed_text() {
         let shown = format!(
             "{:?}",
             ClientMessage::Auth {
@@ -343,8 +355,25 @@ mod tests {
         );
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("<redacted>"));
-        let text = format!("{:?}", ClientMessage::Text { text: "abc".into() });
-        assert!(text.contains("abc"));
+        let text = format!(
+            "{:?}",
+            ClientMessage::Text {
+                text: "hunter2pass1".into()
+            }
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("text: <12 bytes>"), "{text}");
+        let key = format!(
+            "{:?}",
+            ClientMessage::Key {
+                event: KeyEvent::Down,
+                key: "Enter".into(),
+                code: "Enter".into(),
+                text: "secret".into(),
+            }
+        );
+        assert!(!key.contains("secret"), "{key}");
+        assert!(key.contains("text: <6 bytes>"), "{key}");
     }
 
     #[test]

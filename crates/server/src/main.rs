@@ -160,17 +160,16 @@ fn require_pipe(config: &browser::Config) -> Result<(), String> {
     Ok(())
 }
 
-/// What the sign-in page (step 2) needs.
+/// What the sign-in page needs.
 pub struct Runtime {
-    #[allow(dead_code)] // read by the sign-in routes of step 2
     pub browser: browser::Browser,
-    #[allow(dead_code)] // read by the sign-in routes of step 2
     pub token: String,
 }
 
-/// Routes served beside `/mcp`, behind the host check only. Empty until the sign-in page.
-fn routes(_runtime: Arc<Runtime>) -> axum::Router {
-    axum::Router::new()
+/// Routes served beside `/mcp`, behind the host check only: the sign-in page checks the token
+/// itself.
+fn routes(runtime: Arc<Runtime>) -> axum::Router {
+    signin::routes(runtime)
 }
 
 fn data_dir(arguments: &Arguments) -> Result<PathBuf, String> {
