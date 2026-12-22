@@ -203,6 +203,20 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot start the headless browser: {error}"))?;
     log::info!("headless browser running");
+    // The identity broker's PRT cookie is what lets conditional access see a registered device
+    // (ADR 0028). The broker is found on DBUS_SESSION_BUS_ADDRESS; renewals name the account
+    // only by MSAL's opaque hint, so they need the signed-in user id the sync stored.
+    #[cfg(target_os = "linux")]
+    tokio::spawn(browser::broker_sso(browser.clone(), {
+        let store = store.clone();
+        move || {
+            store
+                .meta("me_user_id")
+                .ok()
+                .flatten()
+                .filter(|id| !id.is_empty())
+        }
+    }));
     // Relaunches Chromium when it dies or hangs; sync goes on over the new pipe.
     // Every launch here is headless and writes that to the profile's mode file, which is the
     // mode `restart_hung` reads back: a relaunch stays headless.
