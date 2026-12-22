@@ -28,6 +28,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 url = "2"
 uuid = { version = "1", default-features = false, features = ["v4"] }
 
+agent-source = { path = "crates/agent-source" }
 app-base = { path = "crates/app-base" }
 app-call-model = { path = "crates/app-call-model" }
 app-state = { path = "crates/app-state" }

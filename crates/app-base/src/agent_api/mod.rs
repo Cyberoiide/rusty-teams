@@ -1,2 +1,1 @@
-pub mod extras;
-pub mod image_scale;
+pub use agent_source::{extras, image_scale};
