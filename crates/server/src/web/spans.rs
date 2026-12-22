@@ -2,7 +2,10 @@
 //! calls, so nothing here is HTML. Links keep only `http`, `https` and `mailto` targets.
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
+use store::MessageRecord;
 use teams_core::{FontSize, Span};
 
 /// Everything but the unreserved characters of RFC 3986, for one path segment.
@@ -16,26 +19,53 @@ pub fn segment(text: &str) -> String {
     utf8_percent_encode(text, SEGMENT).to_string()
 }
 
+/// Spans without their message. No image has an id here, so images are left out: a message
+/// body goes through `message_body`.
+#[allow(dead_code)]
 pub fn to_json(spans: &[Span], chat_id: &str, message_id: &str) -> Value {
-    let mut walk = Walk {
+    with_image_ids(spans, chat_id, message_id, &HashMap::new())
+}
+
+/// The body of a stored message, its images named with the ids of `teams_core::images`, the
+/// same ids `TeamsSource::message_extras` lists.
+pub fn message_body(record: &MessageRecord) -> Value {
+    let image_ids: HashMap<String, String> = teams_core::images(record)
+        .into_iter()
+        .map(|image| (image.url, image.id))
+        .collect();
+    with_image_ids(
+        &teams_core::message_spans(record),
+        &record.conversation_id,
+        &record.message_id,
+        &image_ids,
+    )
+}
+
+fn with_image_ids(
+    spans: &[Span],
+    chat_id: &str,
+    message_id: &str,
+    image_ids: &HashMap<String, String>,
+) -> Value {
+    let walk = Walk {
         base: format!(
             "/api/chats/{}/messages/{}/images/",
             segment(chat_id),
             segment(message_id)
         ),
-        image_urls: Vec::new(),
+        image_ids,
     };
     Value::Array(walk.list(spans))
 }
 
-struct Walk {
+struct Walk<'a> {
     base: String,
-    /// Distinct image URLs in body order: the position is part of the image id.
-    image_urls: Vec<String>,
+    /// Image URL to its id in `teams_core::images`.
+    image_ids: &'a HashMap<String, String>,
 }
 
-impl Walk {
-    fn list(&mut self, spans: &[Span]) -> Vec<Value> {
+impl Walk<'_> {
+    fn list(&self, spans: &[Span]) -> Vec<Value> {
         let mut out = Vec::new();
         for span in spans {
             self.push(span, &mut out);
@@ -43,11 +73,11 @@ impl Walk {
         out
     }
 
-    fn node(&mut self, tag: &str, children: &[Span]) -> Value {
+    fn node(&self, tag: &str, children: &[Span]) -> Value {
         json!({"t": tag, "c": self.list(children)})
     }
 
-    fn push(&mut self, span: &Span, out: &mut Vec<Value>) {
+    fn push(&self, span: &Span, out: &mut Vec<Value>) {
         let value = match span {
             Span::Text(text) => json!({"t": "text", "v": text}),
             Span::Bold(children) => self.node("b", children),
@@ -98,10 +128,11 @@ impl Walk {
                     .collect();
                 json!({"t": "table", "header_rows": header_rows, "rows": rows})
             }
-            Span::Image { hosted_content_url } => {
-                let id = self.image_id(hosted_content_url);
-                json!({"t": "img", "src": format!("{}{}", self.base, segment(&id))})
-            }
+            Span::Image { hosted_content_url } => match self.image_ids.get(hosted_content_url) {
+                Some(id) => json!({"t": "img", "src": format!("{}{}", self.base, segment(id))}),
+                // Without an id the image route cannot find it.
+                None => return,
+            },
             Span::CustomEmoji { name, url } => json!({"t": "emoji", "name": name, "src": url}),
             Span::Sized(size, children) => {
                 let size = match size {
@@ -119,27 +150,6 @@ impl Walk {
         };
         out.push(value);
     }
-
-    /// The id `teams_core::images` gives this picture: its position among the distinct image
-    /// URLs of the body, then an FNV-1a hash of the URL.
-    fn image_id(&mut self, url: &str) -> String {
-        let position = match self.image_urls.iter().position(|known| known == url) {
-            Some(position) => position,
-            None => {
-                self.image_urls.push(url.to_owned());
-                self.image_urls.len() - 1
-            }
-        };
-        format!("{position}-{}", url_hash(url))
-    }
-}
-
-/// The hash part of an image id, as `teams_core` writes it.
-pub fn url_hash(url: &str) -> String {
-    let hash = url.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    });
-    format!("{hash:08x}")
 }
 
 fn safe_href(url: &str) -> Option<&str> {
@@ -252,13 +262,19 @@ mod tests {
             }),
             json!({"t": "table", "header_rows": 1, "rows": [[c, []]]})
         );
-        let url = "https://example.com/hosted/1";
+        let image = [Span::Image {
+            hosted_content_url: "https://example.com/hosted/1".to_owned(),
+        }];
+        let ids = HashMap::from([(
+            "https://example.com/hosted/1".to_owned(),
+            "0-1a2b3c4d".to_owned(),
+        )]);
         assert_eq!(
-            one(Span::Image {
-                hosted_content_url: url.to_owned()
-            }),
-            json!({"t": "img", "src": format!("/api/chats/19%3Ac%40thread.v2/messages/17/images/0-{}", url_hash(url))})
+            with_image_ids(&image, "19:c@thread.v2", "17", &ids),
+            json!([{"t": "img", "src": "/api/chats/19%3Ac%40thread.v2/messages/17/images/0-1a2b3c4d"}])
         );
+        // An image without an id is left out: the route could not serve it.
+        assert_eq!(to_json(&image, "c", "m"), json!([]));
         assert_eq!(
             one(Span::CustomEmoji {
                 name: "party".to_owned(),
@@ -326,15 +342,17 @@ mod tests {
 
     #[test]
     fn image_ids_match_the_message_images() {
-        let record = store::MessageRecord {
+        let record = MessageRecord {
+            conversation_id: "c".to_owned(),
+            message_id: "m".to_owned(),
             body_html: r#"<p><img src="https://example.com/a.png"><img src="https://example.com/b.png"><img src="https://example.com/a.png"></p>"#.to_owned(),
-            ..store::MessageRecord::default()
+            ..MessageRecord::default()
         };
         let ids: Vec<String> = teams_core::images(&record)
             .into_iter()
             .map(|image| format!("/api/chats/c/messages/m/images/{}", image.id))
             .collect();
-        let json = to_json(&teams_core::message_spans(&record), "c", "m");
+        let json = message_body(&record);
         let sources: Vec<&str> = json
             .as_array()
             .unwrap()

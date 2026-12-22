@@ -353,11 +353,7 @@ fn message_json(
     let body = if record.deleted {
         json!([])
     } else {
-        spans::to_json(
-            &teams_core::message_spans(record),
-            &record.conversation_id,
-            &record.message_id,
-        )
+        spans::message_body(record)
     };
     json!({
         "id": record.message_id,
@@ -449,17 +445,7 @@ pub async fn image(
         return not_found();
     };
     let images = teams_core::images(&record);
-    // The body order can differ from the image list (a forward adds its pictures): the URL
-    // hash after the position still names the picture.
-    let found = images
-        .iter()
-        .find(|image| image.id == image_id)
-        .or_else(|| {
-            let hash = image_id.rsplit_once('-')?.1;
-            images
-                .iter()
-                .find(|image| spans::url_hash(&image.url) == hash)
-        });
+    let found = images.iter().find(|image| image.id == image_id);
     let Some(found) = found else {
         return not_found();
     };
@@ -762,6 +748,90 @@ mod tests {
         )
         .await;
         assert!(bad.starts_with("http/1.1 400"), "{bad}");
+    }
+
+    /// A forward puts its own pictures first in the image list: the body keeps their ids.
+    #[tokio::test]
+    async fn a_forward_keeps_the_image_ids_of_the_body() {
+        let store = demo_store();
+        let own = "https://demo.invalid/images/own.png";
+        let forward = json!([{
+            "content_type": "forwardedMessageReference",
+            "name": null, "url": null, "text": null, "id": "9",
+            "content": json!({
+                "originalMessageId": "9",
+                "originalMessageContent": "<p>first <img src=\"https://demo.invalid/images/forwarded.png\" alt=\"forwarded\"></p>",
+                "originalConversationId": "19:demo-atlas@thread.v2",
+                "originalSentDateTime": "2026-12-01T08:00:00.000+00:00",
+                "originalMessageSender": {"user": {"id": "demo-mara", "displayName": "Mara Lindqvist"}}
+            }).to_string()
+        }]);
+        store
+            .upsert_messages(&[MessageRecord {
+                conversation_id: "19:demo-lunch@thread.v2".to_owned(),
+                message_id: "forward-1".to_owned(),
+                sender_id: Some("demo-lea".to_owned()),
+                sender_name: Some("Lea Schneider".to_owned()),
+                created_at: Utc::now(),
+                body_html: format!(
+                    r#"<attachment id="9"></attachment><p>mine <img src="{own}" alt="own"></p>"#
+                ),
+                attachments_json: forward.to_string(),
+                reactions_json: "[]".to_owned(),
+                mentions_json: "[]".to_owned(),
+                links_json: "[]".to_owned(),
+                ..MessageRecord::default()
+            }])
+            .unwrap();
+        store
+            .put_image(
+                &store::ImageRecord {
+                    key: own.to_owned(),
+                    bytes: b"<svg/>".to_vec(),
+                    content_type: "image/svg+xml".to_owned(),
+                    fetched_at: Utc::now(),
+                },
+                1 << 20,
+            )
+            .unwrap();
+        let (addr, cookie) = start(store).await;
+        let page = get_json(
+            addr,
+            "/api/chats/19%3Ademo-lunch%40thread.v2/messages?limit=1",
+            &cookie,
+        )
+        .await;
+        let message = &page["messages"][0];
+        assert_eq!(message["id"], "forward-1");
+        let listed: Vec<(&str, &str)> = message["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|image| {
+                (
+                    image["alt"].as_str().unwrap(),
+                    image["id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(listed[0].0, "forwarded");
+        let own_id = listed[1].1;
+        assert!(own_id.starts_with("1-"), "{own_id}");
+        let src = message["spans"]
+            .to_string()
+            .split(r#""src":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(str::to_owned)
+            .unwrap();
+        assert_eq!(
+            src,
+            format!("/api/chats/19%3Ademo-lunch%40thread.v2/messages/forward-1/images/{own_id}")
+        );
+        let (status, _, body) = get(addr, &src, &cookie).await;
+        assert!(status.starts_with("http/1.1 200"), "{status}");
+        assert_eq!(body, b"<svg/>");
     }
 
     #[tokio::test]
