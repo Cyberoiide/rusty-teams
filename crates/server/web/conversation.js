@@ -178,10 +178,11 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       const pill = el(
         "button",
         reaction.mine ? "reaction mine" : "reaction",
-        el("span", "reaction-emoji", reaction.emoji),
+        el("span", "reaction-emoji", reaction.label || reaction.emoji),
         el("span", "reaction-count", String(reaction.count)),
       );
       pill.type = "button";
+      pill.disabled = !reaction.supported;
       pill.setAttribute("aria-pressed", String(reaction.mine));
       pill.addEventListener("click", () => react(message, reaction));
       line.append(pill);

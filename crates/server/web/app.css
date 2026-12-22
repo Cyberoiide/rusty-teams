@@ -832,6 +832,10 @@ a {
   background: color-mix(in srgb, var(--bubble-own), var(--accent) 35%);
 }
 
+.reaction:disabled {
+  cursor: default;
+}
+
 .reaction-emoji {
   font-size: 14px;
 }

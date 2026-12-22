@@ -430,7 +430,17 @@ fn message_json(
     let reactions: Vec<Value> = extras
         .reactions
         .iter()
-        .map(|reaction| json!({"emoji": reaction.emoji, "count": reaction.count, "mine": reaction.mine}))
+        .map(|reaction| {
+            json!({
+                "emoji": reaction.emoji,
+                // The name of an organisation's own emoji, whose `emoji` is a raw key.
+                "label": chatsvc::custom_emoji(&reaction.emoji).map(|emoji| emoji.name),
+                "count": reaction.count,
+                "mine": reaction.mine,
+                // Whether `set_reaction` takes it.
+                "supported": source.reaction_supported(&reaction.emoji),
+            })
+        })
         .collect();
     let body = if record.deleted {
         json!([])
@@ -950,7 +960,7 @@ mod tests {
         assert_eq!(first["system"], Value::Null);
         assert_eq!(
             first["reactions"],
-            json!([{"emoji": "\u{1F44D}", "count": 2, "mine": false}])
+            json!([{"emoji": "\u{1F44D}", "label": null, "count": 2, "mine": false, "supported": true}])
         );
         assert_eq!(
             first["spans"][1],
@@ -1066,6 +1076,33 @@ mod tests {
         let (status, _, body) = get(addr, &src, &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
         assert_eq!(body, b"<svg/>");
+    }
+
+    #[tokio::test]
+    async fn a_custom_emoji_reaction_has_a_label() {
+        let store = demo_store();
+        let key = "party-cat;0-demo-d1-0123456789abcdef";
+        store
+            .upsert_messages(&[MessageRecord {
+                conversation_id: "19:demo-lunch@thread.v2".to_owned(),
+                message_id: "custom-1".to_owned(),
+                created_at: Utc::now(),
+                body_html: "<p>hi</p>".to_owned(),
+                attachments_json: "[]".to_owned(),
+                reactions_json: json!([{"reaction_type": key, "user_id": "demo-lea", "user_name": "Lea Schneider"}])
+                    .to_string(),
+                mentions_json: "[]".to_owned(),
+                links_json: "[]".to_owned(),
+                ..MessageRecord::default()
+            }])
+            .unwrap();
+        let (addr, cookie) = start(store).await;
+        let path = "/api/chats/19%3Ademo-lunch%40thread.v2/messages?limit=1";
+        let page = get_json(addr, path, &cookie).await;
+        assert_eq!(
+            page["messages"][0]["reactions"],
+            json!([{"emoji": key, "label": "party-cat", "count": 1, "mine": false, "supported": false}])
+        );
     }
 
     /// A signed-in browser that never answers: what is stored must do.
