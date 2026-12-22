@@ -21,6 +21,7 @@ use store::Store;
 use tokio::sync::{OnceCell, broadcast};
 
 use crate::Engine;
+pub use session::{load_or_create_token, right_token};
 
 const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self'; font-src 'self'";
 const HTML: &str = "text/html; charset=utf-8";
@@ -47,9 +48,28 @@ pub struct WebState {
     /// Set once sync is ready.
     pub engine: OnceCell<Arc<Engine>>,
     pub source: Arc<AppSource>,
+    /// The web token. The agent's MCP token does not open the web app.
     pub token: String,
     pub changes: broadcast::Sender<Change>,
     pub signed_in: SignedIn,
+}
+
+impl WebState {
+    pub fn new(
+        store: Arc<Store>,
+        source: Arc<AppSource>,
+        token: String,
+        signed_in: SignedIn,
+    ) -> Self {
+        WebState {
+            store,
+            engine: OnceCell::new(),
+            source,
+            token,
+            changes: broadcast::channel(64).0,
+            signed_in,
+        }
+    }
 }
 
 pub fn routes(state: Arc<WebState>) -> Router {

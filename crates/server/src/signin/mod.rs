@@ -16,7 +16,6 @@ use axum::routing::get;
 use base64::Engine as _;
 use browser::{Browser, PipeConnection};
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Runtime;
@@ -72,7 +71,7 @@ pub fn pick_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
 }
 
 async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
-    if !authenticate(&mut socket, &runtime.token).await {
+    if !authenticate(&mut socket, &runtime.web_token).await {
         let close = CloseFrame {
             code: UNAUTHORIZED,
             reason: "unauthorized".into(),
@@ -103,16 +102,14 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
     }
 }
 
-/// True when the first message, within [`AUTH_TIMEOUT`], is `auth` with the server's token.
+/// True when the first message, within [`AUTH_TIMEOUT`], is `auth` with the web token.
 async fn authenticate(socket: &mut WebSocket, token: &str) -> bool {
     let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(AUTH_TIMEOUT, socket.recv()).await
     else {
         return false;
     };
     match serde_json::from_str::<ClientMessage>(text.as_str()) {
-        Ok(ClientMessage::Auth { token: presented }) => {
-            presented.as_bytes().ct_eq(token.as_bytes()).into()
-        }
+        Ok(ClientMessage::Auth { token: presented }) => crate::web::right_token(&presented, token),
         _ => false,
     }
 }
@@ -338,6 +335,9 @@ fn jpeg_width(bytes: &[u8]) -> Option<u16> {
 }
 
 #[cfg(test)]
+pub use tests::{first_answer, test_browser};
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -431,7 +431,7 @@ mod tests {
         );
     }
 
-    fn test_browser() -> browser::Browser {
+    pub fn test_browser() -> browser::Browser {
         let to_local = |path: &str| path.to_owned();
         let inputs = browser::ConfigInputs {
             windows_variables: Default::default(),
@@ -449,7 +449,7 @@ mod tests {
     async fn start_server() -> std::net::SocketAddr {
         let runtime = Arc::new(Runtime {
             browser: test_browser(),
-            token: "right".to_owned(),
+            web_token: "right".to_owned(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -460,21 +460,31 @@ mod tests {
     #[tokio::test]
     async fn ws_closes_without_auth() {
         let addr = start_server().await;
+        assert_eq!(first_answer(addr, "wrong").await, None);
+    }
+
+    /// The first message `token` gets from the page's socket; `None` when it is refused.
+    pub async fn first_answer(addr: std::net::SocketAddr, token: &str) -> Option<String> {
         let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/signin/ws"))
             .await
             .unwrap();
         client
-            .send(WsMessage::text(r#"{"type":"auth","token":"wrong"}"#))
+            .send(WsMessage::text(
+                json!({"type": "auth", "token": token}).to_string(),
+            ))
             .await
             .unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
             .await
             .expect("the server answers")
             .expect("a message")
             .unwrap();
         match first {
-            WsMessage::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 4401),
-            other => panic!("expected a 4401 close, got {other:?}"),
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 4401);
+                None
+            }
+            message => Some(message.into_text().unwrap().as_str().to_owned()),
         }
     }
 

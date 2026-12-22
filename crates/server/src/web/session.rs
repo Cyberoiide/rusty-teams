@@ -1,6 +1,6 @@
-//! The web session: one cookie per device, earned by showing the server token once. The cookie
-//! holds a random key kept in the store, so it survives a restart. Neither the token, the key
-//! nor the cookie is ever logged.
+//! The web session: one cookie per device, earned by showing the web token once. The cookie holds
+//! a random key kept in the store, so it survives a restart. Neither the token, the key nor the
+//! cookie is ever logged.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,24 +17,39 @@ use subtle::ConstantTimeEq;
 use super::WebState;
 
 const META_KEY: &str = "web_session_key";
+const META_TOKEN: &str = "web_token";
 const COOKIE_NAME: &str = "rt_session";
 
-/// Keeps two first requests from each making a key.
+/// Keeps two first requests from each making a secret.
 static CREATE: Mutex<()> = Mutex::new(());
 
 /// The session key: made on first use, then read from the store meta.
 pub fn key(store: &Store) -> Result<String, store::Error> {
+    secret(store, META_KEY)
+}
+
+/// The token of the pages for people, `/` and `/signin`. The MCP token does not open them: an
+/// agent held to `--read-only` could send through them.
+pub fn load_or_create_token(store: &Store) -> Result<String, store::Error> {
+    secret(store, META_TOKEN)
+}
+
+pub fn right_token(presented: &str, token: &str) -> bool {
+    presented.as_bytes().ct_eq(token.as_bytes()).into()
+}
+
+fn secret(store: &Store, name: &str) -> Result<String, store::Error> {
     let _guard = CREATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(key) = store.meta(META_KEY)? {
-        return Ok(key);
+    if let Some(secret) = store.meta(name)? {
+        return Ok(secret);
     }
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
-    let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    store.set_meta(META_KEY, &key)?;
-    Ok(key)
+    let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    store.set_meta(name, &secret)?;
+    Ok(secret)
 }
 
 #[derive(Deserialize)]
@@ -42,12 +57,22 @@ struct SignIn {
     token: String,
 }
 
-/// `POST /api/session`: the right server token earns the cookie.
+/// The 401 the page answers with the token form. Any other 401 comes from a proxy in front.
+fn sign_in_first() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(CONTENT_TYPE, "application/json")],
+        r#"{"error":"sign in"}"#,
+    )
+        .into_response()
+}
+
+/// `POST /api/session`: the right web token earns the cookie.
 pub async fn sign_in(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> Response {
     let right = serde_json::from_slice::<SignIn>(&body)
-        .is_ok_and(|sign_in| bool::from(sign_in.token.as_bytes().ct_eq(state.token.as_bytes())));
+        .is_ok_and(|sign_in| right_token(&sign_in.token, &state.token));
     if !right {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return sign_in_first();
     }
     match key(&state.store) {
         Ok(key) => (
@@ -89,12 +114,7 @@ pub async fn require_session(
         .filter_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
         .any(|presented| bool::from(presented.as_bytes().ct_eq(key.as_bytes())));
     if !signed_in {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(CONTENT_TYPE, "application/json")],
-            r#"{"error":"sign in"}"#,
-        )
-            .into_response();
+        return sign_in_first();
     }
     let writes = matches!(
         *request.method(),
@@ -118,20 +138,17 @@ mod tests {
 
     use agent_source::AppSource;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::{OnceCell, broadcast};
 
     use super::*;
     use crate::web::routes;
 
     fn state_on(store: Arc<Store>) -> Arc<WebState> {
-        Arc::new(WebState {
-            store: store.clone(),
-            engine: OnceCell::new(),
-            source: Arc::new(AppSource::new(store)),
-            token: "secret".to_owned(),
-            changes: broadcast::channel(4).0,
-            signed_in: Arc::new(|| Box::pin(async { false })),
-        })
+        Arc::new(WebState::new(
+            store.clone(),
+            Arc::new(AppSource::new(store)),
+            "secret".to_owned(),
+            Arc::new(|| Box::pin(async { false })),
+        ))
     }
 
     async fn start() -> (SocketAddr, Arc<WebState>) {
@@ -182,6 +199,7 @@ mod tests {
         for body in [r#"{"token":"nope"}"#, r#"{"token":""}"#, "not json"] {
             let answer = send(addr, "POST", "/api/session", JSON, body).await;
             assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+            assert!(answer.ends_with(r#"{"error":"sign in"}"#), "{answer}");
             assert!(
                 !answer.to_ascii_lowercase().contains("set-cookie"),
                 "{answer}"
@@ -243,5 +261,15 @@ mod tests {
         let first = key(&state_on(store.clone()).store).unwrap();
         let second = key(&state_on(store).store).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_web_token_is_its_own_and_survives_restart() {
+        let store = Store::open_in_memory().unwrap();
+        let token = load_or_create_token(&store).unwrap();
+        assert_eq!(token.len(), 64);
+        assert_eq!(token, load_or_create_token(&store).unwrap());
+        assert_ne!(token, key(&store).unwrap());
+        assert_ne!(token, mcp::load_or_create_token(&store).unwrap());
     }
 }

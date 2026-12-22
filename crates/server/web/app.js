@@ -27,7 +27,7 @@ function tokenForm() {
   input.name = "token";
   input.autocomplete = "current-password";
   input.required = true;
-  const label = el("label", null, el("span", null, "Server token"), input);
+  const label = el("label", null, el("span", null, "Web token"), input);
   const button = el("button", null, "Connect");
   button.type = "submit";
   const message = el("p", "token-problem", "");
