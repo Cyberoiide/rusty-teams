@@ -324,7 +324,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         ServerOptions {
             addr: arguments.listen,
             allowed_hosts: arguments.allowed_hosts,
-            routes: routes(runtime, web),
+            routes: routes(runtime, web.clone()),
         },
         token,
     )
@@ -336,7 +336,15 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         arguments.read_only
     );
 
-    let connect = tokio::spawn(connect(browser.clone(), session, store, source, hub, ui_rx));
+    let connect = tokio::spawn(connect(
+        browser.clone(),
+        session,
+        store,
+        source,
+        hub,
+        ui_rx,
+        web,
+    ));
     shutdown_signal().await;
     log::info!("stopping");
     // A send cut off here was already answered sent; writes not yet taken stay pending in the
@@ -359,6 +367,7 @@ async fn connect(
     source: Arc<AppSource>,
     hub: Arc<AgentHub>,
     ui_rx: tokio::sync::mpsc::UnboundedReceiver<mcp::UiEvent>,
+    web: Arc<web::WebState>,
 ) {
     let mut announced = false;
     while !browser.teams_sign_in_ready().await {
@@ -378,7 +387,9 @@ async fn connect(
     let ready_at = chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis())
         .unwrap_or_default();
     source.set_engine(engine.clone());
-    tokio::spawn(sync::run(engine.clone(), session));
+    // From here the web app can write; before, its writes answer 503.
+    let _ = web.engine.set(engine.clone());
+    tokio::spawn(sync::run(engine.clone(), session, web.changes.clone()));
     deliver::run(engine, store, hub, ui_rx, ready_at).await;
 }
 

@@ -2,6 +2,7 @@
 //! session. Everything is embedded, nothing is read from disk.
 
 mod api;
+mod live;
 mod session;
 mod spans;
 
@@ -15,7 +16,7 @@ use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use store::Store;
 use tokio::sync::{OnceCell, broadcast};
 
@@ -32,7 +33,6 @@ const SVG: &str = "image/svg+xml";
 pub type SignedIn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 /// Something changed: the chat that did, or `None` when the chat list did.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Change {
     pub chat: Option<String>,
@@ -64,7 +64,16 @@ fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
     let routes = Router::new()
         .route("/api/status", get(api::status))
         .route("/api/sidebar", get(api::sidebar))
-        .route("/api/chats/{id}/messages", get(api::messages))
+        .route(
+            "/api/chats/{id}/messages",
+            get(api::messages).post(api::send_message),
+        )
+        .route("/api/chats/{id}/read", post(api::mark_read))
+        .route(
+            "/api/chats/{id}/messages/{mid}/reactions/{emoji}",
+            put(api::set_reaction).delete(api::unset_reaction),
+        )
+        .route("/api/live", get(live::live))
         .route(
             "/api/chats/{id}/messages/{mid}/images/{image_id}",
             get(api::image),

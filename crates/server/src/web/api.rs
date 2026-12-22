@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use agent_source::message_html::send_html;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode, Uri};
@@ -11,12 +13,13 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mcp::{SourceError, TeamsSource};
 use percent_encoding::percent_decode_str;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use store::{ChatRecord, FolderRecord, MessageRecord, Store};
-use teams_core::ChatSection;
+use teams_core::{ChatSection, Draft, MessageExtras};
 
-use super::WebState;
 use super::spans::{self, segment};
+use super::{Change, WebState};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
@@ -29,6 +32,7 @@ const OTHER_CHATS: &str = "Other chats";
 const MUTED: &str = "Muted";
 const OTHERS_ID: &str = "others";
 const MUTED_ID: &str = "muted_chats";
+const MAX_TEXT_CHARS: usize = 28_000;
 const DELETED: &str = "Message deleted";
 const UNKNOWN_USER: &str = "Unknown user";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
@@ -462,6 +466,124 @@ fn cached(store: &Store, key: &str) -> Response {
         Ok(Some(image)) => picture(image.bytes, &image.content_type),
         Ok(None) => not_found(),
         Err(problem) => failed(problem),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewMessage {
+    text: String,
+}
+
+fn not_signed_in() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, "teams not signed in")
+}
+
+/// A failed write: the log line carries the error class only, never message text.
+fn write_failed(what: &str, problem: &teams_core::Error) -> Response {
+    log::warn!("web {what} failed: {}", crate::loggable(problem));
+    error(StatusCode::BAD_GATEWAY, "teams")
+}
+
+/// Tells open pages. Nobody listening is normal, so the result is dropped.
+fn changed(state: &WebState, chat: Option<&str>) {
+    let _ = state.changes.send(Change {
+        chat: chat.map(str::to_owned),
+    });
+}
+
+/// `POST /api/chats/{id}/messages` `{"text"}`: sent as the agent's direct writes are, with no
+/// review and not through the agent hub.
+pub async fn send_message(
+    State(state): State<Arc<WebState>>,
+    Path(chat_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Ok(NewMessage { text }) = serde_json::from_slice(&body) else {
+        return error(StatusCode::BAD_REQUEST, "text");
+    };
+    if text.trim().is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+        return error(StatusCode::BAD_REQUEST, "text");
+    }
+    let Some(engine) = state.engine.get() else {
+        return not_signed_in();
+    };
+    let html = send_html(&Draft::from_markdown(text.trim()).to_html());
+    match engine
+        .send_message_with_extras(&chat_id, &html, None, &[], &MessageExtras::default())
+        .await
+    {
+        Ok(sent) => {
+            changed(&state, Some(&chat_id));
+            changed(&state, None);
+            (
+                StatusCode::CREATED,
+                [(CONTENT_TYPE, "application/json")],
+                json!({"id": sent.message_id}).to_string(),
+            )
+                .into_response()
+        }
+        Err(problem) => write_failed("send", &problem),
+    }
+}
+
+/// `POST /api/chats/{id}/read`
+pub async fn mark_read(
+    State(state): State<Arc<WebState>>,
+    Path(chat_id): Path<String>,
+) -> Response {
+    let Some(engine) = state.engine.get() else {
+        return not_signed_in();
+    };
+    match engine.mark_read(&chat_id).await {
+        Ok(()) => {
+            changed(&state, None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(problem) => write_failed("mark read", &problem),
+    }
+}
+
+/// `PUT /api/chats/{id}/messages/{mid}/reactions/{emoji}`
+pub async fn set_reaction(
+    State(state): State<Arc<WebState>>,
+    Path((chat_id, message_id, emoji)): Path<(String, String, String)>,
+) -> Response {
+    react(&state, &chat_id, &message_id, &emoji, true).await
+}
+
+/// `DELETE /api/chats/{id}/messages/{mid}/reactions/{emoji}`
+pub async fn unset_reaction(
+    State(state): State<Arc<WebState>>,
+    Path((chat_id, message_id, emoji)): Path<(String, String, String)>,
+) -> Response {
+    react(&state, &chat_id, &message_id, &emoji, false).await
+}
+
+async fn react(
+    state: &WebState,
+    chat_id: &str,
+    message_id: &str,
+    emoji: &str,
+    on: bool,
+) -> Response {
+    if !state.source.reaction_supported(emoji) {
+        return error(StatusCode::BAD_REQUEST, "reaction");
+    }
+    let Some(engine) = state.engine.get() else {
+        return not_signed_in();
+    };
+    let value = crate::deliver::reaction_value(emoji);
+    let done = if on {
+        engine.set_reaction(chat_id, message_id, &value).await
+    } else {
+        engine.unset_reaction(chat_id, message_id, &value).await
+    };
+    match done {
+        Ok(()) => {
+            changed(state, Some(chat_id));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(problem) => write_failed("reaction", &problem),
     }
 }
 
@@ -905,6 +1027,83 @@ mod tests {
         ] {
             let (status, _, _) = get(addr, path, &cookie).await;
             assert!(status.starts_with("http/1.1 404"), "{path}: {status}");
+        }
+    }
+
+    /// The status line and body of a write with a JSON body.
+    async fn write(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        body: &str,
+    ) -> (String, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{cookie}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+        (
+            head.lines().next().unwrap_or_default().to_owned(),
+            body.to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn send_before_sign_in_is_503() {
+        let (addr, cookie) = start(demo_store()).await;
+        let (status, body) = write(
+            addr,
+            "POST",
+            "/api/chats/demo-1/messages",
+            &cookie,
+            r#"{"text":"hi"}"#,
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+        assert_eq!(body, r#"{"error":"teams not signed in"}"#);
+        let (status, _) = write(addr, "POST", "/api/chats/demo-1/read", &cookie, "{}").await;
+        assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+        let thumbs = "/api/chats/demo-1/messages/1/reactions/%F0%9F%91%8D";
+        for method in ["PUT", "DELETE"] {
+            let (status, _) = write(addr, method, thumbs, &cookie, "").await;
+            assert!(status.starts_with("HTTP/1.1 503"), "{method}: {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_or_huge_text_is_400() {
+        let (addr, cookie) = start(demo_store()).await;
+        let huge = format!(r#"{{"text":"{}"}}"#, "a".repeat(MAX_TEXT_CHARS + 1));
+        for body in [
+            r#"{"text":""}"#,
+            r#"{"text":"  \n"}"#,
+            "{}",
+            "nope",
+            huge.as_str(),
+        ] {
+            let (status, _) =
+                write(addr, "POST", "/api/chats/demo-1/messages", &cookie, body).await;
+            assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+        }
+        // The limit itself is fine: it only fails later, for lack of Teams.
+        let limit = format!(r#"{{"text":"{}"}}"#, "é".repeat(MAX_TEXT_CHARS));
+        let (status, _) = write(addr, "POST", "/api/chats/demo-1/messages", &cookie, &limit).await;
+        assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn unsupported_reaction_is_400() {
+        let (addr, cookie) = start(demo_store()).await;
+        for method in ["PUT", "DELETE"] {
+            let path = "/api/chats/demo-1/messages/1/reactions/not%20an%20emoji";
+            let (status, _) = write(addr, method, path, &cookie, "").await;
+            assert!(status.starts_with("HTTP/1.1 400"), "{method}: {status}");
         }
     }
 }
