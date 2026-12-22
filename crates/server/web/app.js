@@ -10,6 +10,8 @@ const LIST_DEBOUNCE_MS = 300;
 const STATUS_POLL_MS = 30000;
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 30000;
+// The visible part this much shorter than the layout viewport means the keyboard is open.
+const KEYBOARD_MIN_PX = 120;
 
 let shell = null;
 
@@ -106,7 +108,7 @@ function createShell(status) {
   let listLoading = false;
   let listAgain = false;
 
-  const sidebar = createSidebar();
+  const sidebar = createSidebar(status.me);
   const composer = createComposer({
     async send(chatId, text) {
       try {
@@ -215,6 +217,8 @@ function createShell(status) {
 
   function route() {
     const id = routeId();
+    // The phone layout shows the list or the chat, never both (app.css, max-width 699px).
+    root.classList.toggle("chat-open", id !== null);
     sidebar.select(id);
     conversation.open(id);
   }
@@ -223,14 +227,13 @@ function createShell(status) {
     if (document.visibilityState === "visible") conversation.visible();
   }
 
-  show(
-    el(
-      "div",
-      "shell",
-      titleBar(status.me),
-      el("div", "islands", el("div", "list-group", rail(), sidebar.element), conversation.element),
-    ),
+  const root = el(
+    "div",
+    "shell",
+    titleBar(status.me),
+    el("div", "islands", el("div", "list-group", rail(), sidebar.element), conversation.element),
   );
+  show(root);
   signedIn(status.teams_signed_in);
   window.addEventListener("hashchange", route);
   document.addEventListener("visibilitychange", visible);
@@ -262,4 +265,24 @@ async function load() {
   }
 }
 
+// iOS keeps the layout viewport when the keyboard opens and pans over it. The phone layout sizes
+// the page to the visible part (--view-height, --view-top in app.css), so the composer stays
+// above the keyboard; the timeline's ResizeObserver then keeps the newest message in view.
+function followViewport() {
+  const view = window.visualViewport;
+  if (!view) return;
+  const root = document.documentElement;
+  const fit = () => {
+    // Pinch zoom also shrinks the visual viewport: leave the page as it is then.
+    if (Math.abs(view.scale - 1) > 0.01) return;
+    root.style.setProperty("--view-height", `${view.height}px`);
+    root.style.setProperty("--view-top", `${view.offsetTop}px`);
+    root.classList.toggle("keyboard", root.clientHeight - view.height > KEYBOARD_MIN_PX);
+  };
+  view.addEventListener("resize", fit);
+  view.addEventListener("scroll", fit);
+  fit();
+}
+
+followViewport();
 load();

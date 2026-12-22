@@ -1,11 +1,12 @@
 // The message box (crates/app/src/views/composer.rs): "Type a message", the send button.
-// Enter sends, Shift+Enter starts a new line. Drafts stay per chat while the page is open.
+// Enter sends, Shift+Enter starts a new line; on a touch screen, which has no Shift+Enter, Return
+// starts a new line and the send button sends. Drafts stay per chat while the page is open.
 import { el, icon } from "./dom.js";
 
 const MAX_CHARS = 28000;
 const LINE_HEIGHT = 20;
 const MAX_ROWS = 8;
-const PADDING_Y = 6;
+const TOUCH = window.matchMedia("(pointer: coarse)");
 
 export function createComposer({ send }) {
   const drafts = new Map();
@@ -35,7 +36,8 @@ export function createComposer({ send }) {
 
   function fit() {
     input.style.height = "auto";
-    const max = LINE_HEIGHT * MAX_ROWS + 2 * PADDING_Y;
+    // The padding is 6 on a desktop and 10 in the phone layout (app.css).
+    const max = LINE_HEIGHT * MAX_ROWS + 2 * parseFloat(getComputedStyle(input).paddingTop || "0");
     input.style.height = `${Math.min(input.scrollHeight, max)}px`;
     input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
     button.classList.toggle("ready", canSend());
@@ -74,11 +76,13 @@ export function createComposer({ send }) {
     fit();
   });
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !TOUCH.matches) {
       event.preventDefault();
       submit();
     }
   });
+  // The box keeps focus, so a phone keyboard stays open after a send.
+  button.addEventListener("mousedown", (event) => event.preventDefault());
   button.addEventListener("click", () => submit());
 
   return {

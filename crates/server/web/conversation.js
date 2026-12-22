@@ -2,7 +2,7 @@
 // "Chat" tab, the message timeline, the composer.
 import { api } from "./api.js";
 import { chatAvatar, face } from "./avatar.js";
-import { el } from "./dom.js";
+import { el, icon } from "./dom.js";
 import { renderSpans } from "./spans.js";
 import { clock, dayLabel, sameDay } from "./time.js";
 
@@ -60,8 +60,9 @@ function sizeImages(body, message) {
   for (const image of body.querySelectorAll("img.inline-image")) {
     const found = images.find((entry) => image.src.endsWith(`/${encode(entry.id)}`));
     const [width, height] = fitImage(found && found.width, found && found.height);
+    // Width and ratio, not height: a narrow phone bubble shrinks the picture, it does not crop it.
     image.style.width = `${width}px`;
-    image.style.height = `${height}px`;
+    image.style.aspectRatio = `${width} / ${height}`;
     if (found && found.alt) image.alt = found.alt;
   }
 }
@@ -109,7 +110,12 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     const tab = el("button", "tab active", "Chat");
     tab.type = "button";
     tab.setAttribute("aria-current", "page");
+    // Shown only in the phone layout, where the list and the chat take turns on the screen.
+    const back = el("a", "back-link", icon("arrow_back", 24));
+    back.href = "#/";
+    back.setAttribute("aria-label", "Back to chats");
     header.replaceChildren(
+      back,
       chat ? chatAvatar(chat, HEADER_AVATAR_SIZE) : face(null, title, HEADER_AVATAR_SIZE),
       el("div", "title-column", el("div", "conv-title", title)),
       el("nav", "tabs", tab),
@@ -299,7 +305,13 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
         draw();
         toBottom();
         markRead();
-        if (timeline.scrollTop < OLDER_THRESHOLD) loadOlder();
+        // A first page that does not fill the view cannot scroll, so no scroll event asks for
+        // older messages: ask until it overflows, the chat has no more, or a load adds nothing.
+        while (current === generation && more && timeline.scrollTop < OLDER_THRESHOLD) {
+          const count = messages.length;
+          await loadOlder();
+          if (messages.length === count) break;
+        }
       } catch (error) {
         if (current !== generation) return;
         runway.replaceChildren(el("div", "timeline-problem", "Could not load the messages."));

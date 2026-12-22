@@ -29,6 +29,7 @@ const CSS: &str = "text/css; charset=utf-8";
 const FONT: &str = "font/ttf";
 const SVG: &str = "image/svg+xml";
 const PNG: &str = "image/png";
+const MANIFEST: &str = "application/manifest+json";
 
 /// Whether Teams is signed in. A future because the real check asks the browser.
 pub type SignedIn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -126,6 +127,7 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../../../app/assets/icon/teams-fast-256.png"),
             PNG,
         ),
+        "/manifest.webmanifest" => (include_bytes!("../../web/manifest.webmanifest"), MANIFEST),
         "/app.css" => (include_bytes!("../../web/app.css"), CSS),
         "/theme.css" => (include_bytes!("../../web/theme.css"), CSS),
         "/fonts/GoogleSansFlex-Regular.ttf" => (
@@ -231,6 +233,32 @@ mod tests {
         let symbol = head(addr, "/symbols/send.svg").await;
         assert!(symbol.contains("content-type: image/svg+xml"), "{symbol}");
         assert!(head(addr, "/nope.js").await.starts_with("http/1.1 404"));
+    }
+
+    /// The home screen app: served as a manifest, its colors the dark `--background`, its icon
+    /// a file the server has.
+    #[tokio::test]
+    async fn serves_the_manifest() {
+        let addr = start().await;
+        let answer = head(addr, "/manifest.webmanifest").await;
+        assert!(answer.starts_with("http/1.1 200"), "{answer}");
+        assert!(
+            answer.contains("content-type: application/manifest+json"),
+            "{answer}"
+        );
+        let (body, _) = asset("/manifest.webmanifest").unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let theme = include_str!("../../web/theme.css");
+        let background = theme
+            .split("--background: ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap();
+        assert_eq!(manifest["theme_color"], background);
+        assert_eq!(manifest["background_color"], background);
+        assert_eq!(manifest["display"], "standalone");
+        let icon = manifest["icons"][0]["src"].as_str().unwrap();
+        assert_eq!(asset(icon).map(|(_, kind)| kind), Some(PNG));
     }
 
     #[test]

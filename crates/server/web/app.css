@@ -28,6 +28,8 @@
 
 html {
   color-scheme: dark light;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 * {
@@ -241,6 +243,12 @@ a {
   align-items: center;
   gap: 6px;
   padding: 0 12px 0 16px;
+}
+
+/* The own avatar in the list header and the back arrow are for the phone layout only. */
+.page-header .own-avatar,
+.back-link {
+  display: none;
 }
 
 .page-title {
@@ -1127,5 +1135,144 @@ sub {
 
   .title-search {
     display: none;
+  }
+}
+
+/* Phone, below 700: one pane at a time, full screen, no title bar and no rail. #/ shows the
+   list, #/chat/<id> the chat with a back arrow (.shell.chat-open, set by app.js). The page
+   follows the visible viewport (--view-height, --view-top from app.js), so the composer stays
+   above the iOS keyboard. Tap targets are at least 44 high, the composer text 16 px so iOS
+   does not zoom into it. */
+@media (max-width: 699px) {
+  #app {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: var(--view-top, 0px);
+    height: var(--view-height, 100dvh);
+    background: var(--surface);
+  }
+
+  /* The keyboard covers the home indicator: no inset under the composer then. */
+  .keyboard #app {
+    padding-bottom: 0;
+  }
+
+  .title-bar {
+    display: none;
+  }
+
+  .islands {
+    gap: 0;
+    padding: 0;
+  }
+
+  .island {
+    border-radius: 0;
+  }
+
+  .list-group,
+  .sidebar {
+    width: 100%;
+  }
+
+  .shell.chat-open .list-group,
+  .shell:not(.chat-open) .conversation {
+    display: none;
+  }
+
+  .page-header {
+    height: 56px;
+    gap: 10px;
+    padding: 0 16px 0 12px;
+  }
+
+  .page-header .own-avatar {
+    display: flex;
+  }
+
+  .page-title {
+    font-size: 18px;
+  }
+
+  .filter-bar {
+    padding-bottom: 6px;
+  }
+
+  .filter-pill {
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 16px;
+    font-size: 13px;
+  }
+
+  .section-header {
+    height: 44px;
+  }
+
+  .chat-row {
+    height: 60px;
+  }
+
+  .conv-header {
+    height: 56px;
+    gap: 8px;
+    padding: 0 16px 0 4px;
+  }
+
+  .back-link {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    color: var(--foreground);
+  }
+
+  .title-column {
+    flex: 1;
+    max-width: none;
+  }
+
+  .tabs {
+    display: none;
+  }
+
+  .msg-row {
+    padding: 0 12px;
+  }
+
+  .reaction {
+    height: 28px;
+    line-height: 28px;
+  }
+
+  /* A wide table scrolls inside its bubble, never the page sideways. */
+  .table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .composer {
+    padding: 0 8px 8px;
+  }
+
+  .composer-row {
+    padding: 4px;
+  }
+
+  .composer-input {
+    height: 40px;
+    padding: 10px;
+    font-size: 16px;
+  }
+
+  .composer-send {
+    width: 40px;
+    height: 40px;
+    margin-left: 4px;
   }
 }

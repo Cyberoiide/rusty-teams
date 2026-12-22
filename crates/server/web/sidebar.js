@@ -1,11 +1,12 @@
 // The chat list island (crates/app/src/views/sidebar.rs): "Chat" header, Unread / Chats filter
 // pills, collapsible sections, one row per chat.
-import { chatAvatar } from "./avatar.js";
+import { chatAvatar, face } from "./avatar.js";
 import { chatHref, el, icon } from "./dom.js";
 import { listTime } from "./time.js";
 
 const COLLAPSED_KEY = "rt.collapsed-sections";
 const AVATAR_SIZE = 36;
+const OWN_AVATAR_SIZE = 32;
 const FILTERS = [
   ["unread", "Unread", (chat) => chat.unread],
   ["chats", "Chats", (chat) => (chat.kind || "").toLowerCase() !== "meeting"],
@@ -50,7 +51,8 @@ function row(chat, selected) {
   return node;
 }
 
-export function createSidebar() {
+// `me` is the signed-in user; the phone layout shows them in the header, where the title bar was.
+export function createSidebar(me) {
   const collapsed = loadCollapsed();
   let filter = null;
   let last = { sections: [], openId: null };
@@ -62,7 +64,12 @@ export function createSidebar() {
   const element = el(
     "aside",
     "island sidebar",
-    el("div", "page-header", el("h1", "page-title", "Chat")),
+    el(
+      "div",
+      "page-header",
+      me ? el("span", "own-avatar", face(me.id, me.name, OWN_AVATAR_SIZE)) : null,
+      el("h1", "page-title", "Chat"),
+    ),
     el("div", "filter-bar", pills),
     notice,
     list,

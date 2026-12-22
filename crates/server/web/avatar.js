@@ -9,7 +9,7 @@ const PAIR_RATIO = 24 / 36;
 const PAIR_RING = 2;
 const ICON_RATIO = 0.5;
 
-// User ids the server has no photo for, so the page does not ask again.
+// User ids the server answered 404 for, so the page does not ask again.
 const missing = new Set();
 
 export function paletteIndex(key) {
@@ -44,8 +44,11 @@ function photo(node, src, onMissing) {
   image.decoding = "async";
   image.addEventListener("load", () => image.classList.add("ready"));
   image.addEventListener("error", () => {
-    onMissing();
     image.remove();
+    // A dropped connection on a phone is not a missing photo: only a 404 is remembered.
+    fetch(src, { method: "HEAD", credentials: "same-origin" })
+      .then((response) => response.status === 404 && onMissing())
+      .catch(() => {});
   });
   image.src = src;
   node.append(image);
