@@ -511,6 +511,49 @@ async fn rejects_missing_token_bad_host_and_serves_healthz() {
 }
 
 #[tokio::test]
+async fn binds_given_address_and_still_needs_token() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let hub = AgentHub::new(store.clone(), AgentPolicy::default(), ui);
+    let server = mcp::start_with(
+        hub,
+        Arc::new(FakeSource { store }),
+        mcp::ServerOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: vec!["teams.example.test".to_owned()],
+            routes: axum::Router::new().route("/extra", axum::routing::get(|| async { "extra" })),
+        },
+        TOKEN.to_owned(),
+    )
+    .await
+    .unwrap();
+    let addr = server.addr;
+    assert_eq!(raw_status(addr, "teams.example.test", None).await, 401);
+    let authorized = raw_status(addr, "teams.example.test", Some("Bearer test-token")).await;
+    assert!(authorized != 401 && authorized != 403, "{authorized}");
+    assert_eq!(
+        raw_status(addr, "evil.test", Some("Bearer test-token")).await,
+        403
+    );
+    let extra = |host: &'static str| {
+        let url = format!("http://{addr}/extra");
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(extra("teams.example.test").await, 200);
+    assert_eq!(extra("evil.test").await, 403);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn lists_only_allowed_conversations() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
