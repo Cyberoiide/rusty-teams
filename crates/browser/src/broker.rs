@@ -23,6 +23,37 @@ const ABSENT_ERRORS: [&str; 2] = [
     "org.freedesktop.DBus.Error.NameHasNoOwner",
 ];
 
+/// The uid this process has inside the user namespace of the process whose root the session bus
+/// address goes through, when it is a `unix:path=/proc/<pid>/root/...` address.
+fn container_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+    let pid = bus_pid(&address)?;
+    let uid_map = std::fs::read_to_string(format!("/proc/{pid}/uid_map")).ok()?;
+    mapped_uid(&uid_map, std::fs::metadata("/proc/self").ok()?.uid())
+}
+
+fn bus_pid(address: &str) -> Option<u32> {
+    let rest = address.strip_prefix("unix:path=/proc/")?;
+    let (pid, path) = rest.split_once('/')?;
+    path.starts_with("root/").then(|| pid.parse().ok())?
+}
+
+/// `uid` as `/proc/<pid>/uid_map` maps it: lines of `inside outside count`.
+fn mapped_uid(uid_map: &str, uid: u32) -> Option<u32> {
+    uid_map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (inside, outside, count) = (
+            fields.next()?.ok()?,
+            fields.next()?.ok()?,
+            fields.next()?.ok()?,
+        );
+        (outside..outside.saturating_add(count))
+            .contains(&uid)
+            .then(|| inside + (uid - outside))
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
     /// libdbus's default reply timeout, which also bounds the bus starting an activatable broker.
@@ -83,9 +114,22 @@ pub(crate) struct Broker {
 
 impl Broker {
     pub async fn on_session_bus() -> Result<Broker, String> {
-        let connection = zbus::Connection::session()
-            .await
-            .map_err(|error| error.to_string())?;
+        let connection = match zbus::Connection::session().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                // A rootless Intune container's bus, reached at /proc/<pid>/root, knows this
+                // process by the uid it maps to in the container, and EXTERNAL must claim that one.
+                let Some(uid) = container_uid() else {
+                    return Err(error.to_string());
+                };
+                zbus::connection::Builder::session()
+                    .and_then(|builder| Ok(builder.user_id(uid)))
+                    .map_err(|error| error.to_string())?
+                    .build()
+                    .await
+                    .map_err(|error| error.to_string())?
+            }
+        };
         Ok(Broker::over(connection, Timeouts::default()))
     }
 
@@ -378,6 +422,26 @@ mod tests {
     use super::*;
 
     use super::fake::{Answer, start};
+
+    #[test]
+    fn maps_the_uid_into_a_container_namespace() {
+        let rootless = "         0       1002          1\n         1     231072      65536\n";
+        assert_eq!(mapped_uid(rootless, 1002), Some(0));
+        assert_eq!(mapped_uid(rootless, 231074), Some(3));
+        assert_eq!(mapped_uid(rootless, 1000), None);
+        assert_eq!(mapped_uid("garbage\n", 1002), None);
+    }
+
+    #[test]
+    fn reads_the_pid_of_a_bus_behind_a_process_root() {
+        assert_eq!(
+            bus_pid("unix:path=/proc/826/root/run/user/0/bus"),
+            Some(826)
+        );
+        assert_eq!(bus_pid("unix:path=/run/user/1002/bus"), None);
+        assert_eq!(bus_pid("unix:path=/proc/self/root/run/bus"), None);
+        assert_eq!(bus_pid("unix:path=/proc/826/cwd/bus"), None);
+    }
 
     const QUICK: Timeouts = Timeouts {
         accounts: Duration::from_millis(300),
