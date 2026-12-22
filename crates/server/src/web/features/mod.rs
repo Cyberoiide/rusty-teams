@@ -15,6 +15,7 @@ pub mod message_content;
 pub mod settings_more;
 pub mod signin_embed;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use axum::Router;
@@ -98,39 +99,79 @@ pub fn demo(state: &Arc<WebState>) -> store::Result<()> {
     FEATURES.iter().try_for_each(|feature| feature.demo(state))
 }
 
-pub fn start(state: &Arc<WebState>) {
-    for feature in FEATURES {
-        feature.start(state);
+/// Runs `hook` of each feature. One that panics is logged and skipped: the hooks run inside sync and
+/// the message pages, which must go on for the other features. Its own panic message goes to the
+/// log as Rust prints it, so a hook never panics with message text in it.
+fn each(features: &[&dyn Feature], hook: &str, mut run: impl FnMut(&dyn Feature)) {
+    for (index, feature) in features.iter().enumerate() {
+        if catch_unwind(AssertUnwindSafe(|| run(*feature))).is_err() {
+            log::error!("web feature {index} panicked in {hook}");
+        }
     }
+}
+
+pub fn start(state: &Arc<WebState>) {
+    each(&FEATURES, "start", |feature| feature.start(state));
 }
 
 pub fn realtime(state: &Arc<WebState>, event: &RealtimeEvent) {
-    for feature in FEATURES {
-        feature.realtime(state, event);
-    }
+    each(&FEATURES, "realtime", |feature| {
+        feature.realtime(state, event)
+    });
 }
 
 pub fn core_event(state: &Arc<WebState>, event: &CoreEvent) {
-    for feature in FEATURES {
-        feature.core_event(state, event);
-    }
+    each(&FEATURES, "core_event", |feature| {
+        feature.core_event(state, event)
+    });
 }
 
 pub fn arrived(state: &Arc<WebState>, chat: &str, message_id: &str, is_new: bool) {
-    for feature in FEATURES {
-        feature.arrived(state, chat, message_id, is_new);
-    }
+    each(&FEATURES, "arrived", |feature| {
+        feature.arrived(state, chat, message_id, is_new)
+    });
 }
 
 pub fn decorate(state: &Arc<WebState>, record: &MessageRecord, message: &mut Map<String, Value>) {
-    for feature in FEATURES {
-        feature.decorate(state, record, message);
-    }
+    each(&FEATURES, "decorate", |feature| {
+        feature.decorate(state, record, message)
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::web::testing::{get_json, start_demo};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::web::testing::{get_json, start_demo, state_on};
+
+    struct Broken;
+    impl Feature for Broken {
+        fn arrived(&self, _: &Arc<WebState>, _: &str, _: &str, _: bool) {
+            panic!("broken feature");
+        }
+    }
+
+    #[derive(Default)]
+    struct Counting(Mutex<u32>);
+    impl Feature for Counting {
+        fn arrived(&self, _: &Arc<WebState>, _: &str, _: &str, _: bool) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    #[test]
+    fn a_feature_that_panics_stops_no_other() {
+        let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+        let counting = Counting::default();
+        let features: [&dyn Feature; 3] = [&Broken, &counting, &Broken];
+        for _ in 0..2 {
+            each(&features, "arrived", |feature| {
+                feature.arrived(&state, "c", "m", true)
+            });
+        }
+        assert_eq!(*counting.0.lock().unwrap(), 2);
+    }
 
     /// The demo hooks of all features together, and no route that clashes with another.
     #[tokio::test]
