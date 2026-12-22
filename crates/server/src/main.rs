@@ -13,18 +13,12 @@ use std::time::Duration;
 use agent_source::AppSource;
 use clap::{Parser, Subcommand};
 use mcp::{Access, AgentHub, AgentPolicy, ServerOptions, TeamsSource};
-use session::{App, Scope, Session, SessionConfig, jwt_claim_names};
+use session::{Session, SessionConfig};
 use store::Store;
 
 pub type Engine = teams_core::SyncEngine<graph::Graph>;
 
 const SIGN_IN_POLL: Duration = Duration::from_secs(5);
-/// Logged once after sign-in, to learn whether Teams' tab grants mail (names only, never a token).
-const PROBED_SCOPES: [&str; 3] = [
-    "https://graph.microsoft.com/Mail.Read",
-    "https://graph.microsoft.com/Mail.ReadWrite",
-    "https://outlook.office.com/Mail.Read",
-];
 
 /// Rusty Teams without a window: an MCP server over a headless Chromium signed in to Teams.
 #[derive(Debug, Parser)]
@@ -381,7 +375,6 @@ async fn connect(
         tokio::time::sleep(SIGN_IN_POLL).await;
     }
     log::info!("Teams signed in");
-    log_granted_scopes(&session).await;
     let engine = Arc::new(
         Engine::new(graph::Graph::new(session.clone()), store.clone())
             .with_folder_source(Arc::new(teams_core::ChatsvcFolderSource::new(&session))),
@@ -394,22 +387,6 @@ async fn connect(
     let _ = web.engine.set(engine.clone());
     tokio::spawn(sync::run(engine.clone(), session, web.changes.clone()));
     deliver::run(engine, store, hub, ui_rx, ready_at).await;
-}
-
-async fn log_granted_scopes(session: &Session) {
-    for scope in PROBED_SCOPES {
-        let Some((resource, name)) = scope.rsplit_once('/') else {
-            continue;
-        };
-        let requested = Scope::new(resource.to_owned(), name.to_owned());
-        match session.access_token(App::Teams, &requested, false).await {
-            Ok(token) => match jwt_claim_names(&token) {
-                Ok((aud, scp)) => log::info!("scope {scope}: aud={aud} scp={scp}"),
-                Err(error) => log::info!("scope {scope}: refused: unreadable token: {error}"),
-            },
-            Err(error) => log::info!("scope {scope}: refused: {}", loggable_session(&error)),
-        }
-    }
 }
 
 #[cfg(not(unix))]
