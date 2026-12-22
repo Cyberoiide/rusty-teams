@@ -40,6 +40,9 @@ const DELETED: &str = "Message deleted";
 const UNKNOWN_USER: &str = "Unknown user";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
 const PICTURE_CSP: &str = "default-src 'none'";
+/// A GIF past the limits of `agent_source::image_scale` is scaled to a still frame instead.
+const MAX_GIF_BYTES: usize = 3_750_000;
+const MAX_GIF_EDGE: u32 = 16_384;
 
 fn json(value: Value) -> Response {
     ([(CONTENT_TYPE, "application/json")], value.to_string()).into_response()
@@ -528,12 +531,28 @@ pub async fn image(
     let Some(found) = found else {
         return not_found();
     };
+    if let Some(gif) = stored_gif(&state, found.key()) {
+        return gif;
+    }
     match state.source.image(&record, &found.id, edge).await {
-        Ok(image) => picture(image.bytes, &image.mime_type),
+        // The first request is the one that stores it.
+        Ok(image) => stored_gif(&state, found.key())
+            .unwrap_or_else(|| picture(image.bytes, &image.mime_type)),
         // Not connected (demo mode, or before sync starts): only what the store already holds.
         Err(SourceError::NotConnected) => cached(store, found.key()),
         Err(_) => error(StatusCode::BAD_GATEWAY, "image"),
     }
+}
+
+/// The stored bytes of a GIF as they are: scaling keeps only the first frame.
+fn stored_gif(state: &WebState, key: &str) -> Option<Response> {
+    let bytes = state.store.image(key).ok().flatten()?.bytes;
+    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+    if !is_gif || bytes.len() > MAX_GIF_BYTES {
+        return None;
+    }
+    let (width, height) = state.source.image_dimensions(&bytes)?;
+    (width.max(height) <= MAX_GIF_EDGE).then(|| picture(bytes, "image/gif"))
 }
 
 fn cached(store: &Store, key: &str) -> Response {
@@ -1047,6 +1066,84 @@ mod tests {
         let (status, _, body) = get(addr, &src, &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
         assert_eq!(body, b"<svg/>");
+    }
+
+    /// A signed-in browser that never answers: what is stored must do.
+    struct SilentBrowser;
+
+    impl ::session::Transport for SilentBrowser {
+        fn check(&self) -> ::session::BoxFuture<'_, ::session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open(
+            &self,
+            _: ::session::App,
+            _: bool,
+        ) -> ::session::BoxFuture<'_, ::session::Result<Option<::session::OpenedTab>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn wake(&self, _: ::session::App) -> ::session::BoxFuture<'_, ::session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn diagnose(&self) -> ::session::BoxFuture<'_, ::session::Result<::session::Diagnosis>> {
+            Box::pin(async { Ok(::session::Diagnosis::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gif_keeps_its_frames() {
+        let store = Arc::new(demo_store());
+        let state = state_on(store.clone());
+        let transport = Arc::new(SilentBrowser);
+        let session =
+            ::session::Session::with_transport(transport, ::session::SessionConfig::default())
+                .await
+                .unwrap();
+        let engine = crate::Engine::new(graph::Graph::new(session), store.clone());
+        assert!(state.source.set_engine(Arc::new(engine)));
+        // Two 1 x 1 frames, red then blue.
+        let frame = |color: [u8; 3]| {
+            let mut bytes = b"\x21\xf9\x04\x00\x0a\x00\x00\x00".to_vec();
+            bytes.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x80");
+            bytes.extend(color);
+            bytes.extend(b"\x00\x00\x00\x02\x02\x44\x01\x00");
+            bytes
+        };
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        gif.extend(frame([255, 0, 0]));
+        gif.extend(frame([0, 0, 255]));
+        gif.push(b';');
+        let mut too_big = gif.clone();
+        too_big.resize(MAX_GIF_BYTES + 1, 0);
+        let (addr, cookie) = serve(state).await;
+        let page = get_json(addr, &format!("/api/chats/{RELEASE}/messages"), &cookie).await;
+        let message = &page["messages"][2];
+        let (chat, id) = ("19:demo-release@thread.v2", message["id"].as_str().unwrap());
+        let record = store.messages_by_id(chat, &[id.to_owned()]).unwrap();
+        let key = teams_core::images(&record[id])[0].key().to_owned();
+        let image = message["images"][0]["id"].as_str().unwrap();
+        let src = format!(
+            "/api/chats/{RELEASE}/messages/{}/images/{image}",
+            segment(id)
+        );
+        for (bytes, kind) in [(gif, "image/gif"), (too_big, "image/jpeg")] {
+            let stored = store::ImageRecord {
+                key: key.clone(),
+                bytes: bytes.clone(),
+                // Teams does not always say what it is.
+                content_type: String::new(),
+                fetched_at: Utc::now(),
+            };
+            store.put_image(&stored, 1 << 30).unwrap();
+            let (status, head, body) = get(addr, &src, &cookie).await;
+            assert!(status.starts_with("http/1.1 200"), "{status}");
+            assert!(head.contains(&format!("content-type: {kind}")), "{head}");
+            assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+            assert_eq!(body == bytes, kind == "image/gif");
+        }
     }
 
     #[tokio::test]
