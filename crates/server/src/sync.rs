@@ -285,7 +285,13 @@ async fn apply<R: Remote>(engine: &SyncEngine<R>, changes: &broadcast::Sender<Ch
         message_id,
         arrived,
     } = news;
-    let fetched = if arrived {
+    // A change of a message never fetched is read as an arrival: stored alone, it would hide that
+    // ones before it are missing.
+    let stored = engine
+        .store()
+        .messages_by_id(&conversation_id, std::slice::from_ref(&message_id))
+        .is_ok_and(|found| !found.is_empty());
+    let fetched = if arrived || !stored {
         match engine.fetch_newer(&conversation_id).await {
             Ok(_) => engine
                 .fetch_until_cached(&conversation_id, &message_id, &ARRIVAL_RETRY_DELAYS)
@@ -343,7 +349,7 @@ mod tests {
     use teams_core::{Error, SyncConfig};
 
     use super::*;
-    use crate::web::fake::{CHAT, Fake, chat_engine, message};
+    use crate::web::fake::{CHAT, Fake, chat_engine, message, numbered};
 
     fn event(kind: EventKind, conversation_id: Option<&str>) -> MessageEvent {
         MessageEvent {
@@ -397,6 +403,31 @@ mod tests {
         apply(&engine, &changes, step(false)).await;
         assert!(body().contains("after"));
         assert_eq!(heard.try_recv().unwrap(), Change::Chat(CHAT.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn an_update_of_a_missed_message_brings_the_ones_before_it() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(1));
+        let engine = chat_engine(&fake, SyncConfig::default()).await;
+        engine.fetch_newer(CHAT).await.unwrap();
+        // Two arrivals were missed, then the second one got a reaction or an edit.
+        fake.set_chat_messages(numbered(3));
+        let (changes, _heard) = broadcast::channel(4);
+        let update = News {
+            conversation_id: CHAT.to_owned(),
+            message_id: "m0003".to_owned(),
+            arrived: false,
+        };
+        apply(&engine, &changes, update).await;
+        let stored: Vec<String> = engine
+            .store()
+            .messages(CHAT, None, 5)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.message_id)
+            .collect();
+        assert_eq!(stored, ["m0001", "m0002", "m0003"]);
     }
 
     #[tokio::test]

@@ -92,13 +92,17 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   // The time the chat list had at the last sync, so one unknown time asks once.
   let listedAt = null;
 
+  function tryAgain(onClick) {
+    const button = el("button", "notice-action", "Try again");
+    button.type = "button";
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
   const header = el("header", "conv-header");
   const runway = el("div", "runway");
   const timeline = el("div", "timeline", runway);
-  const retry = el("button", "notice-action", "Try again");
-  retry.type = "button";
-  retry.addEventListener("click", () => sync());
-  const notice = el("div", "chat-notice", "Could not check Teams for new messages. ", retry);
+  const notice = el("div", "chat-notice", "Could not check Teams for new messages. ", tryAgain(() => sync()));
   notice.setAttribute("role", "status");
   notice.hidden = true;
   const element = el(
@@ -238,7 +242,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
 
   async function markRead() {
     const newest = messages[messages.length - 1];
-    if (!complete || !newest || newest.id === lastRead || document.visibilityState !== "visible") return;
+    // `/read` marks everything the server has, so not while some of it is not shown.
+    if (!complete || !newest || behindList() || newest.id === lastRead || document.visibilityState !== "visible") return;
     lastRead = newest.id;
     const id = chatId;
     try {
@@ -327,11 +332,14 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   }
 
   // The chat list knows a newer message than the timeline shows: it was missed on the way.
-  function syncIfMissed() {
+  function behindList() {
     const chat = chatId === null ? null : chatRow(chatId);
     const newest = messages[messages.length - 1];
-    if (!chat || !chat.at || !newest || syncing > 0 || refreshing || chat.at === listedAt) return;
-    if (new Date(chat.at) - new Date(newest.at) > LIST_SLACK_MS) sync();
+    return Boolean(chat && chat.at && newest) && new Date(chat.at) - new Date(newest.at) > LIST_SLACK_MS;
+  }
+
+  function syncIfMissed() {
+    if (syncing === 0 && !refreshing && behindList() && chatRow(chatId).at !== listedAt) sync();
   }
 
   // Has the server read what it lacks from Teams, then shows it and marks the chat read.
@@ -398,7 +406,12 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
         }
       } catch (error) {
         if (current !== generation) return;
-        runway.replaceChildren(el("div", "timeline-problem", "Could not load the messages."));
+        const again = tryAgain(() => {
+          // `open` does nothing for the chat already open.
+          chatId = null;
+          this.open(id);
+        });
+        runway.replaceChildren(el("div", "timeline-problem", "Could not load the messages. ", again));
         onError(error);
       }
     },

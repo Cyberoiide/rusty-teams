@@ -12,7 +12,8 @@ const KEPT_KEY = "rt.drafts";
 const NOT_SENT = "Not sent. Try again.";
 const SIGNED_OUT = "Not sent: Teams is not signed in.";
 const MAYBE_SENT = "This may have been sent. Check the chat before sending again. ";
-const MAYBE_CODE = "maybe sent";
+// The server's error codes that say the message went nowhere (web/api.rs, send_message).
+const NOT_SENT_CODES = new Set(["not sent", "teams not signed in", "text", "id"]);
 
 function loadKept() {
   try {
@@ -50,12 +51,10 @@ function putBack(id, text) {
   setDraft(id, typed ? `${text}\n${typed}` : text);
 }
 
-// True only when the server or the proxy says that the message went nowhere. No answer, or an
-// answer of a proxy that lost the server, leaves it open.
+// True only when the server or the proxy says that the message went nowhere. No answer, or one
+// with no code known to mean that, leaves it open.
 function neverLeft(error) {
-  if (error.name === "AuthError" || error.name === "LoginExpired") return true;
-  if (typeof error.code === "string") return error.code !== MAYBE_CODE;
-  return error.status >= 400 && error.status < 500 && error.status !== 408;
+  return error.name === "AuthError" || error.name === "LoginExpired" || NOT_SENT_CODES.has(error.code);
 }
 
 // `onUnsure` is told of a chat that may or may not have got a message.
