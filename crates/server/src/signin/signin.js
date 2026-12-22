@@ -20,7 +20,6 @@ const screen = document.getElementById('screen');
 screen.style.maxWidth = '100%';
 let socket = null;
 
-screen.style.maxWidth = '100%';
 tokenField.value = sessionStorage.getItem(TOKEN_KEY) || '';
 
 function connect() {
