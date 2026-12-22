@@ -90,7 +90,9 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   // The server had no Teams to ask: ask again when it has news.
   let offline = false;
   // The time the chat list had at the last sync, so one unknown time asks once.
-  let listedAt = null;
+  let listedAt = "";
+  // The latest of those times whose sync worked.
+  let syncedAt = "";
   // The row drawn for each message id, with the key of what it shows.
   let rows = new Map();
 
@@ -259,9 +261,14 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
 
   async function markRead() {
     const newest = messages[messages.length - 1];
-    // `/read` marks everything the server has, so not while some of it is not shown.
-    if (!complete || !newest || behindList() || newest.id === lastRead || document.visibilityState !== "visible") return;
-    lastRead = newest.id;
+    if (!complete || !newest || document.visibilityState !== "visible") return;
+    const ahead = behindList() ? chatRow(chatId).at : null;
+    // `/read` marks everything the server has, so not while some of it is not shown. After a sync
+    // that knew the list's time, that time is of something the page never shows.
+    if (ahead !== null && ahead > syncedAt) return;
+    const upTo = ahead ?? newest.id;
+    if (upTo === lastRead) return;
+    lastRead = upTo;
     const id = chatId;
     try {
       await api("POST", `/api/chats/${encode(id)}/read`);
@@ -362,14 +369,15 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   async function sync() {
     if (chatId === null) return;
     const current = generation;
-    const row = chatRow(chatId);
-    listedAt = row ? row.at : null;
+    const listed = chatRow(chatId)?.at || "";
+    listedAt = listed;
     complete = false;
     syncing += 1;
     try {
       const answer = await api("POST", `/api/chats/${encode(chatId)}/sync`);
       if (current !== generation) return;
       complete = answer.synced;
+      if (answer.synced && listed > syncedAt) syncedAt = listed;
       offline = !answer.synced;
       notice.hidden = true;
     } catch (error) {
@@ -398,7 +406,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       more = false;
       lastRead = null;
       complete = false;
-      listedAt = null;
+      listedAt = "";
+      syncedAt = "";
       rows.clear();
       notice.hidden = true;
       element.classList.toggle("empty", id === null);
