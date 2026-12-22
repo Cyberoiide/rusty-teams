@@ -2,9 +2,16 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt;
+
+const MAX_TEXT_BYTES: usize = 4096;
+const MAX_KEY_BYTES: usize = 64;
+const MAX_POSITION: f64 = 100_000.0;
+const MAX_DELTA: f64 = 10_000.0;
 
 /// One JSON text message from the sign-in page.
-#[derive(Debug, Deserialize)]
+/// `Debug` is written by hand so the `Auth` token never reaches a log.
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ClientMessage {
     Auth {
@@ -32,6 +39,46 @@ pub enum ClientMessage {
     Text {
         text: String,
     },
+}
+
+impl fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth { .. } => f
+                .debug_struct("Auth")
+                .field("token", &"<redacted>")
+                .finish(),
+            Self::Mouse {
+                event,
+                x,
+                y,
+                button,
+                dx,
+                dy,
+            } => f
+                .debug_struct("Mouse")
+                .field("event", event)
+                .field("x", x)
+                .field("y", y)
+                .field("button", button)
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::Key {
+                event,
+                key,
+                code,
+                text,
+            } => f
+                .debug_struct("Key")
+                .field("event", event)
+                .field("key", key)
+                .field("code", code)
+                .field("text", text)
+                .finish(),
+            Self::Text { text } => f.debug_struct("Text").field("text", text).finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -69,7 +116,8 @@ pub enum KeyEvent {
     Up,
 }
 
-/// The CDP command for a page message, or `None` when it needs none (`Auth`).
+/// The CDP command for a page message, or `None` when it needs none (`Auth`)
+/// or the message is out of bounds (non-finite numbers, oversized text or key names).
 /// `scale` is `css_width / image_width`, from the frame's `metadata.deviceWidth`.
 pub fn cdp_command(message: &ClientMessage, scale: f64) -> Option<(&'static str, Value)> {
     match message {
@@ -82,7 +130,26 @@ pub fn cdp_command(message: &ClientMessage, scale: f64) -> Option<(&'static str,
             dx,
             dy,
         } => {
+            if !(scale.is_finite() && scale > 0.0) {
+                return None;
+            }
+            if ![x, y, dx, dy].iter().all(|value| value.is_finite()) {
+                return None;
+            }
             let (x, y) = (x * scale, y * scale);
+            if !(x.is_finite() && y.is_finite()) {
+                return None;
+            }
+            let (x, y) = (x.clamp(0.0, MAX_POSITION), y.clamp(0.0, MAX_POSITION));
+            let (dx, dy) = (
+                dx.clamp(-MAX_DELTA, MAX_DELTA),
+                dy.clamp(-MAX_DELTA, MAX_DELTA),
+            );
+            // A press or release without a button would do nothing in the page.
+            let button = match button {
+                MouseButton::None => MouseButton::Left,
+                other => *other,
+            };
             let params = match event {
                 MouseEvent::Down => {
                     json!({"type": "mousePressed", "x": x, "y": y, "button": button.name(), "clickCount": 1})
@@ -103,6 +170,12 @@ pub fn cdp_command(message: &ClientMessage, scale: f64) -> Option<(&'static str,
             code,
             text,
         } => {
+            if text.len() > MAX_TEXT_BYTES
+                || key.len() > MAX_KEY_BYTES
+                || code.len() > MAX_KEY_BYTES
+            {
+                return None;
+            }
             let down = matches!(event, KeyEvent::Down);
             let mut params =
                 json!({"type": if down { "keyDown" } else { "keyUp" }, "key": key, "code": code});
@@ -114,6 +187,7 @@ pub fn cdp_command(message: &ClientMessage, scale: f64) -> Option<(&'static str,
             }
             Some(("Input.dispatchKeyEvent", params))
         }
+        ClientMessage::Text { text } if text.len() > MAX_TEXT_BYTES => None,
         ClientMessage::Text { text } => Some(("Input.insertText", json!({"text": text}))),
     }
 }
@@ -257,5 +331,95 @@ mod tests {
             cdp_command(&parse(r#"{"type":"auth","token":"t"}"#), 1.0),
             None
         );
+    }
+
+    #[test]
+    fn debug_redacts_the_auth_token() {
+        let shown = format!(
+            "{:?}",
+            ClientMessage::Auth {
+                token: "secret".into()
+            }
+        );
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("<redacted>"));
+        let text = format!("{:?}", ClientMessage::Text { text: "abc".into() });
+        assert!(text.contains("abc"));
+    }
+
+    #[test]
+    fn overflowing_or_bad_scale_gives_none() {
+        let huge = parse(r#"{"type":"mouse","event":"move","x":1e308,"y":1}"#);
+        assert_eq!(cdp_command(&huge, 2.0), None);
+        let plain = parse(r#"{"type":"mouse","event":"move","x":1,"y":1}"#);
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(cdp_command(&plain, scale), None, "{scale}");
+        }
+    }
+
+    #[test]
+    fn non_finite_input_gives_none() {
+        let message = ClientMessage::Mouse {
+            event: MouseEvent::Wheel,
+            x: 1.0,
+            y: 1.0,
+            button: MouseButton::None,
+            dx: f64::NAN,
+            dy: 0.0,
+        };
+        assert_eq!(cdp_command(&message, 1.0), None);
+    }
+
+    #[test]
+    fn oversized_text_and_key_names_give_none() {
+        let long = "a".repeat(5000);
+        let text = ClientMessage::Text { text: long.clone() };
+        assert_eq!(cdp_command(&text, 1.0), None);
+        let key_text = ClientMessage::Key {
+            event: KeyEvent::Down,
+            key: "a".into(),
+            code: "KeyA".into(),
+            text: long,
+        };
+        assert_eq!(cdp_command(&key_text, 1.0), None);
+        let key = ClientMessage::Key {
+            event: KeyEvent::Down,
+            key: "k".repeat(65),
+            code: String::new(),
+            text: String::new(),
+        };
+        assert_eq!(cdp_command(&key, 1.0), None);
+        let code = ClientMessage::Key {
+            event: KeyEvent::Up,
+            key: "a".into(),
+            code: "c".repeat(65),
+            text: String::new(),
+        };
+        assert_eq!(cdp_command(&code, 1.0), None);
+    }
+
+    #[test]
+    fn position_and_delta_are_clamped() {
+        let message =
+            parse(r#"{"type":"mouse","event":"wheel","x":-5,"y":90000,"dx":-99999,"dy":99999}"#);
+        assert_eq!(
+            cdp_command(&message, 2.0),
+            Some((
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseWheel","x":0.0,"y":100000.0,"deltaX":-10000.0,"deltaY":10000.0})
+            ))
+        );
+    }
+
+    #[test]
+    fn press_and_release_without_button_use_left() {
+        for (event, kind) in [("down", "mousePressed"), ("up", "mouseReleased")] {
+            let message = parse(&format!(
+                r#"{{"type":"mouse","event":"{event}","x":1,"y":1}}"#
+            ));
+            let (_, params) = cdp_command(&message, 1.0).unwrap();
+            assert_eq!(params["type"], kind);
+            assert_eq!(params["button"], "left");
+        }
     }
 }
