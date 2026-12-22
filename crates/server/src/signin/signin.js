@@ -16,6 +16,8 @@ const form = document.getElementById('token-form');
 const tokenField = document.getElementById('token');
 const statusLine = document.getElementById('status');
 const screen = document.getElementById('screen');
+// Fits a phone; `point` maps clicks from the displayed size. The CSP refuses inline styles.
+screen.style.maxWidth = '100%';
 let socket = null;
 
 screen.style.maxWidth = '100%';
@@ -39,7 +41,6 @@ function connect() {
     const message = JSON.parse(event.data);
     if (message.type === 'status') {
       statusLine.textContent = message.signed_in ? 'Signed in' : 'Sign in below';
-      if (message.signed_in) screen.removeAttribute('src');
     } else if (message.type === 'frame') {
       screen.src = 'data:image/jpeg;base64,' + message.data;
     }
