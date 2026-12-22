@@ -785,10 +785,21 @@ impl<R: Remote> SyncEngine<R> {
         message_id: &str,
         reaction_type: &str,
     ) -> Result<()> {
-        let target = self.message_target(conversation_id, message_id)?;
-        self.remote.set_reaction(&target, reaction_type).await?;
+        self.post_reaction(conversation_id, message_id, reaction_type)
+            .await?;
         self.refresh_message(conversation_id, message_id).await?;
         Ok(())
+    }
+
+    /// `set_reaction` without reading the message back, so an error is about the reaction itself.
+    pub async fn post_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        reaction_type: &str,
+    ) -> Result<()> {
+        let target = self.message_target(conversation_id, message_id)?;
+        self.remote.set_reaction(&target, reaction_type).await
     }
 
     pub async fn unset_reaction(

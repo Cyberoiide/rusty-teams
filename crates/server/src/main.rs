@@ -313,8 +313,9 @@ async fn run(arguments: Arguments) -> Result<(), String> {
             })
         },
     ));
-    // Up before sign-in, so the sign-in page is reachable. Reads answer NotConnected until then;
-    // writes and reactions are taken, and those still waiting at sign-in are answered stale, unsent.
+    // Up before sign-in, so the sign-in page is reachable. Until then reads answer what the cache
+    // has, and what only Teams knows (images, the calendar, transcripts) answers NotConnected.
+    // Writes and reactions are taken; those still waiting at sign-in are answered stale, unsent.
     let handle = mcp::start_with(
         hub.clone(),
         source.clone() as Arc<dyn TeamsSource>,
