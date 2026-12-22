@@ -1,0 +1,233 @@
+//! The web session: one cookie per device, earned by showing the server token once. The cookie
+//! holds a random key kept in the store, so it survives a restart. Neither the token, the key
+//! nor the cookie is ever logged.
+
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use rand::RngCore;
+use serde::Deserialize;
+use store::Store;
+use subtle::ConstantTimeEq;
+
+use super::WebState;
+
+const META_KEY: &str = "web_session_key";
+const COOKIE_NAME: &str = "rt_session";
+
+/// Keeps two first requests from each making a key.
+static CREATE: Mutex<()> = Mutex::new(());
+
+/// The session key: made on first use, then read from the store meta.
+pub fn key(store: &Store) -> Result<String, store::Error> {
+    let _guard = CREATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(key) = store.meta(META_KEY)? {
+        return Ok(key);
+    }
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    store.set_meta(META_KEY, &key)?;
+    Ok(key)
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    token: String,
+}
+
+/// `POST /api/session`: the right server token earns the cookie.
+pub async fn sign_in(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> Response {
+    let right = serde_json::from_slice::<SignIn>(&body)
+        .is_ok_and(|sign_in| bool::from(sign_in.token.as_bytes().ct_eq(state.token.as_bytes())));
+    if !right {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match key(&state.store) {
+        Ok(key) => (
+            StatusCode::NO_CONTENT,
+            [(
+                SET_COOKIE,
+                format!(
+                    "{COOKIE_NAME}={key}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=31536000"
+                ),
+            )],
+        )
+            .into_response(),
+        Err(error) => {
+            log::error!("web session key: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The layer for every `/api/*` route except `POST /api/session`.
+pub async fn require_session(
+    State(state): State<Arc<WebState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let key = match key(&state.store) {
+        Ok(key) => key,
+        Err(error) => {
+            log::error!("web session key: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let signed_in = request
+        .headers()
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
+        .any(|presented| bool::from(presented.as_bytes().ct_eq(key.as_bytes())));
+    if !signed_in {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(CONTENT_TYPE, "application/json")],
+            r#"{"error":"sign in"}"#,
+        )
+            .into_response();
+    }
+    let writes = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::DELETE
+    );
+    let json = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"));
+    if writes && !json {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use agent_source::AppSource;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{OnceCell, broadcast};
+
+    use super::*;
+    use crate::web::routes;
+
+    fn state_on(store: Arc<Store>) -> Arc<WebState> {
+        Arc::new(WebState {
+            store: store.clone(),
+            engine: OnceCell::new(),
+            source: Arc::new(AppSource::new(store)),
+            token: "secret".to_owned(),
+            changes: broadcast::channel(4).0,
+            signed_in: Arc::new(|| Box::pin(async { false })),
+        })
+    }
+
+    async fn start() -> (SocketAddr, Arc<WebState>) {
+        let state = state_on(Arc::new(Store::open_in_memory().unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (addr, state)
+    }
+
+    /// The whole answer: status line, headers and body.
+    async fn send(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    const JSON: &str = "content-type: application/json\r\n";
+
+    #[tokio::test]
+    async fn right_token_sets_the_cookie() {
+        let (addr, state) = start().await;
+        let answer = send(addr, "POST", "/api/session", JSON, r#"{"token":"secret"}"#).await;
+        let key = key(&state.store).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        let cookie = format!(
+            "set-cookie: rt_session={key}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=31536000\r\n"
+        );
+        assert!(
+            answer
+                .to_ascii_lowercase()
+                .contains(&cookie.to_ascii_lowercase()),
+            "{answer}"
+        );
+        assert_eq!(key.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn wrong_token_is_401_and_sets_nothing() {
+        let (addr, _) = start().await;
+        for body in [r#"{"token":"nope"}"#, r#"{"token":""}"#, "not json"] {
+            let answer = send(addr, "POST", "/api/session", JSON, body).await;
+            assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+            assert!(
+                !answer.to_ascii_lowercase().contains("set-cookie"),
+                "{answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_without_cookie_is_401() {
+        let (addr, _) = start().await;
+        let answer = send(addr, "GET", "/api/ping", "", "").await;
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        assert!(answer.ends_with(r#"{"error":"sign in"}"#), "{answer}");
+        let wrong = send(addr, "GET", "/api/ping", "cookie: rt_session=abc\r\n", "").await;
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+    }
+
+    #[tokio::test]
+    async fn api_with_cookie_passes() {
+        let (addr, state) = start().await;
+        let key = key(&state.store).unwrap();
+        let cookie = format!("cookie: other=1; rt_session={key}\r\n");
+        let answer = send(addr, "GET", "/api/ping", &cookie, "").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn post_without_json_type_is_415() {
+        let (addr, state) = start().await;
+        let key = key(&state.store).unwrap();
+        let cookie = format!("cookie: rt_session={key}\r\n");
+        let plain = format!("{cookie}content-type: text/plain\r\n");
+        for method in ["POST", "PUT", "DELETE"] {
+            let answer = send(addr, method, "/api/ping", &plain, "x").await;
+            assert!(answer.starts_with("HTTP/1.1 415"), "{answer}");
+        }
+        let json = format!("{cookie}{JSON}");
+        let answer = send(addr, "POST", "/api/ping", &json, "{}").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    #[test]
+    fn key_survives_restart() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let first = key(&state_on(store.clone()).store).unwrap();
+        let second = key(&state_on(store).store).unwrap();
+        assert_eq!(first, second);
+    }
+}

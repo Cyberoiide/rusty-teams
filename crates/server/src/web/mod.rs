@@ -1,6 +1,8 @@
 //! The web app: static files for Rusty Teams in a browser. Everything is embedded, nothing is
 //! read from disk. Later tasks add the authenticated JSON API next to these routes.
 
+mod session;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,7 +11,9 @@ use agent_source::AppSource;
 use axum::Router;
 use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{Method, StatusCode, Uri};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use store::Store;
 use tokio::sync::{OnceCell, broadcast};
 
@@ -45,7 +49,19 @@ pub struct WebState {
 }
 
 pub fn routes(state: Arc<WebState>) -> Router {
-    Router::new().fallback(files).with_state(state)
+    Router::new()
+        .route("/api/session", post(session::sign_in))
+        .merge(api(state.clone()))
+        .fallback(files)
+        .with_state(state)
+}
+
+/// Every `/api/*` route but `POST /api/session` goes in here, behind the session layer.
+fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
+    let routes = Router::new();
+    #[cfg(test)]
+    let routes = routes.route("/api/ping", axum::routing::any(|| async { "pong" }));
+    routes.layer(from_fn_with_state(state, session::require_session))
 }
 
 async fn files(method: Method, uri: Uri) -> Response {
@@ -67,6 +83,7 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     let found: (&'static [u8], &'static str) = match path {
         "/" | "/index.html" => (include_bytes!("../../web/index.html"), HTML),
         "/app.js" => (include_bytes!("../../web/app.js"), JS),
+        "/api.js" => (include_bytes!("../../web/api.js"), JS),
         "/app.css" => (include_bytes!("../../web/app.css"), CSS),
         "/theme.css" => (include_bytes!("../../web/theme.css"), CSS),
         "/fonts/GoogleSansFlex-Regular.ttf" => (
