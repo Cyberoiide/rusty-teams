@@ -385,7 +385,12 @@ async fn connect(
     source.set_engine(engine.clone());
     // From here the web app can write; before, its writes answer 503.
     let _ = web.engine.set(engine.clone());
-    tokio::spawn(sync::run(engine.clone(), session, web.changes.clone()));
+    tokio::spawn(sync::run(
+        engine.clone(),
+        session,
+        web.changes.clone(),
+        hub.clone(),
+    ));
     deliver::run(engine, store, hub, ui_rx, ready_at).await;
 }
 
