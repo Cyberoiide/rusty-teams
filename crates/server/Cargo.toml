@@ -14,6 +14,7 @@ agent-source.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 browser.workspace = true
 chatsvc.workspace = true
+chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 directories.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
@@ -26,5 +27,4 @@ teams-core.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
-chrono.workspace = true
 serde_json.workspace = true

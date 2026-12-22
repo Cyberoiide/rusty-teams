@@ -228,7 +228,8 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         browser: browser.clone(),
         token: token.clone(),
     });
-    // Up before sign-in, so the sign-in page is reachable; tools answer NotConnected until then.
+    // Up before sign-in, so the sign-in page is reachable. Reads answer NotConnected until then;
+    // writes and reactions are taken, and those still waiting at sign-in are answered stale, unsent.
     let handle = mcp::start_with(
         hub.clone(),
         source.clone() as Arc<dyn TeamsSource>,
@@ -250,7 +251,8 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let connect = tokio::spawn(connect(browser.clone(), session, store, source, hub, ui_rx));
     shutdown_signal().await;
     log::info!("stopping");
-    // A send cut off here stays pending in the store; it is not re-sent on the next start.
+    // A send cut off here was already answered sent; writes not yet taken stay pending in the
+    // store. Neither is sent on the next start.
     connect.abort();
     handle.shutdown().await;
     // Before the browser stops, or the watchdog would start it again.
@@ -284,9 +286,12 @@ async fn connect(
         graph::Graph::new(session.clone()),
         store.clone(),
     ));
+    // Whole milliseconds, as the hub stamps `created_at`: a write made just after is not stale.
+    let ready_at = chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis())
+        .unwrap_or_default();
     source.set_engine(engine.clone());
     tokio::spawn(sync::run(engine.clone(), session));
-    deliver::run(engine, store, hub, ui_rx).await;
+    deliver::run(engine, store, hub, ui_rx, ready_at).await;
 }
 
 async fn log_granted_scopes(session: &Session) {

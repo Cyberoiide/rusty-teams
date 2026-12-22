@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use mcp::{AgentHub, Outcome, Proposal, ReactionOutcome, ReactionProposal, UiEvent};
 use store::{MessageRecord, Store};
 use teams_core::{Draft, MentionInput, MessageExtras};
@@ -10,58 +11,101 @@ use crate::{Engine, loggable};
 const NO_IMAGES: &str = "images are not supported by teams-server";
 
 /// Sends what the agent wrote without review, one proposal at a time so a chat keeps its order.
+/// `ready_at` is when Teams was signed in: anything written earlier waited unseen and is not sent.
 pub async fn run(
     engine: Arc<Engine>,
     store: Arc<Store>,
     hub: Arc<AgentHub>,
     mut events: UnboundedReceiver<UiEvent>,
+    ready_at: DateTime<Utc>,
 ) {
     while let Some(event) = events.recv().await {
         match event {
             UiEvent::ProposalChanged(proposal) if proposal.direct => {
-                if !still_pending(&hub, &proposal) {
-                    log::info!(
-                        "proposal {} in {} was replaced before sending, skipped",
-                        proposal.id,
-                        proposal.conversation_id
-                    );
-                    continue;
+                if let Some(delivery) = settle(&hub, &store, &proposal, ready_at) {
+                    send(&engine, &proposal, delivery).await;
                 }
-                let outcome = match send(&engine, &store, &proposal).await {
-                    Ok(()) => {
-                        log::info!(
-                            "sent proposal {} in {}",
-                            proposal.id,
-                            proposal.conversation_id
-                        );
-                        Outcome::Sent
-                    }
-                    Err(reason) => {
-                        log::warn!(
-                            "proposal {} in {} not sent: {reason}",
-                            proposal.id,
-                            proposal.conversation_id
-                        );
-                        Outcome::Discarded
-                    }
-                };
-                hub.resolve(&proposal.id, outcome);
             }
-            UiEvent::ReactionProposalChanged(reaction) if reaction.direct => {
-                if !reaction_still_pending(&hub, &reaction) {
-                    log::info!(
-                        "reaction {} in {} was replaced before sending, skipped",
-                        reaction.id,
-                        reaction.conversation_id
-                    );
-                    continue;
-                }
-                let outcome = react(&engine, &reaction).await;
-                hub.resolve_reaction(&reaction.id, outcome);
+            UiEvent::ReactionProposalChanged(reaction)
+                if reaction.direct && settle_reaction(&hub, &reaction, ready_at) =>
+            {
+                react(&engine, &reaction).await;
             }
             _ => {}
         }
     }
+}
+
+pub fn created_before_ready(created_at: DateTime<Utc>, ready_at: DateTime<Utc>) -> bool {
+    created_at < ready_at
+}
+
+/// Answers the agent before any network call, as the app's `agent_direct` does: `sent` means
+/// queued for delivery. `None` when nothing is to be sent: replaced, written before sign-in,
+/// refused, or already answered.
+pub fn settle(
+    hub: &AgentHub,
+    store: &Store,
+    proposal: &Proposal,
+    ready_at: DateTime<Utc>,
+) -> Option<Delivery> {
+    let (id, conversation_id) = (&proposal.id, &proposal.conversation_id);
+    if !still_pending(hub, proposal) {
+        log::info!("proposal {id} in {conversation_id} was replaced before sending, skipped");
+        return None;
+    }
+    if created_before_ready(proposal.created_at, ready_at) {
+        log::info!("proposal {id} in {conversation_id} was written before sign-in, not sent");
+        hub.resolve(id, Outcome::Stale);
+        return None;
+    }
+    // Same lookup as the app's `Destination::of`: a stored channel is a channel.
+    let in_channel = store.channel(conversation_id).ok().flatten().is_some();
+    let reply_target = proposal
+        .reply_to_message_id
+        .as_deref()
+        .and_then(|message_id| {
+            store
+                .messages_by_id(conversation_id, &[message_id.to_owned()])
+                .ok()
+                .and_then(|mut found| found.remove(message_id))
+        })
+        .filter(|record| !record.deleted);
+    let delivery = delivery_for(proposal, in_channel, reply_target.as_ref());
+    if let Delivery::Refuse(reason) = delivery {
+        log::warn!("proposal {id} in {conversation_id} not sent: {reason}");
+        hub.resolve(id, Outcome::Discarded);
+        return None;
+    }
+    // False when a newer write replaced it since the check above: then this one is not sent.
+    if !hub.resolve(id, Outcome::Sent) {
+        log::info!("proposal {id} in {conversation_id} was replaced before sending, skipped");
+        return None;
+    }
+    Some(delivery)
+}
+
+/// The reaction counterpart of `settle`: true when the reaction is to be sent.
+pub fn settle_reaction(
+    hub: &AgentHub,
+    reaction: &ReactionProposal,
+    ready_at: DateTime<Utc>,
+) -> bool {
+    let (id, conversation_id) = (&reaction.id, &reaction.conversation_id);
+    if !reaction_still_pending(hub, reaction) {
+        log::info!("reaction {id} in {conversation_id} was replaced before sending, skipped");
+        return false;
+    }
+    if created_before_ready(reaction.created_at, ready_at) {
+        log::info!("reaction {id} in {conversation_id} was asked before sign-in, not sent");
+        hub.resolve_reaction(id, ReactionOutcome::Stale);
+        return false;
+    }
+    if !hub.resolve_reaction(id, ReactionOutcome::Accepted) {
+        log::info!("reaction {id} in {conversation_id} was replaced before sending, skipped");
+        return false;
+    }
+    true
 }
 
 /// The hub keeps one pending proposal per conversation: a newer one supersedes the queued one.
@@ -77,20 +121,10 @@ pub fn reaction_still_pending(hub: &AgentHub, reaction: &ReactionProposal) -> bo
         .any(|pending| pending.id == reaction.id)
 }
 
-async fn send(engine: &Engine, store: &Store, proposal: &Proposal) -> Result<(), String> {
+/// The agent was already told `sent`: a failure, even one that may have reached Teams, is only
+/// logged and never retried, so the chat never gets the message twice.
+async fn send(engine: &Engine, proposal: &Proposal, delivery: Delivery) {
     let conversation_id = proposal.conversation_id.as_str();
-    // Same lookup as the app's `Destination::of`: a stored channel is a channel.
-    let in_channel = store.channel(conversation_id).ok().flatten().is_some();
-    let reply_target = proposal
-        .reply_to_message_id
-        .as_deref()
-        .and_then(|message_id| {
-            store
-                .messages_by_id(conversation_id, &[message_id.to_owned()])
-                .ok()
-                .and_then(|mut found| found.remove(message_id))
-        })
-        .filter(|record| !record.deleted);
     let html = Draft::from_markdown(proposal.text.trim()).to_html();
     let mentions: Vec<MentionInput> = proposal
         .mentions
@@ -98,8 +132,8 @@ async fn send(engine: &Engine, store: &Store, proposal: &Proposal) -> Result<(),
         .map(|mention| MentionInput::user(&mention.user_id, &mention.name))
         .collect();
     let extras = MessageExtras::default();
-    let sent = match delivery_for(proposal, in_channel, reply_target.as_ref()) {
-        Delivery::Refuse(reason) => return Err(reason.to_owned()),
+    let sent = match delivery {
+        Delivery::Refuse(_) => return, // answered in `settle`
         Delivery::Flat => {
             engine
                 .send_message_with_extras(conversation_id, &html, None, &mentions, &extras)
@@ -141,36 +175,37 @@ async fn send(engine: &Engine, store: &Store, proposal: &Proposal) -> Result<(),
                 .await
         }
     };
-    sent.map(drop).map_err(|error| loggable(&error))
+    match sent {
+        Ok(_) => log::info!("sent proposal {} in {conversation_id}", proposal.id),
+        Err(error) => log::warn!(
+            "proposal {} in {conversation_id} failed after it was answered sent: {}",
+            proposal.id,
+            loggable(&error)
+        ),
+    }
 }
 
-async fn react(engine: &Engine, reaction: &ReactionProposal) -> ReactionOutcome {
-    match engine
+async fn react(engine: &Engine, reaction: &ReactionProposal) {
+    let result = engine
         .set_reaction(
             &reaction.conversation_id,
             &reaction.message_id,
             &reaction.emoji,
         )
-        .await
-    {
-        Ok(()) => {
-            log::info!(
-                "reacted to {} in {}",
-                reaction.message_id,
-                reaction.conversation_id
-            );
-            ReactionOutcome::Accepted
-        }
-        Err(error) => {
-            log::warn!(
-                "reaction {} to {} in {} not set: {}",
-                reaction.id,
-                reaction.message_id,
-                reaction.conversation_id,
-                loggable(&error)
-            );
-            ReactionOutcome::Discarded
-        }
+        .await;
+    match result {
+        Ok(()) => log::info!(
+            "reacted to {} in {}",
+            reaction.message_id,
+            reaction.conversation_id
+        ),
+        Err(error) => log::warn!(
+            "reaction {} to {} in {} failed after it was accepted: {}",
+            reaction.id,
+            reaction.message_id,
+            reaction.conversation_id,
+            loggable(&error)
+        ),
     }
 }
 
@@ -217,11 +252,12 @@ pub fn delivery_for(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use mcp::{Proposal, ProposalImage};
     use store::MessageRecord;
 
-    use super::{Delivery, delivery_for};
+    use super::{Delivery, created_before_ready, delivery_for, settle, settle_reaction};
 
     fn proposal() -> Proposal {
         Proposal {
@@ -305,6 +341,146 @@ mod tests {
         let second = hub.add_reaction_proposal(reaction("\u{2764}")).unwrap();
         assert!(!super::reaction_still_pending(&hub, &first));
         assert!(super::reaction_still_pending(&hub, &second));
+    }
+
+    fn hub() -> Arc<mcp::AgentHub> {
+        let store = Arc::new(store::Store::open_in_memory().unwrap());
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        mcp::AgentHub::new(store, crate::server_policy(false), sender)
+    }
+
+    fn new_proposal(text: &str) -> mcp::NewProposal {
+        mcp::NewProposal {
+            conversation_id: "19:c@thread.v2".to_owned(),
+            text: text.to_owned(),
+            direct: true,
+            ..mcp::NewProposal::default()
+        }
+    }
+
+    fn new_reaction(emoji: &str) -> mcp::NewReactionProposal {
+        mcp::NewReactionProposal {
+            conversation_id: "19:c@thread.v2".to_owned(),
+            message_id: "m1".to_owned(),
+            emoji: emoji.to_owned(),
+            direct: true,
+            ..mcp::NewReactionProposal::default()
+        }
+    }
+
+    async fn proposal_outcome(hub: &mcp::AgentHub, id: &str) -> Option<mcp::Outcome> {
+        let (events, _) = hub.wait_events(Some(0), Duration::ZERO).await;
+        events.into_iter().find_map(|event| match event.kind {
+            mcp::EventKind::ProposalResolved {
+                proposal_id,
+                outcome,
+                ..
+            } if proposal_id == id => Some(outcome),
+            _ => None,
+        })
+    }
+
+    async fn reaction_outcome(hub: &mcp::AgentHub, id: &str) -> Option<mcp::ReactionOutcome> {
+        let (events, _) = hub.wait_events(Some(0), Duration::ZERO).await;
+        events.into_iter().find_map(|event| match event.kind {
+            mcp::EventKind::ReactionResolved {
+                proposal_id,
+                outcome,
+                ..
+            } if proposal_id == id => Some(outcome),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn only_writes_from_before_sign_in_are_stale() {
+        let ready = chrono::Utc::now();
+        assert!(created_before_ready(
+            ready - chrono::Duration::milliseconds(1),
+            ready
+        ));
+        assert!(!created_before_ready(ready, ready));
+        assert!(!created_before_ready(
+            ready + chrono::Duration::milliseconds(1),
+            ready
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_write_is_answered_sent_before_the_send_and_only_once() {
+        let hub = hub();
+        let store = store::Store::open_in_memory().unwrap();
+        let ready = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let proposal = hub.add_proposal(new_proposal("one")).unwrap();
+        assert_eq!(settle(&hub, &store, &proposal, ready), Some(Delivery::Flat));
+        assert_eq!(
+            proposal_outcome(&hub, &proposal.id).await,
+            Some(mcp::Outcome::Sent)
+        );
+        // A newer write during the send no longer supersedes this one: it is already answered.
+        let next = hub.add_proposal(new_proposal("two")).unwrap();
+        assert_eq!(
+            proposal_outcome(&hub, &proposal.id).await,
+            Some(mcp::Outcome::Sent)
+        );
+        assert_eq!(settle(&hub, &store, &proposal, ready), None, "never twice");
+        assert_eq!(settle(&hub, &store, &next, ready), Some(Delivery::Flat));
+    }
+
+    #[tokio::test]
+    async fn writes_queued_before_sign_in_are_stale_and_not_sent() {
+        let hub = hub();
+        let store = store::Store::open_in_memory().unwrap();
+        let proposal = hub.add_proposal(new_proposal("late")).unwrap();
+        let reaction = hub
+            .add_reaction_proposal(new_reaction("\u{1F44D}"))
+            .unwrap();
+        let ready = chrono::Utc::now() + chrono::Duration::seconds(1);
+        assert_eq!(settle(&hub, &store, &proposal, ready), None);
+        assert_eq!(
+            proposal_outcome(&hub, &proposal.id).await,
+            Some(mcp::Outcome::Stale)
+        );
+        assert!(!settle_reaction(&hub, &reaction, ready));
+        assert_eq!(
+            reaction_outcome(&hub, &reaction.id).await,
+            Some(mcp::ReactionOutcome::Stale)
+        );
+    }
+
+    #[tokio::test]
+    async fn images_are_discarded_and_superseded_writes_skipped() {
+        let hub = hub();
+        let store = store::Store::open_in_memory().unwrap();
+        let ready = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let mut with_image = new_proposal("pic");
+        with_image.images.push(ProposalImage {
+            name: "a.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            bytes: Arc::new(vec![1, 2, 3]),
+        });
+        let proposal = hub.add_proposal(with_image).unwrap();
+        assert_eq!(settle(&hub, &store, &proposal, ready), None);
+        assert_eq!(
+            proposal_outcome(&hub, &proposal.id).await,
+            Some(mcp::Outcome::Discarded)
+        );
+        let first = hub.add_proposal(new_proposal("one")).unwrap();
+        hub.add_proposal(new_proposal("two")).unwrap();
+        assert_eq!(settle(&hub, &store, &first, ready), None);
+    }
+
+    #[tokio::test]
+    async fn a_reaction_is_accepted_before_the_send_and_only_once() {
+        let hub = hub();
+        let ready = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let reaction = hub.add_reaction_proposal(new_reaction("\u{2764}")).unwrap();
+        assert!(settle_reaction(&hub, &reaction, ready));
+        assert_eq!(
+            reaction_outcome(&hub, &reaction.id).await,
+            Some(mcp::ReactionOutcome::Accepted)
+        );
+        assert!(!settle_reaction(&hub, &reaction, ready), "never twice");
     }
 
     #[test]
