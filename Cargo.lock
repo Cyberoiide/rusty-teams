@@ -9683,6 +9683,7 @@ dependencies = [
  "graph",
  "log",
  "mcp",
+ "serde",
  "serde_json",
  "session",
  "store",
