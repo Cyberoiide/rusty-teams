@@ -1,7 +1,6 @@
-//! The sign-in page: streams the browser's login tab, and once signed in its Teams tab, as JPEG
-//! frames over a WebSocket and sends the user's clicks and keys back to it. Frames show the
-//! Microsoft login and work chats, and the input carries passwords: nothing here is logged or
-//! written to disk.
+//! The sign-in page: streams the browser's login tab as JPEG frames over a WebSocket and sends
+//! the user's clicks and keys back to it. Frames are screenshots of the Microsoft login and the
+//! input carries passwords: nothing here is logged or written to disk.
 
 pub mod input;
 
@@ -89,6 +88,9 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
         if send(&mut socket, status_message(signed_in)).await.is_err() {
             return;
         }
+        if signed_in {
+            continue;
+        }
         let (Some(pipe), Some(target)) = (
             runtime.browser.pipe(),
             current_target(&runtime.browser).await,
@@ -136,7 +138,7 @@ async fn current_target(browser: &Browser) -> Option<String> {
     pick_tab(&tabs).map(|tab| tab.id.clone())
 }
 
-/// Streams `target` until the tab goes away or a newer tab should be shown.
+/// Streams `target` until the tab goes away, a newer tab should be shown, or Teams is signed in.
 /// False once the socket closed.
 async fn cast(
     socket: &mut WebSocket,
@@ -237,7 +239,7 @@ async fn stream(
                 let moved = current_target(browser)
                     .await
                     .is_some_and(|picked| picked != target);
-                if moved {
+                if signed_in || moved {
                     return true;
                 }
             }
