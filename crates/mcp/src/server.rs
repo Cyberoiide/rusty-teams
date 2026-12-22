@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{AuthState, MAX_BODY_BYTES, healthz, require_auth};
+use crate::auth::{AuthState, MAX_BODY_BYTES, healthz, require_auth, require_host};
 use crate::hub::AgentHub;
 use crate::source::TeamsSource;
 use crate::tools::TeamsTools;
@@ -36,16 +36,41 @@ impl ServerHandle {
     }
 }
 
+pub struct ServerOptions {
+    pub addr: SocketAddr,
+    /// Extra `Host` values accepted besides loopback, e.g. a reverse proxy name.
+    pub allowed_hosts: Vec<String>,
+    /// Merged behind the host check only; these routes do their own authentication.
+    /// The paths `/mcp` and `/healthz` are reserved: a route on either panics at start.
+    pub routes: Router,
+}
+
 pub async fn start(
     hub: Arc<AgentHub>,
     source: Arc<dyn TeamsSource>,
     port: u16,
     token: String,
 ) -> Result<ServerHandle, ServerError> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
+    let options = ServerOptions {
+        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        allowed_hosts: Vec::new(),
+        routes: Router::new(),
+    };
+    start_with(hub, source, options, token).await
+}
+
+pub async fn start_with(
+    hub: Arc<AgentHub>,
+    source: Arc<dyn TeamsSource>,
+    options: ServerOptions,
+    token: String,
+) -> Result<ServerHandle, ServerError> {
+    let port = options.addr.port();
+    let loopback = options.addr.ip().is_loopback();
+    let listener = TcpListener::bind(options.addr)
         .await
         .map_err(|source| match source.kind() {
-            std::io::ErrorKind::AddrInUse => ServerError::PortInUse { port },
+            std::io::ErrorKind::AddrInUse if loopback => ServerError::PortInUse { port },
             _ => ServerError::Bind { port, source },
         })?;
     let addr = listener
@@ -54,6 +79,7 @@ pub async fn start(
     let auth = AuthState {
         port: addr.port(),
         token,
+        extra_hosts: options.allowed_hosts,
     };
     let shutdown = CancellationToken::new();
     let mut config = StreamableHttpServerConfig::default()
@@ -67,10 +93,11 @@ pub async fn start(
             Default::default(),
             config,
         );
-    let router = Router::new()
+    let mcp = Router::new()
         .nest_service("/mcp", service)
-        .layer(from_fn_with_state(auth, require_auth))
-        .route("/healthz", get(healthz));
+        .layer(from_fn_with_state(auth.clone(), require_auth));
+    let extra = options.routes.layer(from_fn_with_state(auth, require_host));
+    let router = mcp.merge(extra).route("/healthz", get(healthz));
     let graceful = shutdown.clone();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router)

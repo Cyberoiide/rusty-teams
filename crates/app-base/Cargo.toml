@@ -9,6 +9,7 @@ publish.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 [dependencies]
+agent-source.workspace = true
 agents.workspace = true
 calling.workspace = true
 chatsvc.workspace = true

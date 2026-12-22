@@ -14,6 +14,7 @@ const BEARER_PREFIX: &str = "Bearer ";
 pub struct AuthState {
     pub port: u16,
     pub token: String,
+    pub extra_hosts: Vec<String>,
 }
 
 impl AuthState {
@@ -21,14 +22,19 @@ impl AuthState {
         LOOPBACK_HOSTS
             .iter()
             .map(|host| format!("{host}:{}", self.port))
+            .chain(self.extra_hosts.iter().cloned())
             .collect()
     }
 
     pub fn allowed_origins(&self) -> Vec<String> {
-        self.allowed_hosts()
-            .into_iter()
-            .map(|authority| format!("http://{authority}"))
-            .collect()
+        let loopback = LOOPBACK_HOSTS
+            .iter()
+            .map(|host| format!("http://{host}:{}", self.port));
+        let extra = self
+            .extra_hosts
+            .iter()
+            .flat_map(|host| [format!("http://{host}"), format!("https://{host}")]);
+        loopback.chain(extra).collect()
     }
 
     fn host_allowed(&self, headers: &HeaderMap) -> bool {
@@ -73,6 +79,19 @@ pub async fn require_auth(
     next.run(request).await
 }
 
+/// Host and Origin check only, for routes that do their own authentication.
+pub async fn require_host(
+    State(auth): State<AuthState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    if !auth.host_allowed(headers) || !auth.origin_allowed(headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
 pub async fn healthz() -> &'static str {
     "ok"
 }
@@ -87,6 +106,7 @@ mod tests {
         AuthState {
             port: 47615,
             token: "secret".to_owned(),
+            extra_hosts: Vec::new(),
         }
     }
 
@@ -116,6 +136,18 @@ mod tests {
             );
         }
         assert!(!auth().host_allowed(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn extra_host_is_allowed() {
+        let auth = AuthState {
+            port: 40615,
+            token: "secret".into(),
+            extra_hosts: vec!["teams.example.test".into()],
+        };
+        assert!(auth.host_allowed(&headers(&[(HOST, "teams.example.test")])));
+        assert!(auth.origin_allowed(&headers(&[(ORIGIN, "https://teams.example.test")])));
+        assert!(!auth.host_allowed(&headers(&[(HOST, "evil.test")])));
     }
 
     #[test]

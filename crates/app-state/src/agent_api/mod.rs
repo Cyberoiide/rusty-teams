@@ -2,7 +2,9 @@ pub mod body;
 pub mod bridge;
 pub mod meetings;
 pub mod pending;
-pub mod source;
+pub mod source {
+    pub use agent_source::AppSource;
+}
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;

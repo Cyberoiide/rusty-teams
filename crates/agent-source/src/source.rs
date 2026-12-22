@@ -10,9 +10,10 @@ use mcp::{
 use store::{MessageRecord, Store};
 use teams_core::CoreEvent;
 
-use super::extras::{image_kind, message_extras};
-use super::image_scale::downscale;
-use crate::backend::Engine;
+use crate::extras::{image_kind, message_extras};
+use crate::image_scale::downscale;
+
+type Engine = teams_core::SyncEngine<graph::Graph>;
 
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
 const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
@@ -54,7 +55,7 @@ impl TeamsSource for AppSource {
     }
 
     fn me_id(&self) -> Option<String> {
-        crate::data::me(&self.store).map(|person| person.user_id)
+        self.store.meta("me_user_id").ok().flatten()
     }
 
     fn message_extras(&self, message: &MessageRecord, my_user_id: Option<&str>) -> MessageExtras {
@@ -65,7 +66,7 @@ impl TeamsSource for AppSource {
             .filter(|forward| forward.sender.is_none())
             .filter_map(|forward| forward.sender_id.clone())
             .collect();
-        let names = crate::people::stored_names(&self.store, &unnamed);
+        let names = self.store.display_names(&unnamed).unwrap_or_default();
         for forward in &mut extras.forwarded {
             if forward.sender.is_none() {
                 forward.sender = forward
@@ -78,7 +79,20 @@ impl TeamsSource for AppSource {
     }
 
     fn image_dimensions(&self, bytes: &[u8]) -> Option<(u32, u32)> {
-        crate::inline_image::dimensions_of(bytes)
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        // Only inline image formats, as the app's own sniffing does.
+        if !matches!(
+            reader.format()?,
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP
+        ) {
+            return None;
+        }
+        reader.into_dimensions().ok()
     }
 
     fn rendered_text(&self, markdown: &str) -> String {
