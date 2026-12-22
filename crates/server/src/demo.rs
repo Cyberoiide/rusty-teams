@@ -1,7 +1,7 @@
 //! Invented chats for `--demo`: nothing here comes from a real account.
 
 use chrono::{Duration, Utc};
-use store::{ChatRecord, MemberRecord, MessageRecord, Store};
+use store::{ChatRecord, FolderRecord, ImageRecord, MemberRecord, MessageRecord, Store};
 
 pub const ME_ID: &str = "demo-me";
 const ME_NAME: &str = "Dana Demo";
@@ -12,6 +12,9 @@ const LEA: (&str, &str) = ("demo-lea", "Lea Schneider");
 const ME: (&str, &str) = (ME_ID, ME_NAME);
 const GAP_MINUTES: i64 = 7;
 const NO_REACTIONS: &str = "[]";
+/// Drawn for every picture of a demo message: the demo URLs lead nowhere.
+const PLACEHOLDER_IMAGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270"><rect width="480" height="270" fill="#5b5fc7"/><path d="M40 230 L160 120 L240 180 L320 90 L440 230 Z" fill="#ffffff" fill-opacity="0.5"/></svg>"##;
+const IMAGE_CACHE_BYTES: u64 = 1 << 20;
 
 /// One message: sender, HTML body, reactions as stored JSON.
 type Line = (
@@ -198,10 +201,33 @@ fn plain(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Writes the demo chats, members, messages and the signed-in user id.
+/// Writes the demo chats, folders, members, messages, placeholder pictures and the signed-in user.
 pub fn fill(store: &Store) -> store::Result<()> {
     let now = Utc::now();
     store.set_meta("me_user_id", ME_ID)?;
+    store.set_meta("me_display_name", ME_NAME)?;
+    store.replace_folders(
+        &[
+            FolderRecord {
+                id: "demo-folder-favorites".to_owned(),
+                name: String::new(),
+                kind: "Favorites".to_owned(),
+                expanded: true,
+                conversation_ids: vec!["19:demo-mara@unq.gbl.spaces".to_owned()],
+            },
+            FolderRecord {
+                id: "demo-folder-atlas".to_owned(),
+                name: "Atlas".to_owned(),
+                kind: "UserCreated".to_owned(),
+                expanded: true,
+                conversation_ids: vec![
+                    "19:demo-atlas@thread.v2".to_owned(),
+                    "19:demo-release@thread.v2".to_owned(),
+                ],
+            },
+        ],
+        &[],
+    )?;
     for chat in &CHATS {
         let count = i64::try_from(chat.lines.len()).unwrap_or(0);
         let time_of = |index: usize| {
@@ -256,6 +282,17 @@ pub fn fill(store: &Store) -> store::Result<()> {
             })
             .collect();
         store.upsert_messages(&messages)?;
+        for image in messages.iter().flat_map(teams_core::images) {
+            store.put_image(
+                &ImageRecord {
+                    key: image.key().to_owned(),
+                    bytes: PLACEHOLDER_IMAGE.as_bytes().to_vec(),
+                    content_type: "image/svg+xml".to_owned(),
+                    fetched_at: now,
+                },
+                IMAGE_CACHE_BYTES,
+            )?;
+        }
     }
     Ok(())
 }

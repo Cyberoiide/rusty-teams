@@ -1,7 +1,9 @@
-//! The web app: static files for Rusty Teams in a browser. Everything is embedded, nothing is
-//! read from disk. Later tasks add the authenticated JSON API next to these routes.
+//! The web app: static files for Rusty Teams in a browser, and its JSON API behind the web
+//! session. Everything is embedded, nothing is read from disk.
 
+mod api;
 mod session;
+mod spans;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -13,7 +15,7 @@ use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use store::Store;
 use tokio::sync::{OnceCell, broadcast};
 
@@ -59,16 +61,25 @@ pub fn routes(state: Arc<WebState>) -> Router {
 /// Every `/api/*` route but `POST /api/session` goes in here, behind the session layer. The
 /// catch-all keeps unknown `/api/` paths behind it too: 401 signed out, 404 signed in.
 fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
-    let routes = Router::new().route(
-        "/api/{*rest}",
-        axum::routing::any(|| async {
-            (
-                StatusCode::NOT_FOUND,
-                [(CONTENT_TYPE, "application/json")],
-                r#"{"error":"not found"}"#,
-            )
-        }),
-    );
+    let routes = Router::new()
+        .route("/api/status", get(api::status))
+        .route("/api/sidebar", get(api::sidebar))
+        .route("/api/chats/{id}/messages", get(api::messages))
+        .route(
+            "/api/chats/{id}/messages/{mid}/images/{image_id}",
+            get(api::image),
+        )
+        .route("/api/avatars/{user_id}", get(api::avatar))
+        .route(
+            "/api/{*rest}",
+            axum::routing::any(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"error":"not found"}"#,
+                )
+            }),
+        );
     #[cfg(test)]
     let routes = routes.route("/api/ping", axum::routing::any(|| async { "pong" }));
     routes.layer(from_fn_with_state(state, session::require_session))
