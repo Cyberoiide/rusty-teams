@@ -26,11 +26,12 @@ const ABSENT_ERRORS: [&str; 2] = [
 /// The uid this process has inside the user namespace of the process whose root the session bus
 /// address goes through, when it is a `unix:path=/proc/<pid>/root/...` address.
 fn container_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
     let pid = bus_pid(&address)?;
     let uid_map = std::fs::read_to_string(format!("/proc/{pid}/uid_map")).ok()?;
-    mapped_uid(&uid_map, std::fs::metadata("/proc/self").ok()?.uid())
+    // The bus checks SO_PEERCRED, which holds the effective uid.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    mapped_uid(&uid_map, unsafe { libc::geteuid() })
 }
 
 fn bus_pid(address: &str) -> Option<u32> {
@@ -50,7 +51,7 @@ fn mapped_uid(uid_map: &str, uid: u32) -> Option<u32> {
         );
         (outside..outside.saturating_add(count))
             .contains(&uid)
-            .then(|| inside + (uid - outside))
+            .then(|| inside.checked_add(uid - outside))?
     })
 }
 
@@ -122,12 +123,15 @@ impl Broker {
                 let Some(uid) = container_uid() else {
                     return Err(error.to_string());
                 };
-                zbus::connection::Builder::session()
-                    .and_then(|builder| Ok(builder.user_id(uid)))
-                    .map_err(|error| error.to_string())?
-                    .build()
+                let fallback = async {
+                    zbus::connection::Builder::session()?
+                        .user_id(uid)
+                        .build()
+                        .await
+                };
+                fallback
                     .await
-                    .map_err(|error| error.to_string())?
+                    .map_err(|fallback| format!("{error}; as uid {uid}: {fallback}"))?
             }
         };
         Ok(Broker::over(connection, Timeouts::default()))
@@ -430,6 +434,10 @@ mod tests {
         assert_eq!(mapped_uid(rootless, 231074), Some(3));
         assert_eq!(mapped_uid(rootless, 1000), None);
         assert_eq!(mapped_uid("garbage\n", 1002), None);
+        assert_eq!(mapped_uid(rootless, 231072 + 65535), Some(65536));
+        assert_eq!(mapped_uid(rootless, 231072 + 65536), None);
+        assert_eq!(mapped_uid("0 1002 0\n", 1002), None);
+        assert_eq!(mapped_uid("4294967295 1000 10\n", 1005), None);
     }
 
     #[test]
