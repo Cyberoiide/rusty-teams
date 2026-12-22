@@ -28,6 +28,7 @@ const JS: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const FONT: &str = "font/ttf";
 const SVG: &str = "image/svg+xml";
+const PNG: &str = "image/png";
 
 /// Whether Teams is signed in. A future because the real check asks the browser.
 pub type SignedIn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -114,6 +115,14 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/" | "/index.html" => (include_bytes!("../../web/index.html"), HTML),
         "/app.js" => (include_bytes!("../../web/app.js"), JS),
         "/api.js" => (include_bytes!("../../web/api.js"), JS),
+        "/avatar.js" => (include_bytes!("../../web/avatar.js"), JS),
+        "/composer.js" => (include_bytes!("../../web/composer.js"), JS),
+        "/conversation.js" => (include_bytes!("../../web/conversation.js"), JS),
+        "/dom.js" => (include_bytes!("../../web/dom.js"), JS),
+        "/sidebar.js" => (include_bytes!("../../web/sidebar.js"), JS),
+        "/spans.js" => (include_bytes!("../../web/spans.js"), JS),
+        "/time.js" => (include_bytes!("../../web/time.js"), JS),
+        "/icon.png" => (include_bytes!("../../../app/assets/icon/teams-fast-256.png"), PNG),
         "/app.css" => (include_bytes!("../../web/app.css"), CSS),
         "/theme.css" => (include_bytes!("../../web/theme.css"), CSS),
         "/fonts/GoogleSansFlex-Regular.ttf" => (
@@ -138,6 +147,27 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "/symbols/send.svg" => (include_bytes!("../../../app/assets/symbols/send.svg"), SVG),
         "/symbols/add.svg" => (include_bytes!("../../../app/assets/symbols/add.svg"), SVG),
+        "/symbols/calendar_month.svg" => (
+            include_bytes!("../../../app/assets/symbols/calendar_month.svg"),
+            SVG,
+        ),
+        "/symbols/chat_bubble_fill.svg" => (
+            include_bytes!("../../../app/assets/symbols/chat_bubble_fill.svg"),
+            SVG,
+        ),
+        "/symbols/keyboard_arrow_down.svg" => (
+            include_bytes!("../../../app/assets/symbols/keyboard_arrow_down.svg"),
+            SVG,
+        ),
+        "/symbols/keyboard_arrow_right.svg" => (
+            include_bytes!("../../../app/assets/symbols/keyboard_arrow_right.svg"),
+            SVG,
+        ),
+        "/symbols/notifications_off.svg" => (
+            include_bytes!("../../../app/assets/symbols/notifications_off.svg"),
+            SVG,
+        ),
+        "/symbols/search.svg" => (include_bytes!("../../../app/assets/symbols/search.svg"), SVG),
         _ => return None,
     };
     Some(found)
@@ -217,5 +247,42 @@ mod tests {
             }
         }
         assert!(seen > 0);
+    }
+
+    /// Every module a script imports and every symbol it draws is in the `asset` match. A
+    /// symbol is a quoted word inside `icon(…)` or `iconDisc(…)` with a file in
+    /// `crates/app/assets/symbols/`.
+    #[test]
+    fn page_files_are_served() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/web");
+        let symbols = concat!(env!("CARGO_MANIFEST_DIR"), "/../app/assets/symbols");
+        let mut wanted = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "js") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for piece in text.split("from \"./").skip(1) {
+                wanted.push(format!("/{}", piece.split('"').next().unwrap_or_default()));
+            }
+            for marker in ["icon(", "iconDisc("] {
+                for piece in text.split(marker).skip(1) {
+                    let call = piece.split(')').next().unwrap_or_default();
+                    for word in call.split('"').skip(1).step_by(2) {
+                        if std::path::Path::new(symbols)
+                            .join(format!("{word}.svg"))
+                            .exists()
+                        {
+                            wanted.push(format!("/symbols/{word}.svg"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wanted.iter().any(|path| path.starts_with("/symbols/")));
+        for path in wanted {
+            assert!(asset(&path).is_some(), "{path} is not served");
+        }
     }
 }

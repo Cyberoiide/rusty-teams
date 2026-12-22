@@ -16,6 +16,10 @@ export async function api(method, path, body) {
   }
   const response = await fetch(path, init);
   if (response.status === 401) throw new AuthError();
-  if (!response.ok) throw new Error(`${method} ${path}: ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`${method} ${path}: ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return response.status === 204 ? null : response.json();
 }
