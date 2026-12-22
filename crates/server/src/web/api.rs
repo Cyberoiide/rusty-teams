@@ -885,7 +885,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         fake.set_chat_messages(numbered(3));
         let gate = Arc::new(tokio::sync::Notify::new());
-        *fake.link_page_gate.lock().unwrap() = Some(gate.clone());
+        *fake.chat_page_gate.lock().unwrap() = Some(gate.clone());
         let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
         let held = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -902,7 +902,41 @@ mod tests {
             assert!(status.starts_with("HTTP/1.1 200"), "{status}");
             assert_eq!(body, r#"{"synced":true}"#);
         }
-        assert_eq!(*fake.chat_calls.lock().unwrap(), 1);
+        // The two that joined read once more after it, together unless one came late.
+        let calls = *fake.chat_calls.lock().unwrap();
+        assert!((2..=3).contains(&calls), "{calls}");
+    }
+
+    /// A sync that joins one under way gets an answer from a read that started after it asked:
+    /// the page marks the chat read on it.
+    #[tokio::test]
+    async fn a_joined_sync_also_has_what_arrived_before_it_asked() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(3));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.chat_page_gate.lock().unwrap() = Some(gate.clone());
+        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
+        let first = tokio::spawn({
+            let cookie = cookie.clone();
+            async move { post(addr, &cookie, "sync", "").await }
+        });
+        // The first read has the chat's page and waits.
+        while *fake.chat_calls.lock().unwrap() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        fake.set_chat_messages(numbered(4));
+        let second = tokio::spawn(async move { post(addr, &cookie, "sync", "").await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        gate.notify_one();
+        let (status, _) = second.await.unwrap();
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let stored = store.messages(crate::web::fake::CHAT, None, 10).unwrap();
+        assert_eq!(
+            stored.len(),
+            4,
+            "the second answer comes after m4 is stored"
+        );
+        assert!(first.await.unwrap().0.starts_with("HTTP/1.1 200"));
     }
 
     #[tokio::test]

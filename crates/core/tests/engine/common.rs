@@ -147,6 +147,8 @@ pub(crate) struct Fake {
     pub(crate) link_pages: Mutex<Vec<chatsvc::MessageLinks>>,
     pub(crate) link_page_calls: Mutex<Vec<String>>,
     pub(crate) link_page_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The next generated chat page waits here, once it has read the messages.
+    pub(crate) chat_page_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) emotion_page_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub(crate) links_put: Mutex<Vec<(String, String)>>,
     pub(crate) link_info_calls: Mutex<usize>,
@@ -344,15 +346,16 @@ impl Remote for Handle {
             *calls += 1;
             *calls
         };
-        let mut lagging = self.lagging_message.lock().unwrap();
-        if lagging
-            .as_ref()
-            .is_some_and(|(visible_from, _)| calls >= *visible_from)
-            && let Some((_, message)) = lagging.take()
         {
-            self.chat_messages.lock().unwrap().push(message);
+            let mut lagging = self.lagging_message.lock().unwrap();
+            if lagging
+                .as_ref()
+                .is_some_and(|(visible_from, _)| calls >= *visible_from)
+                && let Some((_, message)) = lagging.take()
+            {
+                self.chat_messages.lock().unwrap().push(message);
+            }
         }
-        drop(lagging);
         if *self.chat_messages_fail.lock().unwrap() {
             return Err(Error::Unsupported("forced failure"));
         }
@@ -409,6 +412,10 @@ impl Remote for Handle {
             .and_then(|oldest| oldest.created_date_time)
             .filter(|_| has_more)
             .map(|oldest| format!("{CHAT_LINK_PREFIX}{}", oldest.to_rfc3339()));
+        let gate = self.chat_page_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         page_of(matching, next_link)
     }
 

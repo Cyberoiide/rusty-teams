@@ -134,25 +134,44 @@ type Answer = Option<std::result::Result<(), Failure>>;
 pub struct Reads(Mutex<HashMap<Read, watch::Receiver<Answer>>>);
 
 /// Runs `read`, or waits for the same one already under way. It has its own task, so a page that
-/// goes away does not cut it off for the others.
+/// goes away does not cut it off for the others. A read of newer messages that was under way may
+/// have read Teams before the caller asked, which then waits for one more: the answer always
+/// covers what Teams had when the request came.
 pub async fn read(
     state: &Arc<WebState>,
     teams: &Arc<dyn Core>,
     read: Read,
 ) -> std::result::Result<(), Failure> {
-    let mut answer = {
-        let mut running = lock(&state.reads.0);
-        match running.get(&read) {
-            // Closed without an answer: its task died, so start again.
-            Some(answer) if answer.has_changed().is_ok() => answer.clone(),
-            _ => {
-                let (tell, answer) = watch::channel(None);
-                running.insert(read.clone(), answer.clone());
-                tokio::spawn(run(state.clone(), teams.clone(), read, tell));
-                answer
-            }
+    let (answer, joined) = join_or_start(state, teams, &read);
+    let answered = wait(answer).await;
+    if joined && answered.is_ok() && matches!(read, Read::Newer(_)) {
+        // The one joined is over and out of the list: the next one starts after the request.
+        let (answer, _) = join_or_start(state, teams, &read);
+        return wait(answer).await;
+    }
+    answered
+}
+
+/// The answer of `read`, and whether it was under way already.
+fn join_or_start(
+    state: &Arc<WebState>,
+    teams: &Arc<dyn Core>,
+    read: &Read,
+) -> (watch::Receiver<Answer>, bool) {
+    let mut running = lock(&state.reads.0);
+    match running.get(read) {
+        // Closed without an answer: its task died, so start again.
+        Some(answer) if answer.has_changed().is_ok() => (answer.clone(), true),
+        _ => {
+            let (tell, answer) = watch::channel(None);
+            running.insert(read.clone(), answer.clone());
+            tokio::spawn(run(state.clone(), teams.clone(), read.clone(), tell));
+            (answer, false)
         }
-    };
+    }
+}
+
+async fn wait(mut answer: watch::Receiver<Answer>) -> std::result::Result<(), Failure> {
     let answered = answer.wait_for(Option::is_some).await;
     answered
         .ok()

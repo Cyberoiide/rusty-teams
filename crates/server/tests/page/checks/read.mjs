@@ -1,4 +1,5 @@
 // A chat is marked read only once a sync says that nothing is missing.
+import { sleep } from "../browser.mjs";
 
 const SYNC = "POST /api/chats/c1/sync";
 const READ = "POST /api/chats/c1/read";
@@ -85,4 +86,35 @@ export default async function (checks) {
   await quiet();
   taken = lines();
   check("it is marked read once", !taken.includes(READ), taken);
+
+  // A refresh asked for before a sync answers after it: what it shows is older than the sync.
+  c1.at = null;
+  let first = true;
+  const { held: late, release: answer } = hold();
+  undo = mock.route("GET", "/api/chats/c1/messages", async ({ url }) => {
+    if (!first || url.searchParams.has("before")) return;
+    first = false;
+    const limit = Number(url.searchParams.get("limit"));
+    const page = { messages: c1.messages.slice(-limit), more: true };
+    await late;
+    return { body: page };
+  });
+  mock.tell({ type: "changed", chat: "c1" });
+  await quiet(1);
+  mock.miss("c1");
+  // Later than every list time so far.
+  c1.missed[0].at = new Date(Date.parse(c1.messages.at(-1).at) + 10 * 60000).toISOString();
+  c1.unread = true;
+  mock.tell({ type: "changed", chat: null });
+  await quiet(1);
+  // Coming back to the page syncs, which stores the missed message.
+  await sleep(1100);
+  await page.ev(() => document.dispatchEvent(new Event("visibilitychange")));
+  await quiet(1);
+  mock.take();
+  answer();
+  await quiet();
+  undo();
+  taken = lines().filter((line) => line === READ || line.startsWith("GET /api/chats/c1/messages"));
+  check("a refresh older than a sync does not mark read what it does not show", taken[0] !== READ && taken.includes(READ), taken);
 }

@@ -44,6 +44,9 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   let listedAt = "";
   // The latest of those times whose sync worked.
   let syncedAt = "";
+  // The list time the shown messages are known to cover: `syncedAt` as it was when the page on the
+  // screen was asked for. `null` until such a page is shown.
+  let covered = null;
   // The header tab on the screen: "chat", or that of a feature, which lies over the messages.
   let tab = "chat";
   let tabContent = null;
@@ -195,12 +198,13 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
 
   async function markRead() {
     const newest = messages[messages.length - 1];
-    if (!complete || !newest || document.visibilityState !== "visible") return;
+    if (!complete || covered === null || !newest || document.visibilityState !== "visible") return;
     if (keptUnread || tab !== "chat") return;
     const ahead = behindList() ? chatRow(chatId).at : null;
     // `/read` marks everything the server has, so not while some of it is not shown. After a sync
-    // that knew the list's time, that time is of something the page never shows.
-    if (ahead !== null && ahead > syncedAt) return;
+    // that knew the list's time, that time is of something the page never shows, once a page
+    // asked for after that sync is on the screen.
+    if (ahead !== null && ahead > covered) return;
     const upTo = ahead ?? newest.id;
     if (upTo === lastRead) return;
     lastRead = upTo;
@@ -273,11 +277,13 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     const current = generation;
     try {
       const limit = Math.min(Math.max(messages.length, PAGE), MAX_PAGE);
+      const known = complete ? syncedAt : null;
       const page = await api("GET", messagesPath(chatId, null, limit));
       if (current !== generation) return;
       const bottom = pinned || atBottom();
       merge(page);
       draw();
+      covered = known;
       // Not at the bottom the position is left alone: setting it stops a scroll on iOS.
       if (bottom) toBottom();
       markRead();
@@ -377,6 +383,7 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       complete = false;
       listedAt = "";
       syncedAt = "";
+      covered = null;
       rows.forget();
       notice.hidden = true;
       element.classList.toggle("empty", id === null);
