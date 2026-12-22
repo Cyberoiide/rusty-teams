@@ -122,7 +122,10 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/sidebar.js" => (include_bytes!("../../web/sidebar.js"), JS),
         "/spans.js" => (include_bytes!("../../web/spans.js"), JS),
         "/time.js" => (include_bytes!("../../web/time.js"), JS),
-        "/icon.png" => (include_bytes!("../../../app/assets/icon/teams-fast-256.png"), PNG),
+        "/icon.png" => (
+            include_bytes!("../../../app/assets/icon/teams-fast-256.png"),
+            PNG,
+        ),
         "/app.css" => (include_bytes!("../../web/app.css"), CSS),
         "/theme.css" => (include_bytes!("../../web/theme.css"), CSS),
         "/fonts/GoogleSansFlex-Regular.ttf" => (
@@ -167,7 +170,10 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../../../app/assets/symbols/notifications_off.svg"),
             SVG,
         ),
-        "/symbols/search.svg" => (include_bytes!("../../../app/assets/symbols/search.svg"), SVG),
+        "/symbols/search.svg" => (
+            include_bytes!("../../../app/assets/symbols/search.svg"),
+            SVG,
+        ),
         _ => return None,
     };
     Some(found)
