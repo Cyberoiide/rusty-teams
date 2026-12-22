@@ -27,9 +27,10 @@ const MAX_OLDER_READS: usize = 3;
 const UNKNOWN_USER: &str = "Unknown user";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
 const PICTURE_CSP: &str = "default-src 'none'";
-/// A GIF past the limits of `agent_source::image_scale` is scaled to a still frame instead.
+/// A GIF past these is scaled to a still frame instead: past the limits of
+/// `agent_source::image_scale`, or a canvas large enough to kill a phone's tab.
 const MAX_GIF_BYTES: usize = 3_750_000;
-const MAX_GIF_EDGE: u32 = 16_384;
+const MAX_GIF_EDGE: u32 = 2048;
 
 pub(crate) fn json(value: Value) -> Response {
     ([(CONTENT_TYPE, "application/json")], value.to_string()).into_response()
@@ -696,7 +697,14 @@ mod tests {
             "/api/chats/{RELEASE}/messages/{}/images/{image}",
             segment(id)
         );
-        for (bytes, kind) in [(gif, "image/gif"), (too_big, "image/jpeg")] {
+        // A small file whose canvas is 4096 wide.
+        let mut wide = gif.clone();
+        wide[6..8].copy_from_slice(&4096u16.to_le_bytes());
+        for (bytes, kind) in [
+            (gif, "image/gif"),
+            (too_big, "image/jpeg"),
+            (wide, "image/png"),
+        ] {
             let stored = store::ImageRecord {
                 key: key.clone(),
                 bytes: bytes.clone(),
