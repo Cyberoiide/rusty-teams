@@ -9,8 +9,15 @@ const PAIR_RATIO = 24 / 36;
 const PAIR_RING = 2;
 const ICON_RATIO = 0.5;
 
-// User ids the server answered 404 for, so the page does not ask again.
+// Photo addresses the server answered 404 for, so the page does not ask again.
 const missing = new Set();
+// One question per photo, however many rows show it.
+const asking = new Set();
+
+// The server has new photos: ask again.
+export function forgetMissing() {
+  missing.clear();
+}
 
 export function paletteIndex(key) {
   let hash = 0x811c9dc5;
@@ -38,17 +45,21 @@ function disc(size) {
   return node;
 }
 
-function photo(node, src, onMissing) {
+function photo(node, src) {
+  if (missing.has(src)) return;
   const image = el("img", "photo");
   image.alt = "";
   image.decoding = "async";
   image.addEventListener("load", () => image.classList.add("ready"));
   image.addEventListener("error", () => {
     image.remove();
+    if (asking.has(src)) return;
+    asking.add(src);
     // A dropped connection on a phone is not a missing photo: only a 404 is remembered.
     fetch(src, { method: "HEAD", credentials: "same-origin" })
-      .then((response) => response.status === 404 && onMissing())
-      .catch(() => {});
+      .then((response) => response.status === 404 && missing.add(src))
+      .catch(() => {})
+      .finally(() => asking.delete(src));
   });
   image.src = src;
   node.append(image);
@@ -65,9 +76,7 @@ function initialsDisc(name, key, size, ratio) {
 // One person: their photo when the server has one, initials until then.
 export function face(userId, name, size, ratio = INITIALS_RATIO) {
   const node = initialsDisc(name, userId || name || "", size, ratio);
-  if (userId && !missing.has(userId)) {
-    photo(node, `/api/avatars/${encodeURIComponent(userId)}`, () => missing.add(userId));
-  }
+  if (userId) photo(node, `/api/avatars/${encodeURIComponent(userId)}`);
   return node;
 }
 
@@ -85,7 +94,7 @@ export function chatAvatar(chat, size) {
   if (chat.muted) return iconDisc("notifications_off", size, "muted");
   if (chat.picture) {
     const node = initialsDisc(chat.title, chat.id, size, INITIALS_RATIO);
-    photo(node, chat.picture, () => {});
+    photo(node, chat.picture);
     return node;
   }
   const members = chat.members || [];

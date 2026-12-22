@@ -1,17 +1,67 @@
 // The message box (crates/app/src/views/composer.rs): "Type a message", the send button.
 // Enter sends, Shift+Enter starts a new line; on a touch screen, which has no Shift+Enter, Return
-// starts a new line and the send button sends. Drafts stay per chat while the page is open.
+// starts a new line and the send button sends. Drafts stay per chat until the tab is closed, also
+// when the page is loaded again.
 import { el, icon } from "./dom.js";
 
 const MAX_CHARS = 28000;
 const LINE_HEIGHT = 20;
 const MAX_ROWS = 8;
 const TOUCH = window.matchMedia("(pointer: coarse)");
+const KEPT_KEY = "rt.drafts";
+const NOT_SENT = "Not sent. Try again.";
+const SIGNED_OUT = "Not sent: Teams is not signed in.";
+const MAYBE_SENT = "This may have been sent. Check the chat before sending again. ";
+const MAYBE_CODE = "maybe sent";
 
-export function createComposer({ send }) {
-  const drafts = new Map();
+function loadKept() {
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(KEPT_KEY) || "{}");
+    return { drafts: new Map(kept.drafts), unsure: new Map(kept.unsure) };
+  } catch {
+    return { drafts: new Map(), unsure: new Map() };
+  }
+}
+
+// Shared by every composer of this page: signing in again makes a new one. `unsure` is, per chat,
+// the text of a send without a clear answer. It is filled when a send starts, so a page the phone
+// throws away meanwhile still knows about it. The next send in that chat replaces it.
+const { drafts, unsure } = loadKept();
+// Per chat, why its last message was not sent.
+const problems = new Map();
+
+function keep() {
+  try {
+    sessionStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure] }));
+  } catch {
+    // Private mode: the drafts live as long as the page.
+  }
+}
+
+function setDraft(id, text) {
+  if (text) drafts.set(id, text);
+  else drafts.delete(id);
+  keep();
+}
+
+// Before what was typed since, which stays.
+function putBack(id, text) {
+  const typed = drafts.get(id);
+  setDraft(id, typed ? `${text}\n${typed}` : text);
+}
+
+// True only when the server or the proxy says that the message went nowhere. No answer, or an
+// answer of a proxy that lost the server, leaves it open.
+function neverLeft(error) {
+  if (error.name === "AuthError" || error.name === "LoginExpired") return true;
+  if (typeof error.code === "string") return error.code !== MAYBE_CODE;
+  return error.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
+// `onUnsure` is told of a chat that may or may not have got a message.
+export function createComposer({ send, onUnsure }) {
+  let sendingTo = null;
   let chatId = null;
-  let sending = false;
 
   const input = el("textarea", "composer-input");
   input.rows = 1;
@@ -31,7 +81,7 @@ export function createComposer({ send }) {
   );
 
   function canSend() {
-    return !sending && chatId !== null && input.value.trim().length > 0;
+    return sendingTo === null && chatId !== null && input.value.trim().length > 0;
   }
 
   function fit() {
@@ -43,36 +93,59 @@ export function createComposer({ send }) {
     button.classList.toggle("ready", canSend());
   }
 
-  function say(text) {
-    problem.textContent = text || "";
+  // The box and the line under it, as the open chat has them.
+  function draw() {
+    const draft = drafts.get(chatId) || "";
+    if (input.value !== draft) input.value = draft;
+    fit();
+    const maybe = unsure.has(chatId) && sendingTo !== chatId;
+    const text = maybe ? MAYBE_SENT : problems.get(chatId);
+    problem.replaceChildren();
     problem.hidden = !text;
+    if (!text) return;
+    problem.append(text);
+    if (!maybe) return;
+    const restore = el("button", "notice-action", "Put the text back");
+    restore.type = "button";
+    restore.addEventListener("click", () => {
+      const lost = unsure.get(chatId);
+      unsure.delete(chatId);
+      putBack(chatId, lost);
+      draw();
+      input.focus();
+    });
+    problem.append(restore);
   }
 
   async function submit() {
     if (!canSend()) return;
     const target = chatId;
     const text = input.value;
-    sending = true;
-    fit();
+    sendingTo = target;
+    problems.delete(target);
+    unsure.set(target, text);
+    setDraft(target, "");
+    draw();
     try {
       await send(target, text);
-      drafts.delete(target);
-      if (chatId === target) {
-        input.value = "";
-        say(null);
-      }
+      unsure.delete(target);
     } catch (error) {
-      // Signed out: the page shows the token form, the text stays in the draft.
-      if (error && error.name === "AuthError") return;
-      say(error && error.status === 503 ? "Not sent: Teams is not signed in." : "Not sent. Try again.");
+      if (neverLeft(error)) {
+        unsure.delete(target);
+        problems.set(target, error.status === 503 ? SIGNED_OUT : NOT_SENT);
+        putBack(target, text);
+      } else {
+        onUnsure(target);
+      }
     } finally {
-      sending = false;
-      fit();
+      sendingTo = null;
+      keep();
+      draw();
     }
   }
 
   input.addEventListener("input", () => {
-    if (chatId !== null) drafts.set(chatId, input.value);
+    if (chatId !== null) setDraft(chatId, input.value);
     fit();
   });
   input.addEventListener("keydown", (event) => {
@@ -90,9 +163,7 @@ export function createComposer({ send }) {
     setChat(id) {
       if (id === chatId) return;
       chatId = id;
-      input.value = (id !== null && drafts.get(id)) || "";
-      say(null);
-      fit();
+      draw();
     },
   };
 }

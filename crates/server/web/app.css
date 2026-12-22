@@ -303,6 +303,34 @@ a {
   text-decoration: underline;
 }
 
+.chat-notice,
+.login-notice {
+  flex: none;
+  padding: 8px 20px;
+  background: color-mix(in srgb, var(--amber) 15%, var(--surface));
+  color: var(--amber);
+  font-size: 12px;
+}
+
+/* Over the page, below the status bar of a phone: nothing works until it is gone. */
+.login-notice {
+  position: fixed;
+  inset: 0 0 auto;
+  padding-top: calc(8px + env(safe-area-inset-top));
+  text-align: center;
+}
+
+.notice-action {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .chat-list {
   flex: 1;
   min-height: 0;

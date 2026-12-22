@@ -1,5 +1,5 @@
-import { api, AuthError } from "./api.js";
-import { face } from "./avatar.js";
+import { api, AuthError, reload, whenLoginStuck } from "./api.js";
+import { face, forgetMissing } from "./avatar.js";
 import { createComposer } from "./composer.js";
 import { createConversation } from "./conversation.js";
 import { el, icon } from "./dom.js";
@@ -8,6 +8,11 @@ import { createSidebar } from "./sidebar.js";
 const app = document.getElementById("app");
 const LIST_DEBOUNCE_MS = 300;
 const STATUS_POLL_MS = 30000;
+// PING_EVERY in src/web/live.rs. A socket silent for two of them is dead, whatever it says.
+const PING_MS = 25000;
+const SILENT_MS = 2 * PING_MS;
+// `visibilitychange` and `pageshow` tell of one return.
+const RESUME_ONCE_MS = 1000;
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 30000;
 // The visible part this much shorter than the layout viewport means the keyboard is open.
@@ -62,7 +67,29 @@ function signedOut() {
 function failed(error) {
   if (error instanceof AuthError) signedOut();
   else console.warn(error && error.message);
+  // Teams signed out since: the notice above the list says so.
+  if (error && error.code === "teams not signed in" && shell) shell.checkStatus();
 }
+
+// Names a send: browsers repeat a request when its connection breaks, and the server then knows it.
+// Not `crypto.randomUUID`, which plain http, as on the mesh address, does not have.
+function sendId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function reloadButton() {
+  const button = el("button", "notice-action", "Reload");
+  button.type = "button";
+  button.addEventListener("click", reload);
+  return button;
+}
+
+const loginNotice = el("div", "login-notice", "Your login has expired. ", reloadButton());
+loginNotice.setAttribute("role", "alert");
+whenLoginStuck((yes) => {
+  if (yes) document.body.append(loginNotice);
+  else loginNotice.remove();
+});
 
 function titleBar(me) {
   const logo = el("img", "logo");
@@ -100,11 +127,16 @@ function routeId() {
 function createShell(status) {
   let stopped = false;
   let socket = null;
+  let heardAt = 0;
+  let resumedAt = Date.now();
+  let retryTimer = null;
   let retry = RETRY_MIN_MS;
   let reconnecting = false;
   let listTimer = null;
   let chatTimer = null;
+  let photoTimer = null;
   let statusTimer = null;
+  let teamsSignedIn = status.teams_signed_in;
   let listLoading = false;
   let listAgain = false;
 
@@ -112,13 +144,16 @@ function createShell(status) {
   const composer = createComposer({
     async send(chatId, text) {
       try {
-        await api("POST", `/api/chats/${encodeURIComponent(chatId)}/messages`, { text });
+        await api("POST", `/api/chats/${encodeURIComponent(chatId)}/messages`, { text, id: sendId() });
       } catch (error) {
-        if (error instanceof AuthError) signedOut();
+        failed(error);
         throw error;
       }
-      conversation.changed();
+      // Not only the own message: others may have written while live updates were down.
+      catchUp(chatId);
     },
+    // The chat shows whether it was sent.
+    onUnsure: catchUp,
   });
   const conversation = createConversation({
     chatRow: (id) => sidebar.chat(id),
@@ -126,6 +161,10 @@ function createShell(status) {
     onRead: (id) => sidebar.markRead(id),
     onError: failed,
   });
+
+  function catchUp(chatId) {
+    if (!stopped && chatId === conversation.current()) conversation.catchUp();
+  }
 
   async function refreshList() {
     if (listLoading) {
@@ -137,7 +176,7 @@ function createShell(status) {
       const data = await api("GET", "/api/sidebar");
       if (stopped) return;
       sidebar.render(data.sections, conversation.current());
-      conversation.redrawHeader();
+      conversation.listed();
     } catch (error) {
       failed(error);
     } finally {
@@ -150,6 +189,7 @@ function createShell(status) {
   }
 
   function signedIn(yes) {
+    teamsSignedIn = yes;
     sidebar.signedIn(yes);
     clearInterval(statusTimer);
     statusTimer = null;
@@ -159,10 +199,9 @@ function createShell(status) {
   async function checkStatus() {
     try {
       const next = await api("GET", "/api/status");
-      if (!stopped && next.teams_signed_in) {
-        signedIn(true);
-        refreshList();
-      }
+      if (stopped || next.teams_signed_in === teamsSignedIn) return;
+      signedIn(next.teams_signed_in);
+      refreshList();
     } catch (error) {
       failed(error);
     }
@@ -178,17 +217,35 @@ function createShell(status) {
     }
   }
 
+  // One per burst: the server fetches photos in batches.
+  function photosChanged() {
+    clearTimeout(photoTimer);
+    photoTimer = setTimeout(() => {
+      forgetMissing();
+      sidebar.redraw();
+      conversation.redraw();
+      for (const own of root.querySelectorAll(".own-avatar")) {
+        own.replaceChildren(face(status.me.id, status.me.name, parseInt(own.firstChild.style.width, 10)));
+      }
+    }, LIST_DEBOUNCE_MS);
+  }
+
   function connect() {
     if (stopped) return;
+    clearTimeout(retryTimer);
     const scheme = location.protocol === "https:" ? "wss" : "ws";
-    socket = new WebSocket(`${scheme}://${location.host}/api/live`);
-    socket.addEventListener("open", () => {
+    const ws = new WebSocket(`${scheme}://${location.host}/api/live`);
+    socket = ws;
+    heardAt = Date.now();
+    ws.addEventListener("open", () => {
+      heardAt = Date.now();
       // Back after a drop: whatever changed meanwhile was missed.
       if (reconnecting) changed(null);
       reconnecting = false;
       retry = RETRY_MIN_MS;
     });
-    socket.addEventListener("message", (event) => {
+    ws.addEventListener("message", (event) => {
+      heardAt = Date.now();
       let message;
       try {
         message = JSON.parse(event.data);
@@ -196,24 +253,51 @@ function createShell(status) {
         return;
       }
       if (message.type === "changed") changed(typeof message.chat === "string" ? message.chat : null);
+      if (message.type === "photos") photosChanged();
     });
-    socket.addEventListener("close", () => {
-      if (stopped) return;
+    ws.addEventListener("close", () => {
+      if (stopped || socket !== ws) return;
+      socket = null;
       reconnecting = true;
       const delay = retry;
       retry = Math.min(retry * 2, RETRY_MAX_MS);
-      // A refused upgrade may be a lost session: the status call tells.
-      setTimeout(async () => {
+      // A refused upgrade may be a lost session or an expired login: the status call tells.
+      retryTimer = setTimeout(async () => {
         if (stopped) return;
         try {
           await api("GET", "/api/status");
         } catch (error) {
           if (error instanceof AuthError) return signedOut();
         }
-        connect();
+        // The page may have come back and connected meanwhile.
+        if (socket === null) connect();
       }, delay);
     });
   }
+
+  function replaceDeadSocket() {
+    if (socket !== null && Date.now() - heardAt <= SILENT_MS) return;
+    reconnecting = true;
+    const dead = socket;
+    connect();
+    if (dead) dead.close();
+  }
+
+  // A phone stops the page in the background, and what happened meanwhile never reached it.
+  function resume() {
+    if (document.visibilityState !== "visible" || Date.now() - resumedAt < RESUME_ONCE_MS) return;
+    resumedAt = Date.now();
+    retry = RETRY_MIN_MS;
+    checkStatus();
+    refreshList();
+    conversation.catchUp();
+    replaceDeadSocket();
+  }
+
+  // Also while the page stays open, as when a phone changes networks.
+  const watchdog = setInterval(() => {
+    if (socket !== null) replaceDeadSocket();
+  }, PING_MS);
 
   function route() {
     const id = routeId();
@@ -221,10 +305,6 @@ function createShell(status) {
     root.classList.toggle("chat-open", id !== null);
     sidebar.select(id);
     conversation.open(id);
-  }
-
-  function visible() {
-    if (document.visibilityState === "visible") conversation.visible();
   }
 
   const root = el(
@@ -236,19 +316,25 @@ function createShell(status) {
   show(root);
   signedIn(status.teams_signed_in);
   window.addEventListener("hashchange", route);
-  document.addEventListener("visibilitychange", visible);
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("pageshow", resume);
   route();
   refreshList();
   connect();
 
   return {
+    checkStatus,
     stop() {
       stopped = true;
+      clearInterval(watchdog);
+      clearTimeout(retryTimer);
+      clearTimeout(photoTimer);
       clearTimeout(listTimer);
       clearTimeout(chatTimer);
       clearInterval(statusTimer);
       window.removeEventListener("hashchange", route);
-      document.removeEventListener("visibilitychange", visible);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", resume);
       if (socket) socket.close();
     },
   };
@@ -261,7 +347,7 @@ async function load() {
     shell = createShell(status);
   } catch (error) {
     if (error instanceof AuthError) signedOut();
-    else show(el("div", "token-page", el("p", "load-problem", "Could not load Rusty Teams. Reload the page to try again.")));
+    else show(el("div", "token-page", el("p", "load-problem", "Could not load Rusty Teams. ", reloadButton())));
   }
 }
 

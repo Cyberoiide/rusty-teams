@@ -1,5 +1,6 @@
 // The open chat (crates/app/src/views/conversation.rs and message_row.rs): header with the
-// "Chat" tab, the message timeline, the composer.
+// "Chat" tab, the message timeline, the composer. The server answers from its store; `sync` asks it
+// to read the chat from Teams, and only a chat known to be complete is marked read.
 import { api } from "./api.js";
 import { chatAvatar, face } from "./avatar.js";
 import { el, icon } from "./dom.js";
@@ -7,6 +8,9 @@ import { renderSpans } from "./spans.js";
 import { clock, dayLabel, sameDay } from "./time.js";
 
 const PAGE = 50;
+const MAX_PAGE = 100;
+// The list and the messages may time one message a little apart.
+const LIST_SLACK_MS = 1000;
 const AVATAR_SIZE = 28;
 const HEADER_AVATAR_SIZE = 36;
 const CORNER = 14;
@@ -78,29 +82,55 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   let refreshing = false;
   let again = false;
   let pinned = true;
+  let lastTop = 0;
   let lastRead = null;
+  // The last sync worked and nothing was missed since: what is shown is what Teams has.
+  let complete = false;
+  let syncing = 0;
+  // The server had no Teams to ask: ask again when it has news.
+  let offline = false;
+  // The time the chat list had at the last sync, so one unknown time asks once.
+  let listedAt = null;
 
   const header = el("header", "conv-header");
   const runway = el("div", "runway");
   const timeline = el("div", "timeline", runway);
-  const element = el("main", "island conversation empty", header, el("div", "header-divider"), timeline, composer.element);
+  const retry = el("button", "notice-action", "Try again");
+  retry.type = "button";
+  retry.addEventListener("click", () => sync());
+  const notice = el("div", "chat-notice", "Could not check Teams for new messages. ", retry);
+  notice.setAttribute("role", "status");
+  notice.hidden = true;
+  const element = el(
+    "main",
+    "island conversation empty",
+    header,
+    el("div", "header-divider"),
+    notice,
+    timeline,
+    composer.element,
+  );
 
   const atBottom = () => timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < BOTTOM_SLACK;
   function toBottom() {
     timeline.scrollTop = timeline.scrollHeight;
+    lastTop = timeline.scrollTop;
     pinned = true;
   }
 
   timeline.addEventListener("scroll", () => {
-    pinned = atBottom();
+    // Off the bottom without moving up: only the timeline got shorter, as when a notice appears.
+    if (atBottom()) pinned = true;
+    else if (timeline.scrollTop < lastTop) pinned = false;
+    lastTop = timeline.scrollTop;
     if (timeline.scrollTop < OLDER_THRESHOLD) loadOlder();
   });
   // Pictures and a growing composer change heights: stay at the newest message if there.
   runway.addEventListener("load", () => pinned && toBottom(), true);
   new ResizeObserver(() => pinned && toBottom()).observe(timeline);
 
-  const messagesPath = (id, before) =>
-    `/api/chats/${encode(id)}/messages?limit=${PAGE}${before ? `&before=${encode(before)}` : ""}`;
+  const messagesPath = (id, before, limit = PAGE) =>
+    `/api/chats/${encode(id)}/messages?limit=${limit}${before ? `&before=${encode(before)}` : ""}`;
 
   function drawHeader() {
     if (chatId === null) {
@@ -208,7 +238,7 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
 
   async function markRead() {
     const newest = messages[messages.length - 1];
-    if (!newest || newest.id === lastRead || document.visibilityState !== "visible") return;
+    if (!complete || !newest || newest.id === lastRead || document.visibilityState !== "visible") return;
     lastRead = newest.id;
     const id = chatId;
     try {
@@ -223,13 +253,16 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   async function loadOlder() {
     if (!more || loadingOlder === generation || messages.length === 0) return;
     const current = generation;
+    const oldest = messages[0].id;
     loadingOlder = current;
     try {
       const page = await api("GET", messagesPath(chatId, messages[0].at));
-      if (current !== generation) return;
+      // Also when a refresh started over from the newest page meanwhile: this one no longer fits.
+      if (current !== generation || messages[0].id !== oldest) return;
       const known = new Set(messages.map((message) => message.id));
       const older = page.messages.filter((message) => !known.has(message.id));
-      more = page.more && older.length > 0;
+      more = page.more;
+      if (older.length === 0) return;
       const fromBottom = timeline.scrollHeight - timeline.scrollTop;
       messages = [...older, ...messages];
       draw();
@@ -243,19 +276,24 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
 
   function merge(page) {
     const fetched = page.messages;
-    const newest = messages[messages.length - 1];
-    // More new messages than one page: the gap cannot be filled, so start from the newest page.
-    if (!newest || (page.more && fetched.length > 0 && fetched[0].at > newest.at)) {
+    // This page does not reach back to a shown message, so some between may be missing: start over
+    // from the newest page.
+    const apart =
+      fetched.length > 0 && fetched[0].at > messages[0]?.at && !messages.some((message) => message.id === fetched[0].id);
+    if (messages.length === 0 || (page.more && apart)) {
       messages = fetched;
       more = page.more;
       return;
     }
     const byId = new Map(messages.map((message) => [message.id, message]));
     for (const message of fetched) byId.set(message.id, message);
+    if (fetched.length > 0 && fetched[0].at <= messages[0].at) more = page.more;
     messages = [...byId.values()].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   }
 
-  // Fetches the newest page again; one fetch at a time, and one more if asked meanwhile.
+  // Fetches the newest messages again; one fetch at a time, and one more if asked meanwhile.
+  // shortcut: an edit further back than MAX_PAGE messages shows once the chat is opened again,
+  // fetch the one message if that is ever missed.
   async function refresh() {
     if (chatId === null) return;
     if (refreshing) {
@@ -265,9 +303,10 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     refreshing = true;
     const current = generation;
     try {
-      const page = await api("GET", messagesPath(chatId, null));
+      const limit = Math.min(Math.max(messages.length, PAGE), MAX_PAGE);
+      const page = await api("GET", messagesPath(chatId, null, limit));
       if (current !== generation) return;
-      const bottom = atBottom();
+      const bottom = pinned || atBottom();
       const top = timeline.scrollTop;
       merge(page);
       draw();
@@ -281,8 +320,48 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       if (again) {
         again = false;
         refresh();
+      } else {
+        syncIfMissed();
       }
     }
+  }
+
+  // The chat list knows a newer message than the timeline shows: it was missed on the way.
+  function syncIfMissed() {
+    const chat = chatId === null ? null : chatRow(chatId);
+    const newest = messages[messages.length - 1];
+    if (!chat || !chat.at || !newest || syncing > 0 || refreshing || chat.at === listedAt) return;
+    if (new Date(chat.at) - new Date(newest.at) > LIST_SLACK_MS) sync();
+  }
+
+  // Has the server read what it lacks from Teams, then shows it and marks the chat read.
+  async function sync() {
+    if (chatId === null) return;
+    const current = generation;
+    const row = chatRow(chatId);
+    listedAt = row ? row.at : null;
+    complete = false;
+    syncing += 1;
+    try {
+      const answer = await api("POST", `/api/chats/${encode(chatId)}/sync`);
+      if (current !== generation) return;
+      complete = answer.synced;
+      offline = !answer.synced;
+      notice.hidden = true;
+    } catch (error) {
+      if (current === generation) notice.hidden = false;
+      onError(error);
+      return;
+    } finally {
+      syncing -= 1;
+    }
+    await refresh();
+  }
+
+  // What the store has at once, then what Teams has.
+  function catchUp() {
+    refresh();
+    sync();
   }
 
   return {
@@ -294,6 +373,9 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       messages = [];
       more = false;
       lastRead = null;
+      complete = false;
+      listedAt = null;
+      notice.hidden = true;
       element.classList.toggle("empty", id === null);
       composer.setChat(id);
       drawHeader();
@@ -306,7 +388,7 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
         more = page.more;
         draw();
         toBottom();
-        markRead();
+        await sync();
         // A first page that does not fill the view cannot scroll, so no scroll event asks for
         // older messages: ask until it overflows, the chat has no more, or a load adds nothing.
         while (current === generation && more && timeline.scrollTop < OLDER_THRESHOLD) {
@@ -322,9 +404,22 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     },
     current: () => chatId,
     changed: refresh,
-    redrawHeader: drawHeader,
-    visible() {
-      markRead();
+    catchUp,
+    // After a new chat list.
+    listed() {
+      drawHeader();
+      if (offline && syncing === 0) sync();
+      else syncIfMissed();
+    },
+    // New photos: the faces are drawn again.
+    redraw() {
+      drawHeader();
+      if (messages.length === 0) return;
+      const bottom = pinned || atBottom();
+      const top = timeline.scrollTop;
+      draw();
+      if (bottom) toBottom();
+      else timeline.scrollTop = top;
     },
   };
 }

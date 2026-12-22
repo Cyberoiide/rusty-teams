@@ -132,6 +132,7 @@ export function createSidebar(me) {
 
   return {
     element,
+    redraw: draw,
     render(sections, openId) {
       last = { ...last, sections, openId };
       draw();
