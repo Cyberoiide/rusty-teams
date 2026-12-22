@@ -9691,6 +9691,7 @@ dependencies = [
  "store",
  "subtle",
  "teams-core",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.28.0",
 ]

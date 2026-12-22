@@ -28,6 +28,7 @@ session.workspace = true
 store.workspace = true
 subtle = "2"
 teams-core.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]

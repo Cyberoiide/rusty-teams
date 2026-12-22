@@ -1,6 +1,8 @@
 mod deliver;
+mod demo;
 mod signin;
 mod sync;
+mod web;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -49,6 +51,14 @@ pub struct Arguments {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     read_only: bool,
+    /// Serve invented chats and start no browser and no sync, for screenshots and tests. The
+    /// MCP token is `demo`, so it only listens on a loopback address.
+    #[arg(
+        long,
+        env = "TEAMS_SERVER_DEMO",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    demo: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -168,8 +178,55 @@ pub struct Runtime {
 
 /// Routes served beside `/mcp`, behind the host check only: the sign-in page checks the token
 /// itself.
-fn routes(runtime: Arc<Runtime>) -> axum::Router {
-    signin::routes(runtime)
+fn routes(runtime: Arc<Runtime>, web: Arc<web::WebState>) -> axum::Router {
+    signin::routes(runtime).merge(web::routes(web))
+}
+
+/// The token of `--demo`, which serves fake data on a loopback address only.
+const DEMO_TOKEN: &str = "demo";
+
+async fn run_demo(arguments: Arguments) -> Result<(), String> {
+    if !arguments.listen.ip().is_loopback() {
+        return Err(
+            "--demo only listens on a loopback address: pass --listen 127.0.0.1:<port>".to_owned(),
+        );
+    }
+    let dir = tempfile::tempdir().map_err(|error| format!("cannot make a temp folder: {error}"))?;
+    let path = dir.path().join("teams.db");
+    let store = Arc::new(
+        Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
+    );
+    demo::fill(&store).map_err(|error| format!("cannot fill the demo data: {error}"))?;
+    let source = Arc::new(AppSource::new(store.clone()));
+    // Read only: nothing delivers what an agent would write.
+    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hub = AgentHub::new(store.clone(), server_policy(true), ui_tx);
+    let state = Arc::new(web::WebState {
+        store,
+        engine: tokio::sync::OnceCell::new(),
+        source: source.clone(),
+        token: DEMO_TOKEN.to_owned(),
+        changes: tokio::sync::broadcast::channel(64).0,
+        signed_in: Arc::new(|| Box::pin(async { false })),
+    });
+    let handle = mcp::start_with(
+        hub,
+        source as Arc<dyn TeamsSource>,
+        ServerOptions {
+            addr: arguments.listen,
+            allowed_hosts: arguments.allowed_hosts,
+            routes: web::routes(state),
+        },
+        DEMO_TOKEN.to_owned(),
+    )
+    .await
+    .map_err(|error| format!("cannot start the server: {error}"))?;
+    log::info!("demo mode: fake data");
+    log::info!("web app on http://{}/", handle.addr);
+    shutdown_signal().await;
+    log::info!("stopping");
+    handle.shutdown().await;
+    Ok(())
 }
 
 fn data_dir(arguments: &Arguments) -> Result<PathBuf, String> {
@@ -182,6 +239,9 @@ fn data_dir(arguments: &Arguments) -> Result<PathBuf, String> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), String> {
+    if arguments.demo {
+        return run_demo(arguments).await;
+    }
     let path = data_dir(&arguments)?.join("teams.db");
     let store = Arc::new(
         Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
@@ -242,6 +302,20 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         browser: browser.clone(),
         token: token.clone(),
     });
+    let web = Arc::new(web::WebState {
+        store: store.clone(),
+        engine: tokio::sync::OnceCell::new(),
+        source: source.clone(),
+        token: token.clone(),
+        changes: tokio::sync::broadcast::channel(64).0,
+        signed_in: {
+            let browser = browser.clone();
+            Arc::new(move || {
+                let browser = browser.clone();
+                Box::pin(async move { browser.teams_sign_in_ready().await })
+            })
+        },
+    });
     // Up before sign-in, so the sign-in page is reachable. Reads answer NotConnected until then;
     // writes and reactions are taken, and those still waiting at sign-in are answered stale, unsent.
     let handle = mcp::start_with(
@@ -250,7 +324,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         ServerOptions {
             addr: arguments.listen,
             allowed_hosts: arguments.allowed_hosts,
-            routes: routes(runtime),
+            routes: routes(runtime, web),
         },
         token,
     )

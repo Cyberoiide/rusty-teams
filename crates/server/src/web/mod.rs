@@ -1,0 +1,174 @@
+//! The web app: static files for Rusty Teams in a browser. Everything is embedded, nothing is
+//! read from disk. Later tasks add the authenticated JSON API next to these routes.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use agent_source::AppSource;
+use axum::Router;
+use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::http::{Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use store::Store;
+use tokio::sync::{OnceCell, broadcast};
+
+use crate::Engine;
+
+const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self'; font-src 'self'";
+const HTML: &str = "text/html; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+const FONT: &str = "font/ttf";
+const SVG: &str = "image/svg+xml";
+
+/// Whether Teams is signed in. A future because the real check asks the browser.
+pub type SignedIn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Something changed: the chat that did, or `None` when the chat list did.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub chat: Option<String>,
+}
+
+/// What the web routes share. Later tasks read the fields the shell does not use yet.
+#[allow(dead_code)]
+pub struct WebState {
+    pub store: Arc<Store>,
+    /// Set once sync is ready.
+    pub engine: OnceCell<Arc<Engine>>,
+    pub source: Arc<AppSource>,
+    pub token: String,
+    pub changes: broadcast::Sender<Change>,
+    pub signed_in: SignedIn,
+}
+
+pub fn routes(state: Arc<WebState>) -> Router {
+    Router::new().fallback(files).with_state(state)
+}
+
+async fn files(method: Method, uri: Uri) -> Response {
+    if method != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some((body, content_type)) = asset(uri.path()) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    (
+        [(CONTENT_TYPE, content_type), (CONTENT_SECURITY_POLICY, CSP)],
+        body,
+    )
+        .into_response()
+}
+
+/// The fixed list of files the page may ask for.
+fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+    let found: (&'static [u8], &'static str) = match path {
+        "/" | "/index.html" => (include_bytes!("../../web/index.html"), HTML),
+        "/app.js" => (include_bytes!("../../web/app.js"), JS),
+        "/app.css" => (include_bytes!("../../web/app.css"), CSS),
+        "/theme.css" => (include_bytes!("../../web/theme.css"), CSS),
+        "/fonts/GoogleSansFlex-Regular.ttf" => (
+            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-Regular.ttf"),
+            FONT,
+        ),
+        "/fonts/GoogleSansFlex-SemiBold.ttf" => (
+            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-SemiBold.ttf"),
+            FONT,
+        ),
+        "/fonts/GoogleSansFlex-Bold.ttf" => (
+            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-Bold.ttf"),
+            FONT,
+        ),
+        "/fonts/GoogleSansFlex-Italic.ttf" => (
+            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-Italic.ttf"),
+            FONT,
+        ),
+        "/symbols/arrow_back.svg" => (
+            include_bytes!("../../../app/assets/symbols/arrow_back.svg"),
+            SVG,
+        ),
+        "/symbols/send.svg" => (include_bytes!("../../../app/assets/symbols/send.svg"), SVG),
+        "/symbols/add.svg" => (include_bytes!("../../../app/assets/symbols/add.svg"), SVG),
+        _ => return None,
+    };
+    Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn start() -> std::net::SocketAddr {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let state = Arc::new(WebState {
+            store: store.clone(),
+            engine: OnceCell::new(),
+            source: Arc::new(AppSource::new(store)),
+            token: "t".to_owned(),
+            changes: broadcast::channel(4).0,
+            signed_in: Arc::new(|| Box::pin(async { false })),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes(state)).await });
+        addr
+    }
+
+    /// The head of the answer, lowercased: status line and headers.
+    async fn head(addr: std::net::SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+        text.split("\r\n\r\n").next().unwrap_or_default().to_owned()
+    }
+
+    #[tokio::test]
+    async fn serves_the_page_with_csp() {
+        let addr = start().await;
+        let page = head(addr, "/").await;
+        assert!(page.starts_with("http/1.1 200"), "{page}");
+        assert!(
+            page.contains("content-type: text/html; charset=utf-8"),
+            "{page}"
+        );
+        assert!(
+            page.contains(&format!("content-security-policy: {CSP}")),
+            "{page}"
+        );
+        let script = head(addr, "/app.js").await;
+        assert!(script.contains("content-type: text/javascript"), "{script}");
+        let font = head(addr, "/fonts/GoogleSansFlex-Regular.ttf").await;
+        assert!(font.starts_with("http/1.1 200") && font.contains("content-type: font/ttf"));
+        let symbol = head(addr, "/symbols/send.svg").await;
+        assert!(symbol.contains("content-type: image/svg+xml"), "{symbol}");
+        assert!(head(addr, "/nope.js").await.starts_with("http/1.1 404"));
+    }
+
+    #[test]
+    fn page_scripts_build_no_html_strings() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/web");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "js") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for banned in [
+                    "innerHTML",
+                    "outerHTML",
+                    "insertAdjacentHTML",
+                    "document.write",
+                ] {
+                    assert!(!text.contains(banned), "{} uses {banned}", path.display());
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
+    }
+}
