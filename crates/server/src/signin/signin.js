@@ -3,6 +3,8 @@
 const TOKEN_KEY = 'teams-server-token';
 const RECONNECT_MS = 2000;
 const UNAUTHORIZED = 4401;
+// The server drops longer text whole.
+const MAX_TEXT_BYTES = 4096;
 // Named keys go as `key` events; Enter carries '\r' so it submits a form, as a real key does.
 const NAMED_KEYS = {
   Enter: '\r', Tab: '', Backspace: '', Escape: '',
@@ -65,6 +67,19 @@ function send(message) {
   if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 }
 
+// Cut at a character boundary so the UTF-8 form fits MAX_TEXT_BYTES.
+function sendText(text) {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let kept = '';
+  for (const character of text) {
+    bytes += encoder.encode(character).length;
+    if (bytes > MAX_TEXT_BYTES) break;
+    kept += character;
+  }
+  if (kept) send({ type: 'text', text: kept });
+}
+
 // From the displayed size of the image to its own pixels.
 function point(event) {
   const box = screen.getBoundingClientRect();
@@ -104,7 +119,7 @@ screen.addEventListener('keydown', (event) => {
   const shortcut = (event.ctrlKey || event.metaKey) && !event.getModifierState('AltGraph');
   if ([...event.key].length === 1 && !shortcut) {
     event.preventDefault();
-    send({ type: 'text', text: event.key });
+    sendText(event.key);
   }
 });
 screen.addEventListener('keyup', (event) => {
@@ -116,7 +131,7 @@ screen.addEventListener('keyup', (event) => {
 document.addEventListener('paste', (event) => {
   if (document.activeElement !== screen) return;
   event.preventDefault();
-  send({ type: 'text', text: event.clipboardData.getData('text') });
+  sendText(event.clipboardData.getData('text'));
 });
 
 connect();

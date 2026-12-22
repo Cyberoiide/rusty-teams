@@ -30,6 +30,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const UNAUTHORIZED: u16 = 4401;
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client that takes no message for this long (asleep, half-open TCP) counts as gone.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn routes(runtime: Arc<Runtime>) -> Router {
     Router::new()
@@ -220,7 +222,8 @@ async fn stream(
                 if !is_open(&message) {
                     return false;
                 }
-                // Anything else, or a message out of bounds, is dropped without a trace.
+                // A non-text message, bad JSON, or input `cdp_command` refuses is dropped without a
+                // trace. A message over the size limit is a socket error and ends the stream above.
                 let Some(Ok(Message::Text(text))) = message else { continue };
                 let Ok(message) = serde_json::from_str::<ClientMessage>(text.as_str()) else { continue };
                 if let Some((method, params)) = cdp_command(&message, scale) {
@@ -232,7 +235,11 @@ async fn stream(
                 if send(socket, status_message(signed_in)).await.is_err() {
                     return false;
                 }
-                if signed_in || current_target(browser).await.as_deref() != Some(target) {
+                // A failed tab listing is no reason to restart: a closed tab ends `events`.
+                let moved = current_target(browser)
+                    .await
+                    .is_some_and(|picked| picked != target);
+                if signed_in || moved {
                     return true;
                 }
             }
@@ -253,8 +260,17 @@ async fn call(
         .ok()
 }
 
-async fn send(socket: &mut WebSocket, text: String) -> Result<(), axum::Error> {
-    socket.send(Message::Text(text.into())).await
+async fn send(socket: &mut WebSocket, text: String) -> Result<(), ()> {
+    bounded(socket.send(Message::Text(text.into()))).await
+}
+
+/// `send`, failed when it is not done within [`SEND_TIMEOUT`], so a stalled client ends the
+/// stream and the screencast is stopped and detached.
+async fn bounded<E>(send: impl std::future::Future<Output = Result<(), E>>) -> Result<(), ()> {
+    match tokio::time::timeout(SEND_TIMEOUT, send).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
 }
 
 fn status_message(signed_in: bool) -> String {
@@ -395,6 +411,16 @@ mod tests {
         assert_eq!(read_frame(&params).unwrap().scale, None);
         assert!(read_frame(&json!({"data": "AAAA", "sessionId": 9})).is_some());
         assert!(read_frame(&json!({"sessionId": 9, "metadata": {}})).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_the_client_never_takes_fails() {
+        assert_eq!(
+            bounded(std::future::pending::<Result<(), ()>>()).await,
+            Err(())
+        );
+        assert_eq!(bounded(async { Ok::<(), ()>(()) }).await, Ok(()));
+        assert_eq!(bounded(async { Err::<(), _>("closed") }).await, Err(()));
     }
 
     #[test]
