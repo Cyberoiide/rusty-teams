@@ -19,6 +19,14 @@ pub async fn run(
     while let Some(event) = events.recv().await {
         match event {
             UiEvent::ProposalChanged(proposal) if proposal.direct => {
+                if !still_pending(&hub, &proposal) {
+                    log::info!(
+                        "proposal {} in {} was replaced before sending, skipped",
+                        proposal.id,
+                        proposal.conversation_id
+                    );
+                    continue;
+                }
                 let outcome = match send(&engine, &store, &proposal).await {
                     Ok(()) => {
                         log::info!(
@@ -40,12 +48,33 @@ pub async fn run(
                 hub.resolve(&proposal.id, outcome);
             }
             UiEvent::ReactionProposalChanged(reaction) if reaction.direct => {
+                if !reaction_still_pending(&hub, &reaction) {
+                    log::info!(
+                        "reaction {} in {} was replaced before sending, skipped",
+                        reaction.id,
+                        reaction.conversation_id
+                    );
+                    continue;
+                }
                 let outcome = react(&engine, &reaction).await;
                 hub.resolve_reaction(&reaction.id, outcome);
             }
             _ => {}
         }
     }
+}
+
+/// The hub keeps one pending proposal per conversation: a newer one supersedes the queued one.
+pub fn still_pending(hub: &AgentHub, proposal: &Proposal) -> bool {
+    hub.pending_proposal(&proposal.conversation_id)
+        .is_some_and(|pending| pending.id == proposal.id)
+}
+
+/// One pending reaction per message: a newer one supersedes the queued one.
+pub fn reaction_still_pending(hub: &AgentHub, reaction: &ReactionProposal) -> bool {
+    hub.pending_reactions(&reaction.conversation_id)
+        .iter()
+        .any(|pending| pending.id == reaction.id)
 }
 
 async fn send(engine: &Engine, store: &Store, proposal: &Proposal) -> Result<(), String> {
@@ -245,6 +274,37 @@ mod tests {
                 thread_root_id: None
             }
         );
+    }
+
+    #[test]
+    fn superseded_proposals_are_not_delivered() {
+        let store = Arc::new(store::Store::open_in_memory().unwrap());
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        let hub = mcp::AgentHub::new(store, crate::server_policy(false), sender);
+        let new = |text: &str| mcp::NewProposal {
+            conversation_id: "19:c@thread.v2".to_owned(),
+            text: text.to_owned(),
+            direct: true,
+            ..mcp::NewProposal::default()
+        };
+        let first = hub.add_proposal(new("one")).unwrap();
+        assert!(super::still_pending(&hub, &first));
+        let second = hub.add_proposal(new("two")).unwrap();
+        assert!(!super::still_pending(&hub, &first));
+        assert!(super::still_pending(&hub, &second));
+
+        let reaction = |emoji: &str| mcp::NewReactionProposal {
+            conversation_id: "19:c@thread.v2".to_owned(),
+            message_id: "m1".to_owned(),
+            emoji: emoji.to_owned(),
+            direct: true,
+            ..mcp::NewReactionProposal::default()
+        };
+        let first = hub.add_reaction_proposal(reaction("\u{1F44D}")).unwrap();
+        assert!(super::reaction_still_pending(&hub, &first));
+        let second = hub.add_reaction_proposal(reaction("\u{2764}")).unwrap();
+        assert!(!super::reaction_still_pending(&hub, &first));
+        assert!(super::reaction_still_pending(&hub, &second));
     }
 
     #[test]

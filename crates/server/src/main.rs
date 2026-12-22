@@ -92,22 +92,71 @@ fn needs_sign_in(error: &session::Error) -> bool {
         || error.teams_session_expired()
 }
 
-/// Error text fit for a log line. A service answer can quote message content, so of an HTTP
-/// error only its status is kept, and chat service texts are dropped.
+/// Error text fit for a log line. A service answer, a parser error or a page exception can quote
+/// message content, so those become fixed text; an HTTP error keeps only its status. The matches
+/// are exhaustive so a new variant has to be classified here.
 pub fn loggable(error: &teams_core::Error) -> String {
+    use teams_core::Error;
     match error {
-        teams_core::Error::Graph(graph::Error::Session(inner)) => loggable_session(inner),
-        teams_core::Error::Folders(_) => "chat service error".to_owned(),
-        other => other.to_string(),
+        Error::Graph(inner) => loggable_graph(inner),
+        Error::Folders(_) => "chat service error".to_owned(),
+        Error::Store(_) => "cache database error".to_owned(),
+        Error::Io(_)
+        | Error::UnknownConversation(_)
+        | Error::GifsDisabled
+        | Error::Unsupported(_)
+        | Error::BannerImage(_)
+        | Error::ChatPicture(_)
+        | Error::PostedWithoutBanner
+        | Error::StaleOlderLink => error.to_string(),
+    }
+}
+
+fn loggable_graph(error: &graph::Error) -> String {
+    use graph::Error;
+    match error {
+        Error::Session(inner) => loggable_session(inner),
+        Error::Parse(_) => "unexpected Graph answer".to_owned(),
+        Error::Decode(_) => "cannot decode a binary answer".to_owned(),
+        Error::Upload(_) => "upload failed".to_owned(),
+        Error::SharingDenied(_) => "sharing denied".to_owned(),
+        Error::Download(_) => "download failed".to_owned(),
+        Error::ForeignNextLink | Error::NotAMember | Error::EmptyUpload => error.to_string(),
     }
 }
 
 pub fn loggable_session(error: &session::Error) -> String {
+    use session::Error;
     match error {
-        session::Error::Api { status, .. } => format!("HTTP {status}"),
+        Error::Api { status, .. } => format!("HTTP {status}"),
         error if needs_sign_in(error) => sign_in_message(error),
-        other => other.to_string(),
+        Error::Cdp(_) => "browser protocol error".to_owned(),
+        Error::WriteInterrupted(_) => {
+            "tab connection lost during a write; it may have been sent".to_owned()
+        }
+        Error::NoBrowser { .. }
+        | Error::NoAppTab
+        | Error::LoginRequired(_)
+        | Error::NoFreshToken { .. } => error.to_string(),
     }
+}
+
+/// The server shares its host: it may only drive the browser it started, over the pipe. A port
+/// (Firefox, or `TEAMS_DEBUG_PORT`) lets any local program drive it, and a relaunch kills
+/// whatever listens on that port.
+fn require_pipe(config: &browser::Config) -> Result<(), String> {
+    if config.engine == browser::Engine::Firefox {
+        return Err(
+            "teams-server needs Chrome or Chromium; Firefox is not supported. Install Chromium or google-chrome.".to_owned(),
+        );
+    }
+    if !config.uses_pipe() {
+        return Err(format!(
+            "teams-server talks to Chromium over its debugging pipe only: unset {} and start again",
+            browser::DEBUG_PORT_ENV
+        ));
+    }
+    Ok(())
 }
 
 /// What the sign-in page (step 2) needs.
@@ -147,11 +196,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let config =
         browser::Config::detect_with_profile_names("teams-server-chrome", "teams-server-firefox")
             .map_err(|error| format!("no browser: {error}"))?;
-    if config.engine == browser::Engine::Firefox {
-        return Err(
-            "teams-server needs Chrome or Chromium; Firefox is not supported. Install Chromium or google-chrome.".to_owned(),
-        );
-    }
+    require_pipe(&config)?;
     let browser = browser::Browser::new(config);
     browser
         .ensure_running()
@@ -159,10 +204,14 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         .map_err(|error| format!("cannot start the headless browser: {error}"))?;
     log::info!("headless browser running");
     // Relaunches Chromium when it dies or hangs; sync goes on over the new pipe.
+    // Every launch here is headless and writes that to the profile's mode file, which is the
+    // mode `restart_hung` reads back: a relaunch stays headless.
     let mut watchdog =
         browser::Watchdog::spawn(browser.clone(), browser::WatchdogConfig::default());
+    // The handle stays here to be stopped at shutdown; only its events move to the logger.
+    let mut events = std::mem::replace(&mut watchdog.events, tokio::sync::mpsc::channel(1).1);
     tokio::spawn(async move {
-        while let Some(event) = watchdog.events.recv().await {
+        while let Some(event) = events.recv().await {
             log::info!("browser: {event:?}");
         }
     });
@@ -201,8 +250,11 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let connect = tokio::spawn(connect(browser.clone(), session, store, source, hub, ui_rx));
     shutdown_signal().await;
     log::info!("stopping");
+    // A send cut off here stays pending in the store; it is not re-sent on the next start.
     connect.abort();
     handle.shutdown().await;
+    // Before the browser stops, or the watchdog would start it again.
+    watchdog.stop();
     if let Err(error) = browser.stop().await {
         log::warn!("browser did not stop: {error}");
     }
@@ -326,6 +378,39 @@ mod tests {
             serde_json::json!({ "error": { "message": "echoed message text" } }),
         )));
         assert_eq!(loggable(&error), "HTTP 400");
+    }
+
+    #[test]
+    fn logged_parse_errors_are_fixed_text() {
+        let parse = serde_json::from_str::<u32>("\"secret message text\"").unwrap_err();
+        let error = teams_core::Error::Graph(graph::Error::Parse(parse));
+        assert_eq!(loggable(&error), "unexpected Graph answer");
+        let upload = teams_core::Error::Graph(graph::Error::Upload("secret".to_owned()));
+        assert_eq!(loggable(&upload), "upload failed");
+        let cdp = teams_core::Error::Graph(graph::Error::Session(session::Error::Cdp(
+            "secret".to_owned(),
+        )));
+        assert_eq!(loggable(&cdp), "browser protocol error");
+    }
+
+    #[test]
+    fn only_a_piped_chromium_is_accepted() {
+        let to_local = |path: &str| path.to_owned();
+        let inputs = browser::ConfigInputs {
+            windows_variables: Default::default(),
+            linux_data_dir: Some("/data".into()),
+            home_dir: Some("/home/test".into()),
+            to_local: &to_local,
+        };
+        let config =
+            browser::Config::resolve(browser::Platform::Linux, browser::DEFAULT_PORT, &inputs)
+                .unwrap();
+        assert_eq!(require_pipe(&config), Ok(()));
+        let ported = require_pipe(&config.clone().with_debug_port(9222)).unwrap_err();
+        assert!(ported.contains(browser::DEBUG_PORT_ENV));
+        let mut firefox = config;
+        firefox.engine = browser::Engine::Firefox;
+        assert!(require_pipe(&firefox).unwrap_err().contains("Firefox"));
     }
 
     #[test]
