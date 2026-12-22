@@ -72,7 +72,9 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   let messages = [];
   let more = false;
   let generation = 0;
-  let loadingOlder = false;
+  // The generation (open chat) whose older page is in flight: a late answer for another chat
+  // neither blocks nor frees this one.
+  let loadingOlder = null;
   let refreshing = false;
   let again = false;
   let pinned = true;
@@ -219,9 +221,9 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   }
 
   async function loadOlder() {
-    if (!more || loadingOlder || messages.length === 0) return;
-    loadingOlder = true;
+    if (!more || loadingOlder === generation || messages.length === 0) return;
     const current = generation;
+    loadingOlder = current;
     try {
       const page = await api("GET", messagesPath(chatId, messages[0].at));
       if (current !== generation) return;
@@ -235,7 +237,7 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     } catch (error) {
       onError(error);
     } finally {
-      loadingOlder = false;
+      if (loadingOlder === current) loadingOlder = null;
     }
   }
 

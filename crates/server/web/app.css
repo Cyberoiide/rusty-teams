@@ -1138,6 +1138,13 @@ sub {
   }
 }
 
+/* Any touch screen (an iPad, a phone on its side) zooms into text under 16 px on focus. */
+@media (pointer: coarse) {
+  .composer-input {
+    font-size: 16px;
+  }
+}
+
 /* Phone, below 700: one pane at a time, full screen, no title bar and no rail. #/ shows the
    list, #/chat/<id> the chat with a back arrow (.shell.chat-open, set by app.js). The page
    follows the visible viewport (--view-height, --view-top from app.js), so the composer stays
