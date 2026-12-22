@@ -91,6 +91,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   let offline = false;
   // The time the chat list had at the last sync, so one unknown time asks once.
   let listedAt = null;
+  // The row drawn for each message id, with the key of what it shows.
+  let rows = new Map();
 
   function tryAgain(onClick) {
     const button = el("button", "notice-action", "Try again");
@@ -219,25 +221,40 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     return el("div", "others", lead, column);
   }
 
+  function timelineRow(message, hasPrev, hasNext, day) {
+    const row = el("div", "msg-row");
+    if (day !== null) row.append(el("div", "day-separator", el("span", null, day)));
+    if (message.system) {
+      row.append(el("div", "system-line", message.system));
+      return row;
+    }
+    const body = messageRow(message, hasPrev, hasNext);
+    body.style.paddingTop = `${hasPrev ? SERIES_GAP : SERIES_START_GAP}px`;
+    row.append(body);
+    return row;
+  }
+
+  // A row whose message did not change keeps its node, and stays in the page while others come and
+  // go: a node taken out loses its text selection, a touch on it and a playing video.
   function draw() {
-    const rows = messages.map((message, index) => {
+    const drawn = new Map();
+    messages.forEach((message, index) => {
       const previous = messages[index - 1];
       const at = new Date(message.at);
-      const row = el("div", "msg-row");
-      if (!previous || !sameDay(new Date(previous.at), at)) {
-        row.append(el("div", "day-separator", el("span", null, dayLabel(at))));
-      }
-      if (message.system) {
-        row.append(el("div", "system-line", message.system));
-        return row;
-      }
-      const hasPrev = joins(previous, message);
-      const body = messageRow(message, hasPrev, joins(message, messages[index + 1]));
-      body.style.paddingTop = `${hasPrev ? SERIES_GAP : SERIES_START_GAP}px`;
-      row.append(body);
-      return row;
+      const day = !previous || !sameDay(new Date(previous.at), at) ? dayLabel(at) : null;
+      const shown = [message, joins(previous, message), joins(message, messages[index + 1]), day];
+      const key = JSON.stringify(shown);
+      const kept = rows.get(message.id);
+      drawn.set(message.id, kept && kept.key === key ? kept : { key, node: timelineRow(...shown) });
     });
-    runway.replaceChildren(...rows);
+    rows = drawn;
+    const nodes = new Set([...rows.values()].map((row) => row.node));
+    for (const child of [...runway.children]) if (!nodes.has(child)) child.remove();
+    let next = runway.firstChild;
+    for (const node of nodes) {
+      if (node === next) next = next.nextSibling;
+      else runway.insertBefore(node, next);
+    }
   }
 
   async function markRead() {
@@ -312,11 +329,10 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       const page = await api("GET", messagesPath(chatId, null, limit));
       if (current !== generation) return;
       const bottom = pinned || atBottom();
-      const top = timeline.scrollTop;
       merge(page);
       draw();
+      // Not at the bottom the position is left alone: setting it stops a scroll on iOS.
       if (bottom) toBottom();
-      else timeline.scrollTop = top;
       markRead();
     } catch (error) {
       onError(error);
@@ -383,6 +399,7 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       lastRead = null;
       complete = false;
       listedAt = null;
+      rows.clear();
       notice.hidden = true;
       element.classList.toggle("empty", id === null);
       composer.setChat(id);
@@ -430,6 +447,7 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       if (messages.length === 0) return;
       const bottom = pinned || atBottom();
       const top = timeline.scrollTop;
+      rows.clear();
       draw();
       if (bottom) toBottom();
       else timeline.scrollTop = top;
