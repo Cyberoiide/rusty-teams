@@ -9674,20 +9674,25 @@ version = "0.10.1"
 dependencies = [
  "agent-source",
  "axum",
+ "base64 0.22.1",
  "browser",
  "chatsvc",
  "chrono",
  "clap",
  "directories",
  "env_logger",
+ "futures-util",
  "graph",
  "log",
  "mcp",
+ "serde",
  "serde_json",
  "session",
  "store",
+ "subtle",
  "teams-core",
  "tokio",
+ "tokio-tungstenite 0.28.0",
 ]
 
 [[package]]

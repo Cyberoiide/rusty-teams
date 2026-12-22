@@ -1,0 +1,526 @@
+//! The sign-in page: streams the browser's login tab as JPEG frames over a WebSocket and sends
+//! the user's clicks and keys back to it. Frames are screenshots of the Microsoft login and the
+//! input carries passwords: nothing here is logged or written to disk.
+
+pub mod input;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use base64::Engine as _;
+use browser::{Browser, PipeConnection};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::time::{Interval, MissedTickBehavior};
+
+use crate::Runtime;
+use input::{ClientMessage, cdp_command};
+
+const PAGE: &str = include_str!("page.html");
+const SCRIPT: &str = include_str!("signin.js");
+const CSP: &str = "default-src 'self'; img-src data:; connect-src 'self'";
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const UNAUTHORIZED: u16 = 4401;
+const STATUS_EVERY: Duration = Duration::from_secs(2);
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client that takes no message for this long (asleep, half-open TCP) counts as gone.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn routes(runtime: Arc<Runtime>) -> Router {
+    Router::new()
+        .route("/signin", get(page))
+        .route("/signin.js", get(script))
+        .route("/signin/ws", get(websocket))
+        .with_state(runtime)
+}
+
+async fn page() -> Response {
+    (
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CONTENT_SECURITY_POLICY, CSP),
+        ],
+        PAGE,
+    )
+        .into_response()
+}
+
+async fn script() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], SCRIPT).into_response()
+}
+
+async fn websocket(State(runtime): State<Arc<Runtime>>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| serve(socket, runtime))
+}
+
+/// The login tab to show: the newest login page, else the Teams tab.
+pub fn pick_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
+    tabs.iter()
+        .rev()
+        .find(|tab| tab.login)
+        .or_else(|| tabs.iter().find(|tab| tab.app == Some(browser::App::Teams)))
+}
+
+async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
+    if !authenticate(&mut socket, &runtime.token).await {
+        let close = CloseFrame {
+            code: UNAUTHORIZED,
+            reason: "unauthorized".into(),
+        };
+        let _ = socket.send(Message::Close(Some(close))).await;
+        return;
+    }
+    let mut ticker = tokio::time::interval(STATUS_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Each pass waits for a tick, so a lost tab or a closed pipe is retried after a pause.
+    while wait_tick(&mut socket, &mut ticker).await {
+        let signed_in = runtime.browser.teams_sign_in_ready().await;
+        if send(&mut socket, status_message(signed_in)).await.is_err() {
+            return;
+        }
+        if signed_in {
+            continue;
+        }
+        let (Some(pipe), Some(target)) = (
+            runtime.browser.pipe(),
+            current_target(&runtime.browser).await,
+        ) else {
+            continue;
+        };
+        if !cast(&mut socket, &runtime.browser, &mut ticker, &pipe, &target).await {
+            return;
+        }
+    }
+}
+
+/// True when the first message, within [`AUTH_TIMEOUT`], is `auth` with the server's token.
+async fn authenticate(socket: &mut WebSocket, token: &str) -> bool {
+    let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(AUTH_TIMEOUT, socket.recv()).await
+    else {
+        return false;
+    };
+    match serde_json::from_str::<ClientMessage>(text.as_str()) {
+        Ok(ClientMessage::Auth { token: presented }) => {
+            presented.as_bytes().ct_eq(token.as_bytes()).into()
+        }
+        _ => false,
+    }
+}
+
+/// Waits for the next status tick, dropping page messages meanwhile. False once the socket closed.
+async fn wait_tick(socket: &mut WebSocket, ticker: &mut Interval) -> bool {
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => return true,
+            message = socket.recv() => if !is_open(&message) {
+                return false;
+            },
+        }
+    }
+}
+
+fn is_open(message: &Option<Result<Message, axum::Error>>) -> bool {
+    matches!(message, Some(Ok(message)) if !matches!(message, Message::Close(_)))
+}
+
+async fn current_target(browser: &Browser) -> Option<String> {
+    let tabs = browser.tabs().await.ok()?;
+    pick_tab(&tabs).map(|tab| tab.id.clone())
+}
+
+/// Streams `target` until the tab goes away, a newer tab should be shown, or Teams is signed in.
+/// False once the socket closed.
+async fn cast(
+    socket: &mut WebSocket,
+    browser: &Browser,
+    ticker: &mut Interval,
+    pipe: &PipeConnection,
+    target: &str,
+) -> bool {
+    let attached = call(
+        pipe,
+        "Target.attachToTarget",
+        json!({ "targetId": target, "flatten": true }),
+        None,
+    )
+    .await;
+    let Some(session) = attached
+        .as_ref()
+        .and_then(|answer| answer.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return true;
+    };
+    let mut events = pipe.subscribe_session(&session);
+    let open = match call(
+        pipe,
+        "Page.startScreencast",
+        json!({"format": "jpeg", "quality": 60, "maxWidth": 1280, "maxHeight": 900}),
+        Some(&session),
+    )
+    .await
+    {
+        Some(_) => stream(socket, browser, ticker, pipe, target, &session, &mut events).await,
+        None => true,
+    };
+    if !pipe.is_closed() {
+        call(pipe, "Page.stopScreencast", json!({}), Some(&session)).await;
+    }
+    pipe.forget_session(&session);
+    if !pipe.is_closed() {
+        call(
+            pipe,
+            "Target.detachFromTarget",
+            json!({ "sessionId": session }),
+            None,
+        )
+        .await;
+    }
+    open
+}
+
+async fn stream(
+    socket: &mut WebSocket,
+    browser: &Browser,
+    ticker: &mut Interval,
+    pipe: &PipeConnection,
+    target: &str,
+    session: &str,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+) -> bool {
+    // Until the first frame there is no image to point at; mouse input waits for it.
+    let mut scale = f64::NAN;
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                // The tab went away, its session detached, or the pipe closed.
+                let Some(event) = event else { return true };
+                if event.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
+                    continue;
+                }
+                let Some(frame) = event.get("params").and_then(read_frame) else { continue };
+                if let Some(frame_scale) = frame.scale {
+                    scale = frame_scale;
+                }
+                if send(socket, frame.message).await.is_err() {
+                    return false;
+                }
+                call(pipe, "Page.screencastFrameAck", json!({ "sessionId": frame.ack }), Some(session)).await;
+            }
+            message = socket.recv() => {
+                if !is_open(&message) {
+                    return false;
+                }
+                // A non-text message, bad JSON, or input `cdp_command` refuses is dropped without a
+                // trace. A message over the size limit is a socket error and ends the stream above.
+                let Some(Ok(Message::Text(text))) = message else { continue };
+                let Ok(message) = serde_json::from_str::<ClientMessage>(text.as_str()) else { continue };
+                if let Some((method, params)) = cdp_command(&message, scale) {
+                    call(pipe, method, params, Some(session)).await;
+                }
+            }
+            _ = ticker.tick() => {
+                let signed_in = browser.teams_sign_in_ready().await;
+                if send(socket, status_message(signed_in)).await.is_err() {
+                    return false;
+                }
+                // A failed tab listing is no reason to restart: a closed tab ends `events`.
+                let moved = current_target(browser)
+                    .await
+                    .is_some_and(|picked| picked != target);
+                if signed_in || moved {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// `method` on the browser, or on the tab of `session`; `None` when it failed or timed out.
+async fn call(
+    pipe: &PipeConnection,
+    method: &str,
+    params: Value,
+    session: Option<&str>,
+) -> Option<Value> {
+    tokio::time::timeout(CALL_TIMEOUT, pipe.call(method, params, session))
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn send(socket: &mut WebSocket, text: String) -> Result<(), ()> {
+    bounded(socket.send(Message::Text(text.into()))).await
+}
+
+/// `send`, failed when it is not done within [`SEND_TIMEOUT`], so a stalled client ends the
+/// stream and the screencast is stopped and detached.
+async fn bounded<E>(send: impl std::future::Future<Output = Result<(), E>>) -> Result<(), ()> {
+    match tokio::time::timeout(SEND_TIMEOUT, send).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+fn status_message(signed_in: bool) -> String {
+    json!({"type": "status", "signed_in": signed_in}).to_string()
+}
+
+struct Frame {
+    /// The `frame` message for the page.
+    message: String,
+    /// The frame number `Page.screencastFrameAck` wants back.
+    ack: Value,
+    /// CSS pixels per image pixel, when the image could be read.
+    scale: Option<f64>,
+}
+
+/// The parts of a `Page.screencastFrame` event the page and the ack need.
+fn read_frame(params: &Value) -> Option<Frame> {
+    let data = params.get("data")?.as_str()?;
+    let ack = params.get("sessionId")?.clone();
+    let device_width = params
+        .get("metadata")
+        .and_then(|metadata| metadata.get("deviceWidth"))
+        .and_then(Value::as_f64);
+    let image_width = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()
+        .and_then(|bytes| jpeg_width(&bytes));
+    let scale = match (device_width, image_width) {
+        (Some(css), Some(pixels)) if css > 0.0 && pixels > 0 => Some(css / f64::from(pixels)),
+        _ => None,
+    };
+    Some(Frame {
+        message: json!({"type": "frame", "data": data}).to_string(),
+        ack,
+        scale,
+    })
+}
+
+/// The width in the start-of-frame segment of a JPEG.
+fn jpeg_width(bytes: &[u8]) -> Option<u16> {
+    if bytes.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut at = 2;
+    loop {
+        if *bytes.get(at)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(at + 1)?;
+        match marker {
+            // Fill byte before a marker.
+            0xFF => at += 1,
+            // Start of scan: the header is over.
+            0xDA => return None,
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                let width = bytes.get(at + 7..at + 9)?;
+                return Some(u16::from_be_bytes([width[0], width[1]]));
+            }
+            _ => {
+                let length = bytes.get(at + 2..at + 4)?;
+                at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    use super::*;
+    use crate::Runtime;
+
+    fn tab(id: &str, app: Option<browser::App>, login: bool) -> browser::Tab {
+        browser::Tab {
+            id: id.to_owned(),
+            app,
+            host: None,
+            login,
+            parked: false,
+            web: true,
+            secure: true,
+        }
+    }
+
+    #[test]
+    fn picks_newest_login_tab() {
+        let tabs = [
+            tab("LOGIN-1", None, true),
+            tab("TEAMS", Some(browser::App::Teams), false),
+            tab("LOGIN-2", None, true),
+        ];
+        assert_eq!(pick_tab(&tabs).map(|tab| tab.id.as_str()), Some("LOGIN-2"));
+        let tabs = [
+            tab("OTHER", None, false),
+            tab("TEAMS", Some(browser::App::Teams), false),
+        ];
+        assert_eq!(pick_tab(&tabs).map(|tab| tab.id.as_str()), Some("TEAMS"));
+        assert!(pick_tab(&[tab("OTHER", None, false)]).is_none());
+    }
+
+    /// A JPEG header with a quantization table, then a baseline start of frame of 640x480.
+    fn jpeg(width: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00];
+        bytes.extend([0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0]);
+        bytes.extend(width.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn jpeg_width_reads_the_start_of_frame() {
+        assert_eq!(jpeg_width(&jpeg(640)), Some(640));
+        assert_eq!(jpeg_width(b"not a jpeg"), None);
+        assert_eq!(jpeg_width(&jpeg(640)[..10]), None);
+        // A Huffman table (C4) is not a start of frame; scan data ends the search.
+        let mut huffman = vec![0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x02, 0xFF, 0xDA];
+        assert_eq!(jpeg_width(&huffman), None);
+        huffman.truncate(6);
+        huffman.extend(&jpeg(320)[8..]);
+        assert_eq!(jpeg_width(&huffman), Some(320));
+    }
+
+    #[test]
+    fn frame_has_data_ack_and_scale() {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg(640));
+        let params = json!({"data": data, "sessionId": 7, "metadata": {"deviceWidth": 1280.0}});
+        let frame = read_frame(&params).unwrap();
+        assert_eq!(frame.ack, json!(7));
+        assert_eq!(frame.scale, Some(2.0));
+        let message: Value = serde_json::from_str(&frame.message).unwrap();
+        assert_eq!(message, json!({"type": "frame", "data": data}));
+        // An unreadable image still shows; mouse input keeps the last scale.
+        let params = json!({"data": "AAAA", "sessionId": 8, "metadata": {"deviceWidth": 800}});
+        assert_eq!(read_frame(&params).unwrap().scale, None);
+        assert!(read_frame(&json!({"data": "AAAA", "sessionId": 9})).is_some());
+        assert!(read_frame(&json!({"sessionId": 9, "metadata": {}})).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_the_client_never_takes_fails() {
+        assert_eq!(
+            bounded(std::future::pending::<Result<(), ()>>()).await,
+            Err(())
+        );
+        assert_eq!(bounded(async { Ok::<(), ()>(()) }).await, Ok(()));
+        assert_eq!(bounded(async { Err::<(), _>("closed") }).await, Err(()));
+    }
+
+    #[test]
+    fn status_names_sign_in() {
+        assert_eq!(
+            serde_json::from_str::<Value>(&status_message(true)).unwrap(),
+            json!({"type": "status", "signed_in": true})
+        );
+    }
+
+    fn test_browser() -> browser::Browser {
+        let to_local = |path: &str| path.to_owned();
+        let inputs = browser::ConfigInputs {
+            windows_variables: Default::default(),
+            linux_data_dir: Some("/nonexistent-data".into()),
+            home_dir: Some("/nonexistent-home".into()),
+            to_local: &to_local,
+        };
+        let config =
+            browser::Config::resolve(browser::Platform::Linux, browser::DEFAULT_PORT, &inputs)
+                .unwrap();
+        browser::Browser::new(config)
+    }
+
+    /// The sign-in routes on a loopback port; the browser is never started.
+    async fn start_server() -> std::net::SocketAddr {
+        let runtime = Arc::new(Runtime {
+            browser: test_browser(),
+            token: "right".to_owned(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes(runtime)).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn ws_closes_without_auth() {
+        let addr = start_server().await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/signin/ws"))
+            .await
+            .unwrap();
+        client
+            .send(WsMessage::text(r#"{"type":"auth","token":"wrong"}"#))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+            .await
+            .expect("the server answers")
+            .expect("a message")
+            .unwrap();
+        match first {
+            WsMessage::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 4401),
+            other => panic!("expected a 4401 close, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn right_token_gets_status_without_a_browser() {
+        let addr = start_server().await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/signin/ws"))
+            .await
+            .unwrap();
+        client
+            .send(WsMessage::text(r#"{"type":"auth","token":"right"}"#))
+            .await
+            .unwrap();
+        // Dropped without closing the socket: not JSON, then a message with no command.
+        client.send(WsMessage::text("not json")).await.unwrap();
+        client
+            .send(WsMessage::text(r#"{"type":"auth","token":"again"}"#))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+            .await
+            .expect("the server answers")
+            .expect("a message")
+            .unwrap();
+        let status: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(status, json!({"type": "status", "signed_in": false}));
+    }
+
+    async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn page_and_script_are_served_with_the_csp() {
+        let addr = start_server().await;
+        let page = get(addr, "/signin").await.to_ascii_lowercase();
+        assert!(page.starts_with("http/1.1 200"), "{page}");
+        assert!(page.contains(&format!("content-security-policy: {CSP}")));
+        assert!(page.contains(r#"src="signin.js""#) && !page.contains("<script>"));
+        let script = get(addr, "/signin.js").await;
+        assert!(script.starts_with("HTTP/1.1 200") && script.contains("signin/ws"));
+    }
+}

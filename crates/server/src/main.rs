@@ -1,4 +1,5 @@
 mod deliver;
+mod signin;
 mod sync;
 
 use std::net::SocketAddr;
@@ -159,17 +160,16 @@ fn require_pipe(config: &browser::Config) -> Result<(), String> {
     Ok(())
 }
 
-/// What the sign-in page (step 2) needs.
+/// What the sign-in page needs.
 pub struct Runtime {
-    #[allow(dead_code)] // read by the sign-in routes of step 2
     pub browser: browser::Browser,
-    #[allow(dead_code)] // read by the sign-in routes of step 2
     pub token: String,
 }
 
-/// Routes served beside `/mcp`, behind the host check only. Empty until the sign-in page.
-fn routes(_runtime: Arc<Runtime>) -> axum::Router {
-    axum::Router::new()
+/// Routes served beside `/mcp`, behind the host check only: the sign-in page checks the token
+/// itself.
+fn routes(runtime: Arc<Runtime>) -> axum::Router {
+    signin::routes(runtime)
 }
 
 fn data_dir(arguments: &Arguments) -> Result<PathBuf, String> {
@@ -203,6 +203,20 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot start the headless browser: {error}"))?;
     log::info!("headless browser running");
+    // The identity broker's PRT cookie is what lets conditional access see a registered device
+    // (ADR 0028). The broker is found on DBUS_SESSION_BUS_ADDRESS; renewals name the account
+    // only by MSAL's opaque hint, so they need the signed-in user id the sync stored.
+    #[cfg(target_os = "linux")]
+    tokio::spawn(browser::broker_sso(browser.clone(), {
+        let store = store.clone();
+        move || {
+            store
+                .meta("me_user_id")
+                .ok()
+                .flatten()
+                .filter(|id| !id.is_empty())
+        }
+    }));
     // Relaunches Chromium when it dies or hangs; sync goes on over the new pipe.
     // Every launch here is headless and writes that to the profile's mode file, which is the
     // mode `restart_hung` reads back: a relaunch stays headless.
