@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use agent_source::message_html::send_html;
+use agent_source::reactions::{api_reaction, reaction_glyph};
 use chrono::{DateTime, Utc};
 use mcp::{AgentHub, Outcome, Proposal, ReactionOutcome, ReactionProposal, UiEvent};
 use store::{MessageRecord, Store};
@@ -125,7 +127,8 @@ pub fn reaction_still_pending(hub: &AgentHub, reaction: &ReactionProposal) -> bo
 /// logged and never retried, so the chat never gets the message twice.
 async fn send(engine: &Engine, proposal: &Proposal, delivery: Delivery) {
     let conversation_id = proposal.conversation_id.as_str();
-    let html = Draft::from_markdown(proposal.text.trim()).to_html();
+    // The app's `Outgoing::html`: emoji become Teams emoticon tags and code blocks get markers.
+    let html = send_html(&Draft::from_markdown(proposal.text.trim()).to_html());
     let mentions: Vec<MentionInput> = proposal
         .mentions
         .iter()
@@ -185,12 +188,17 @@ async fn send(engine: &Engine, proposal: &Proposal, delivery: Delivery) {
     }
 }
 
+/// The value the app sends for an agent's reaction (`agent_direct::add_reaction`).
+pub fn reaction_value(emoji: &str) -> String {
+    api_reaction(&reaction_glyph(emoji))
+}
+
 async fn react(engine: &Engine, reaction: &ReactionProposal) {
     let result = engine
         .set_reaction(
             &reaction.conversation_id,
             &reaction.message_id,
-            &reaction.emoji,
+            &reaction_value(&reaction.emoji),
         )
         .await;
     match result {
@@ -257,7 +265,9 @@ mod tests {
     use mcp::{Proposal, ProposalImage};
     use store::MessageRecord;
 
-    use super::{Delivery, created_before_ready, delivery_for, settle, settle_reaction};
+    use super::{
+        Delivery, created_before_ready, delivery_for, reaction_value, settle, settle_reaction,
+    };
 
     fn proposal() -> Proposal {
         Proposal {
@@ -481,6 +491,20 @@ mod tests {
             Some(mcp::ReactionOutcome::Accepted)
         );
         assert!(!settle_reaction(&hub, &reaction, ready), "never twice");
+    }
+
+    #[test]
+    fn reactions_go_out_as_the_app_sends_them() {
+        for emoji in ["\u{2764}", "\u{2764}\u{FE0F}", "like", "\u{1F44D}\u{1F3FC}"] {
+            assert_eq!(
+                reaction_value(emoji),
+                agent_source::reactions::api_reaction(&agent_source::reactions::reaction_glyph(
+                    emoji
+                ))
+            );
+        }
+        assert_eq!(reaction_value("\u{2764}"), "\u{2764}\u{FE0F}");
+        assert_eq!(reaction_value("like"), "\u{1F44D}");
     }
 
     #[test]

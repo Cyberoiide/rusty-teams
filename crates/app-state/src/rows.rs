@@ -27,6 +27,7 @@ use crate::reaction_model::{Reactor, UNKNOWN_REACTOR};
 use crate::render::blocks::{Inline, strip_image_placeholders};
 use crate::render::{Block, layout_blocks, layout_message_blocks};
 use crate::translation::{TranslationContext, TranslationLine};
+pub use agent_source::reactions::{api_reaction, reaction_glyph, reaction_label};
 
 const POST_VISIBLE_REPLIES: usize = 3;
 
@@ -455,38 +456,8 @@ pub fn clock_label(time: DateTime<Utc>, offset: impl Into<Zone>) -> String {
     app_base::format::clock_label(&offset.into().at(time))
 }
 
-pub fn reaction_label(reaction_type: &str) -> String {
-    match reaction_type {
-        "like" => "\u{1F44D}".to_owned(),
-        "heart" => "\u{2764}".to_owned(),
-        "laugh" => "\u{1F606}".to_owned(),
-        "surprised" => "\u{1F62E}".to_owned(),
-        "sad" => "\u{1F641}".to_owned(),
-        "angry" => "\u{1F620}".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-pub fn reaction_glyph(reaction_type: &str) -> String {
-    let label = reaction_label(reaction_type);
-    let glyph = if label == reaction_type {
-        chatsvc::reaction_glyph_for_key(reaction_type).unwrap_or(label)
-    } else {
-        label
-    };
-    glyph.trim_end_matches('\u{FE0F}').to_owned()
-}
-
 fn same_reaction(left: &str, right: &str) -> bool {
     crate::emoticons::without_tone(left) == crate::emoticons::without_tone(right)
-}
-
-/// Graph rejects the legacy names ("Unicode 'like' in the payload is not supported").
-pub fn api_reaction(glyph: &str) -> String {
-    match glyph {
-        "\u{2764}" => "\u{2764}\u{FE0F}".to_owned(),
-        other => other.to_owned(),
-    }
 }
 
 /// The reaction type Teams uses for a glyph: the legacy name for the six classic ones.
