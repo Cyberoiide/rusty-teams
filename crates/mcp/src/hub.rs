@@ -170,6 +170,10 @@ pub enum Outcome {
     Stale,
     Superseded,
     RevisionRequested,
+    /// After `Sent`: it did not go out.
+    Failed,
+    /// After `Sent`: whether it went out is not known.
+    MaybeSent,
 }
 
 impl Outcome {
@@ -181,6 +185,8 @@ impl Outcome {
             Outcome::Stale => "stale",
             Outcome::Superseded => "superseded",
             Outcome::RevisionRequested => "revision_requested",
+            Outcome::Failed => "failed",
+            Outcome::MaybeSent => "maybe_sent",
         }
     }
 }
@@ -192,6 +198,10 @@ pub enum ReactionOutcome {
     Discarded,
     Stale,
     Superseded,
+    /// After `Accepted`: it was not added.
+    Failed,
+    /// After `Accepted`: whether it was added is not known.
+    MaybeSent,
 }
 
 impl ReactionOutcome {
@@ -201,6 +211,8 @@ impl ReactionOutcome {
             ReactionOutcome::Discarded => "discarded",
             ReactionOutcome::Stale => "stale",
             ReactionOutcome::Superseded => "superseded",
+            ReactionOutcome::Failed => "failed",
+            ReactionOutcome::MaybeSent => "maybe_sent",
         }
     }
 }
@@ -232,6 +244,8 @@ pub enum EventKind {
         conversation_id: String,
         message_id: String,
         outcome: ReactionOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
     },
     ReactionChanged {
         conversation_id: String,
@@ -697,6 +711,23 @@ impl AgentHub {
         true
     }
 
+    /// Corrects the `Sent` of a proposal whose send went wrong: `resolve` only takes pending ones.
+    pub fn send_failed(&self, proposal: &Proposal, outcome: Outcome, reason: String) {
+        self.finish(&mut self.lock(), proposal, outcome, Some(reason));
+        self.wake.notify_waiters();
+    }
+
+    /// The reaction counterpart of `send_failed`.
+    pub fn reaction_failed(
+        &self,
+        reaction: &ReactionProposal,
+        outcome: ReactionOutcome,
+        reason: String,
+    ) {
+        self.finish_reaction(&mut self.lock(), reaction, outcome, Some(reason));
+        self.wake.notify_waiters();
+    }
+
     /// Ends the pending draft and hands `feedback` to the agent that wrote it.
     pub fn request_revision(&self, proposal_id: &str, feedback: &str) -> Option<Revision> {
         let feedback = feedback.trim();
@@ -794,7 +825,7 @@ impl AgentHub {
             .pending_reactions
             .insert(reaction_key(&reaction), reaction.clone())
         {
-            self.finish_reaction(&mut state, &previous, ReactionOutcome::Superseded);
+            self.finish_reaction(&mut state, &previous, ReactionOutcome::Superseded, None);
         }
         let _ = self
             .ui
@@ -817,7 +848,7 @@ impl AgentHub {
         let Some(reaction) = state.pending_reactions.remove(&key) else {
             return false;
         };
-        self.finish_reaction(&mut state, &reaction, outcome);
+        self.finish_reaction(&mut state, &reaction, outcome, None);
         let _ = self.ui.send(UiEvent::ReactionProposalRemoved {
             conversation_id: reaction.conversation_id,
             message_id: reaction.message_id,
@@ -1030,6 +1061,7 @@ impl AgentHub {
         state: &mut HubState,
         reaction: &ReactionProposal,
         outcome: ReactionOutcome,
+        feedback: Option<String>,
     ) {
         if let Err(error) =
             self.store
@@ -1044,6 +1076,7 @@ impl AgentHub {
                 conversation_id: reaction.conversation_id.clone(),
                 message_id: reaction.message_id.clone(),
                 outcome,
+                feedback,
             },
         );
     }
@@ -1620,6 +1653,28 @@ mod tests {
         assert!(hub.live_captions("c2").is_empty());
         hub.clear_captions("c1");
         assert!(hub.live_captions("c1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_told_after_sent_and_leaves_a_newer_draft_alone() {
+        let (hub, _ui, _store) = hub_with(open_policy());
+        let sent = propose(&hub, "c1", "one");
+        assert!(hub.resolve(&sent.id, Outcome::Sent));
+        let next = propose(&hub, "c1", "two");
+        hub.send_failed(&sent, Outcome::Failed, "HTTP 403".to_owned());
+        assert_eq!(hub.pending_proposal("c1"), Some(next));
+        let reaction = react(&hub, "c1", "m1");
+        assert!(hub.resolve_reaction(&reaction.id, ReactionOutcome::Accepted));
+        hub.reaction_failed(&reaction, ReactionOutcome::MaybeSent, "HTTP 503".to_owned());
+        let (events, _) = hub.wait_events(Some(0), SHORT).await;
+        let events = serde_json::to_value(&events).unwrap();
+        assert_eq!(events[0]["outcome"], "sent");
+        assert_eq!(events[1]["proposal_id"], sent.id.as_str());
+        assert_eq!(events[1]["outcome"], "failed");
+        assert_eq!(events[1]["feedback"], "HTTP 403");
+        assert!(events[2].get("feedback").is_none());
+        assert_eq!(events[3]["outcome"], "maybe_sent");
+        assert_eq!(events[3]["feedback"], "HTTP 503");
     }
 
     #[tokio::test]

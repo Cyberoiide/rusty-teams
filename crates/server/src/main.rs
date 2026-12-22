@@ -1,6 +1,8 @@
 mod deliver;
+mod demo;
 mod signin;
 mod sync;
+mod web;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,18 +13,12 @@ use std::time::Duration;
 use agent_source::AppSource;
 use clap::{Parser, Subcommand};
 use mcp::{Access, AgentHub, AgentPolicy, ServerOptions, TeamsSource};
-use session::{App, Scope, Session, SessionConfig, jwt_claim_names};
+use session::{Session, SessionConfig};
 use store::Store;
 
 pub type Engine = teams_core::SyncEngine<graph::Graph>;
 
 const SIGN_IN_POLL: Duration = Duration::from_secs(5);
-/// Logged once after sign-in, to learn whether Teams' tab grants mail (names only, never a token).
-const PROBED_SCOPES: [&str; 3] = [
-    "https://graph.microsoft.com/Mail.Read",
-    "https://graph.microsoft.com/Mail.ReadWrite",
-    "https://outlook.office.com/Mail.Read",
-];
 
 /// Rusty Teams without a window: an MCP server over a headless Chromium signed in to Teams.
 #[derive(Debug, Parser)]
@@ -39,7 +35,7 @@ pub struct Arguments {
         value_parser = lowercase
     )]
     allowed_hosts: Vec<String>,
-    /// Folder of the cache database and the MCP token.
+    /// Folder of the cache database and the two tokens.
     #[arg(long, env = "TEAMS_SERVER_DATA")]
     data_dir: Option<PathBuf>,
     /// Read only: the agent cannot write, react or send.
@@ -49,6 +45,14 @@ pub struct Arguments {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     read_only: bool,
+    /// Serve invented chats and start no browser and no sync, for screenshots and tests. The
+    /// MCP token and the web token are both `demo`, so it only listens on a loopback address.
+    #[arg(
+        long,
+        env = "TEAMS_SERVER_DEMO",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    demo: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -56,7 +60,11 @@ pub struct Arguments {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print the MCP bearer token and exit.
-    Token,
+    Token {
+        /// Print the token of the web app and the sign-in page instead.
+        #[arg(long)]
+        web: bool,
+    },
 }
 
 // Host headers compare case-sensitively in `mcp`, while DNS names are not.
@@ -83,7 +91,7 @@ pub fn sign_in_message(error: &session::Error) -> String {
     format!("Teams is not signed in ({error}): sign in at /signin")
 }
 
-fn needs_sign_in(error: &session::Error) -> bool {
+pub fn needs_sign_in(error: &session::Error) -> bool {
     matches!(
         error,
         session::Error::NoBrowser { .. }
@@ -163,13 +171,59 @@ fn require_pipe(config: &browser::Config) -> Result<(), String> {
 /// What the sign-in page needs.
 pub struct Runtime {
     pub browser: browser::Browser,
-    pub token: String,
+    /// Not the MCP token: the agent has no business on this page.
+    pub web_token: String,
 }
 
-/// Routes served beside `/mcp`, behind the host check only: the sign-in page checks the token
-/// itself.
-fn routes(runtime: Arc<Runtime>) -> axum::Router {
-    signin::routes(runtime)
+/// Routes served beside `/mcp`, behind the host check only: both pages check the web token
+/// themselves.
+fn routes(runtime: Arc<Runtime>, web: Arc<web::WebState>) -> axum::Router {
+    signin::routes(runtime).merge(web::routes(web))
+}
+
+/// Both tokens of `--demo`, which serves fake data on a loopback address only.
+const DEMO_TOKEN: &str = "demo";
+
+async fn run_demo(arguments: Arguments) -> Result<(), String> {
+    if !arguments.listen.ip().is_loopback() {
+        return Err(
+            "--demo only listens on a loopback address: pass --listen 127.0.0.1:<port>".to_owned(),
+        );
+    }
+    let dir = tempfile::tempdir().map_err(|error| format!("cannot make a temp folder: {error}"))?;
+    let path = dir.path().join("teams.db");
+    let store = Arc::new(
+        Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
+    );
+    demo::fill(&store).map_err(|error| format!("cannot fill the demo data: {error}"))?;
+    let source = Arc::new(AppSource::new(store.clone()));
+    // Read only: nothing delivers what an agent would write.
+    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hub = AgentHub::new(store.clone(), server_policy(true), ui_tx);
+    let state = Arc::new(web::WebState::new(
+        store,
+        source.clone(),
+        DEMO_TOKEN.to_owned(),
+        Arc::new(|| Box::pin(async { false })),
+    ));
+    let handle = mcp::start_with(
+        hub,
+        source as Arc<dyn TeamsSource>,
+        ServerOptions {
+            addr: arguments.listen,
+            allowed_hosts: arguments.allowed_hosts,
+            routes: web::routes(state),
+        },
+        DEMO_TOKEN.to_owned(),
+    )
+    .await
+    .map_err(|error| format!("cannot start the server: {error}"))?;
+    log::info!("demo mode: fake data");
+    log::info!("web app on http://{}/", handle.addr);
+    shutdown_signal().await;
+    log::info!("stopping");
+    handle.shutdown().await;
+    Ok(())
 }
 
 fn data_dir(arguments: &Arguments) -> Result<PathBuf, String> {
@@ -182,14 +236,19 @@ fn data_dir(arguments: &Arguments) -> Result<PathBuf, String> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), String> {
+    if arguments.demo {
+        return run_demo(arguments).await;
+    }
     let path = data_dir(&arguments)?.join("teams.db");
     let store = Arc::new(
         Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
     );
     let token = mcp::load_or_create_token(&store)
         .map_err(|error| format!("cannot read the MCP token: {error}"))?;
-    if let Some(Command::Token) = arguments.command {
-        println!("{token}");
+    let web_token = web::load_or_create_token(&store)
+        .map_err(|error| format!("cannot read the web token: {error}"))?;
+    if let Some(Command::Token { web }) = arguments.command {
+        println!("{}", if web { web_token } else { token });
         return Ok(());
     }
 
@@ -240,17 +299,30 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let hub = AgentHub::new(store.clone(), server_policy(arguments.read_only), ui_tx);
     let runtime = Arc::new(Runtime {
         browser: browser.clone(),
-        token: token.clone(),
+        web_token: web_token.clone(),
     });
-    // Up before sign-in, so the sign-in page is reachable. Reads answer NotConnected until then;
-    // writes and reactions are taken, and those still waiting at sign-in are answered stale, unsent.
+    let web = Arc::new(web::WebState::new(
+        store.clone(),
+        source.clone(),
+        web_token,
+        {
+            let browser = browser.clone();
+            Arc::new(move || {
+                let browser = browser.clone();
+                Box::pin(async move { browser.teams_sign_in_ready().await })
+            })
+        },
+    ));
+    // Up before sign-in, so the sign-in page is reachable. Until then reads answer what the cache
+    // has, and what only Teams knows (images, the calendar, transcripts) answers NotConnected.
+    // Writes and reactions are taken; those still waiting at sign-in are answered stale, unsent.
     let handle = mcp::start_with(
         hub.clone(),
         source.clone() as Arc<dyn TeamsSource>,
         ServerOptions {
             addr: arguments.listen,
             allowed_hosts: arguments.allowed_hosts,
-            routes: routes(runtime),
+            routes: routes(runtime, web.clone()),
         },
         token,
     )
@@ -262,11 +334,19 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         arguments.read_only
     );
 
-    let connect = tokio::spawn(connect(browser.clone(), session, store, source, hub, ui_rx));
+    let connect = tokio::spawn(connect(
+        browser.clone(),
+        session,
+        store,
+        source,
+        hub,
+        ui_rx,
+        web,
+    ));
     shutdown_signal().await;
     log::info!("stopping");
-    // A send cut off here was already answered sent; writes not yet taken stay pending in the
-    // store. Neither is sent on the next start.
+    // A send cut off or still queued here was already answered sent; writes not yet taken stay
+    // pending in the store. None is sent on the next start.
     connect.abort();
     handle.shutdown().await;
     // Before the browser stops, or the watchdog would start it again.
@@ -285,6 +365,7 @@ async fn connect(
     source: Arc<AppSource>,
     hub: Arc<AgentHub>,
     ui_rx: tokio::sync::mpsc::UnboundedReceiver<mcp::UiEvent>,
+    web: Arc<web::WebState>,
 ) {
     let mut announced = false;
     while !browser.teams_sign_in_ready().await {
@@ -295,33 +376,23 @@ async fn connect(
         tokio::time::sleep(SIGN_IN_POLL).await;
     }
     log::info!("Teams signed in");
-    log_granted_scopes(&session).await;
-    let engine = Arc::new(Engine::new(
-        graph::Graph::new(session.clone()),
-        store.clone(),
-    ));
+    let engine = Arc::new(
+        Engine::new(graph::Graph::new(session.clone()), store.clone())
+            .with_folder_source(Arc::new(teams_core::ChatsvcFolderSource::new(&session))),
+    );
     // Whole milliseconds, as the hub stamps `created_at`: a write made just after is not stale.
     let ready_at = chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis())
         .unwrap_or_default();
     source.set_engine(engine.clone());
-    tokio::spawn(sync::run(engine.clone(), session));
+    // From here the web app can write; before, its writes answer 503.
+    let _ = web.engine.set(engine.clone());
+    tokio::spawn(sync::run(
+        engine.clone(),
+        session,
+        web.changes.clone(),
+        hub.clone(),
+    ));
     deliver::run(engine, store, hub, ui_rx, ready_at).await;
-}
-
-async fn log_granted_scopes(session: &Session) {
-    for scope in PROBED_SCOPES {
-        let Some((resource, name)) = scope.rsplit_once('/') else {
-            continue;
-        };
-        let requested = Scope::new(resource.to_owned(), name.to_owned());
-        match session.access_token(App::Teams, &requested, false).await {
-            Ok(token) => match jwt_claim_names(&token) {
-                Ok((aud, scp)) => log::info!("scope {scope}: aud={aud} scp={scp}"),
-                Err(error) => log::info!("scope {scope}: refused: unreadable token: {error}"),
-            },
-            Err(error) => log::info!("scope {scope}: refused: {}", loggable_session(&error)),
-        }
-    }
 }
 
 #[cfg(not(unix))]
@@ -446,5 +517,73 @@ mod tests {
         assert!(!arguments.read_only);
         let arguments = Arguments::try_parse_from(["teams-server", "--read-only"]).unwrap();
         assert!(arguments.read_only);
+        let web = |line: &[&str]| match Arguments::try_parse_from(line).unwrap().command {
+            Some(Command::Token { web }) => web,
+            None => panic!("no command"),
+        };
+        assert!(!web(&["teams-server", "token"]));
+        assert!(web(&["teams-server", "token", "--web"]));
+    }
+
+    async fn request(addr: SocketAddr, head: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "{head}\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// The agent's token must not send as the user, and a person's token is not the agent's.
+    #[tokio::test]
+    async fn each_token_opens_only_its_own_door() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let source = Arc::new(AppSource::new(store.clone()));
+        let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = AgentHub::new(store.clone(), server_policy(true), ui_tx);
+        let runtime = Arc::new(Runtime {
+            browser: signin::test_browser(),
+            web_token: "web".to_owned(),
+        });
+        let web = Arc::new(web::WebState::new(
+            store,
+            source.clone(),
+            "web".to_owned(),
+            Arc::new(|| Box::pin(async { false })),
+        ));
+        let handle = mcp::start_with(
+            hub,
+            source as Arc<dyn TeamsSource>,
+            ServerOptions {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                allowed_hosts: Vec::new(),
+                routes: routes(runtime, web),
+            },
+            "agent".to_owned(),
+        )
+        .await
+        .unwrap();
+        let addr = handle.addr;
+
+        let session = |token: &str| format!(r#"{{"token":"{token}"}}"#);
+        let post = "POST /api/session HTTP/1.1";
+        let agent = request(addr, post, &session("agent")).await;
+        assert!(agent.starts_with("HTTP/1.1 401"), "{agent}");
+        let person = request(addr, post, &session("web")).await;
+        assert!(person.starts_with("HTTP/1.1 204"), "{person}");
+
+        let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let mcp = |token: &str| format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}");
+        let person = request(addr, &mcp("web"), hello).await;
+        assert!(person.starts_with("HTTP/1.1 401"), "{person}");
+        let agent = request(addr, &mcp("agent"), hello).await;
+        assert!(agent.starts_with("HTTP/1.1 200"), "{agent}");
+
+        assert_eq!(signin::first_answer(addr, "agent").await, None);
+        assert!(signin::first_answer(addr, "web").await.is_some());
     }
 }

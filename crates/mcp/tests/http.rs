@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -39,8 +39,17 @@ const PIXEL_PNG: [u8; 67] = [
     0x42, 0x60, 0x82,
 ];
 
+/// What Teams has that the cache lacks, and what was asked of it.
+#[derive(Default)]
+struct FakeTeams {
+    messages: Vec<MessageRecord>,
+    offline: bool,
+    refreshed: Vec<String>,
+}
+
 struct FakeSource {
     store: Arc<Store>,
+    teams: Arc<Mutex<FakeTeams>>,
 }
 
 impl TeamsSource for FakeSource {
@@ -170,8 +179,22 @@ impl TeamsSource for FakeSource {
         markdown.to_owned()
     }
 
-    fn refresh_recent(&self, _conversation_ids: Vec<String>) -> SourceFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn refresh_recent(&self, conversation_ids: Vec<String>) -> SourceFuture<'_, ()> {
+        Box::pin(async move {
+            let mut teams = self.teams.lock().unwrap();
+            teams.refreshed.extend(conversation_ids.iter().cloned());
+            if teams.offline {
+                return Err(SourceError::NotConnected);
+            }
+            let found: Vec<_> = teams
+                .messages
+                .iter()
+                .filter(|message| conversation_ids.contains(&message.conversation_id))
+                .cloned()
+                .collect();
+            self.store.upsert_messages(&found).unwrap();
+            Ok(())
+        })
     }
 
     fn reaction_supported(&self, emoji: &str) -> bool {
@@ -250,6 +273,7 @@ impl TeamsSource for FakeSource {
 struct Harness {
     store: Arc<Store>,
     hub: Arc<AgentHub>,
+    teams: Arc<Mutex<FakeTeams>>,
     server: ServerHandle,
 }
 
@@ -276,17 +300,24 @@ impl Harness {
         };
         let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let hub = AgentHub::new(store.clone(), policy, ui);
+        let teams: Arc<Mutex<FakeTeams>> = Arc::default();
         let server = mcp::start(
             hub.clone(),
             Arc::new(FakeSource {
                 store: store.clone(),
+                teams: teams.clone(),
             }),
             0,
             TOKEN.to_owned(),
         )
         .await
         .unwrap();
-        Harness { store, hub, server }
+        Harness {
+            store,
+            hub,
+            teams,
+            server,
+        }
     }
 
     fn url(&self) -> String {
@@ -517,7 +548,10 @@ async fn binds_given_address_and_still_needs_token() {
     let hub = AgentHub::new(store.clone(), AgentPolicy::default(), ui);
     let server = mcp::start_with(
         hub,
-        Arc::new(FakeSource { store }),
+        Arc::new(FakeSource {
+            store,
+            teams: Arc::default(),
+        }),
         mcp::ServerOptions {
             addr: "127.0.0.1:0".parse().unwrap(),
             allowed_hosts: vec!["teams.example.test".to_owned()],
@@ -790,7 +824,10 @@ async fn a_second_server_on_the_same_port_reports_it_clearly() {
     let hub = AgentHub::new(store.clone(), AgentPolicy::default(), ui);
     let result = mcp::start(
         hub,
-        Arc::new(FakeSource { store }),
+        Arc::new(FakeSource {
+            store,
+            teams: Arc::default(),
+        }),
         harness.server.addr.port(),
         TOKEN.to_owned(),
     )
@@ -1084,6 +1121,51 @@ async fn get_image_refuses_foreign_hidden_and_unknown_targets() {
 
 fn since_start_of_seed() -> Value {
     json!("2026-10-06T00:00:00Z")
+}
+
+#[tokio::test]
+async fn a_chat_the_cache_is_behind_on_is_read_from_teams_first() {
+    let harness = Harness::start(false).await;
+    let message = |message_id: &str, minute: u32| MessageRecord {
+        conversation_id: MEETING_CHAT.to_owned(),
+        message_id: message_id.to_owned(),
+        created_at: Utc.with_ymd_and_hms(2026, 10, 6, 9, minute, 0).unwrap(),
+        body_html: "<p>quiet</p>".to_owned(),
+        ..MessageRecord::default()
+    };
+    harness.teams.lock().unwrap().messages = vec![message("q4", 4), message("q5", 5)];
+    let client = harness.client().await;
+    let arguments = json!({"conversation_id": MEETING_CHAT});
+    let (_, body) = call(&client, "read_messages", arguments.clone()).await;
+    assert_eq!(message_ids(&json_of(&body)), ["q4", "q5"]);
+
+    // Up to date now, and paging back never asks.
+    call(&client, "read_messages", arguments).await;
+    let older = json!({"conversation_id": MEETING_CHAT, "before_message_id": "q5"});
+    let (_, body) = call(&client, "read_messages", older).await;
+    assert_eq!(message_ids(&json_of(&body)), ["q4"]);
+    assert_eq!(harness.teams.lock().unwrap().refreshed, [MEETING_CHAT]);
+}
+
+#[tokio::test]
+async fn a_channel_behind_teams_still_answers_the_cache_when_the_refresh_fails() {
+    let harness = Harness::start(false).await;
+    harness.teams.lock().unwrap().offline = true;
+    harness
+        .store
+        .apply_channel_read_states(&[ChannelReadState {
+            channel_id: CHANNEL.to_owned(),
+            unread: false,
+            last_message_at: Some(Utc.with_ymd_and_hms(2026, 10, 6, 10, 0, 0).unwrap()),
+            read_until: None,
+        }])
+        .unwrap();
+    let client = harness.client().await;
+    let arguments = json!({"conversation_id": CHANNEL});
+    let (is_error, body) = call(&client, "read_messages", arguments).await;
+    assert!(!is_error, "{body}");
+    assert_eq!(message_ids(&json_of(&body)), ["m4", "t1", "t2"]);
+    assert_eq!(harness.teams.lock().unwrap().refreshed, [CHANNEL]);
 }
 
 #[tokio::test]

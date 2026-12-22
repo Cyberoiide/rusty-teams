@@ -20,13 +20,12 @@ const screen = document.getElementById('screen');
 screen.style.maxWidth = '100%';
 let socket = null;
 
-screen.style.maxWidth = '100%';
 tokenField.value = sessionStorage.getItem(TOKEN_KEY) || '';
 
 function connect() {
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) {
-    statusLine.textContent = 'Enter the server token';
+    statusLine.textContent = 'Enter the web token';
     return;
   }
   const url = new URL('signin/ws', location.href);

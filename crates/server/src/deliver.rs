@@ -5,37 +5,61 @@ use agent_source::reactions::{api_reaction, reaction_glyph};
 use chrono::{DateTime, Utc};
 use mcp::{AgentHub, Outcome, Proposal, ReactionOutcome, ReactionProposal, UiEvent};
 use store::{MessageRecord, Store};
-use teams_core::{Draft, MentionInput, MessageExtras};
-use tokio::sync::mpsc::UnboundedReceiver;
+use teams_core::{Draft, Error, MentionInput, MessageExtras, Remote, SyncEngine};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use crate::{Engine, loggable};
+use crate::{loggable, needs_sign_in};
 
 const NO_IMAGES: &str = "images are not supported by teams-server";
 
-/// Sends what the agent wrote without review, one proposal at a time so a chat keeps its order.
-/// `ready_at` is when Teams was signed in: anything written earlier waited unseen and is not sent.
-pub async fn run(
-    engine: Arc<Engine>,
+/// A write already answered to the agent, waiting for its turn to go out.
+enum Queued {
+    Message(Proposal, Delivery),
+    Reaction(ReactionProposal),
+}
+
+/// Sends what the agent wrote without review, one at a time so a chat keeps its order. Each write
+/// is answered at once, also during a slow send: one left pending would be replaced by the next
+/// one in its chat. `ready_at` is when Teams was signed in: anything written earlier waited unseen
+/// and is not sent.
+pub async fn run<R: Remote>(
+    engine: Arc<SyncEngine<R>>,
     store: Arc<Store>,
     hub: Arc<AgentHub>,
     mut events: UnboundedReceiver<UiEvent>,
     ready_at: DateTime<Utc>,
 ) {
-    while let Some(event) = events.recv().await {
-        match event {
-            UiEvent::ProposalChanged(proposal) if proposal.direct => {
-                if let Some(delivery) = settle(&hub, &store, &proposal, ready_at) {
-                    send(&engine, &proposal, delivery).await;
+    let (queue, mut queued) = unbounded_channel();
+    let (hub, store) = (&hub, &store);
+    let settling = async move {
+        while let Some(event) = events.recv().await {
+            let answered = match event {
+                UiEvent::ProposalChanged(proposal) if proposal.direct => {
+                    settle(hub, store, &proposal, ready_at)
+                        .map(|delivery| Queued::Message(proposal, delivery))
                 }
+                UiEvent::ReactionProposalChanged(reaction) if reaction.direct => {
+                    settle_reaction(hub, &reaction, ready_at).then_some(Queued::Reaction(reaction))
+                }
+                _ => None,
+            };
+            if let Some(answered) = answered {
+                let _ = queue.send(answered);
             }
-            UiEvent::ReactionProposalChanged(reaction)
-                if reaction.direct && settle_reaction(&hub, &reaction, ready_at) =>
-            {
-                react(&engine, &reaction).await;
-            }
-            _ => {}
         }
-    }
+    };
+    let sending = async {
+        while let Some(next) = queued.recv().await {
+            match next {
+                Queued::Message(proposal, delivery) => {
+                    send(&engine, hub, &proposal, delivery).await
+                }
+                Queued::Reaction(reaction) => react(&engine, hub, &reaction).await,
+            }
+        }
+    };
+    // Joined, not spawned: aborting this task at shutdown also stops the sends.
+    tokio::join!(settling, sending);
 }
 
 pub fn created_before_ready(created_at: DateTime<Utc>, ready_at: DateTime<Utc>) -> bool {
@@ -123,9 +147,14 @@ pub fn reaction_still_pending(hub: &AgentHub, reaction: &ReactionProposal) -> bo
         .any(|pending| pending.id == reaction.id)
 }
 
-/// The agent was already told `sent`: a failure, even one that may have reached Teams, is only
-/// logged and never retried, so the chat never gets the message twice.
-async fn send(engine: &Engine, proposal: &Proposal, delivery: Delivery) {
+/// The agent was already told `sent`: a failure is told as a second outcome and never retried, so
+/// the chat never gets the message twice.
+async fn send<R: Remote>(
+    engine: &SyncEngine<R>,
+    hub: &AgentHub,
+    proposal: &Proposal,
+    delivery: Delivery,
+) {
     let conversation_id = proposal.conversation_id.as_str();
     // The app's `Outgoing::html`: emoji become Teams emoticon tags and code blocks get markers.
     let html = send_html(&Draft::from_markdown(proposal.text.trim()).to_html());
@@ -180,11 +209,45 @@ async fn send(engine: &Engine, proposal: &Proposal, delivery: Delivery) {
     };
     match sent {
         Ok(_) => log::info!("sent proposal {} in {conversation_id}", proposal.id),
-        Err(error) => log::warn!(
-            "proposal {} in {conversation_id} failed after it was answered sent: {}",
-            proposal.id,
-            loggable(&error)
-        ),
+        Err(error) => {
+            let (never_left, reason) = failure(&error);
+            log::warn!(
+                "proposal {} in {conversation_id} failed after it was answered sent: {reason}",
+                proposal.id
+            );
+            let outcome = if never_left {
+                Outcome::Failed
+            } else {
+                Outcome::MaybeSent
+            };
+            hub.send_failed(proposal, outcome, reason);
+        }
+    }
+}
+
+/// Whether Teams cannot have the write, and what to tell the agent: like `loggable`, never what a
+/// service answered.
+fn failure(error: &Error) -> (bool, String) {
+    let never_left = never_left(error);
+    let reason = loggable(error);
+    let reason = if never_left {
+        reason
+    } else {
+        format!("it may have been sent, check the conversation first: {reason}")
+    };
+    (never_left, reason)
+}
+
+/// The same rule as `never_left` of the web app: refused with a 4xx, or stopped before the request
+/// for lack of a token or a conversation. Anything else may have reached Teams.
+fn never_left(error: &Error) -> bool {
+    match error {
+        Error::UnknownConversation(_) | Error::Graph(graph::Error::NotAMember) => true,
+        Error::Graph(graph::Error::Session(inner)) => match inner {
+            session::Error::Api { status, .. } => (400..500).contains(status) && *status != 408,
+            inner => needs_sign_in(inner) || matches!(inner, session::Error::NoFreshToken { .. }),
+        },
+        _ => false,
     }
 }
 
@@ -193,27 +256,44 @@ pub fn reaction_value(emoji: &str) -> String {
     api_reaction(&reaction_glyph(emoji))
 }
 
-async fn react(engine: &Engine, reaction: &ReactionProposal) {
+async fn react<R: Remote>(engine: &SyncEngine<R>, hub: &AgentHub, reaction: &ReactionProposal) {
     let result = engine
-        .set_reaction(
+        .post_reaction(
             &reaction.conversation_id,
             &reaction.message_id,
             &reaction_value(&reaction.emoji),
         )
         .await;
     match result {
-        Ok(()) => log::info!(
-            "reacted to {} in {}",
-            reaction.message_id,
-            reaction.conversation_id
-        ),
-        Err(error) => log::warn!(
-            "reaction {} to {} in {} failed after it was accepted: {}",
-            reaction.id,
-            reaction.message_id,
-            reaction.conversation_id,
-            loggable(&error)
-        ),
+        Ok(()) => {
+            log::info!(
+                "reacted to {} in {}",
+                reaction.message_id,
+                reaction.conversation_id
+            );
+            // The reaction is set: only the cache misses it until the next sync of the message.
+            if let Err(error) = engine
+                .refresh_message(&reaction.conversation_id, &reaction.message_id)
+                .await
+            {
+                log::warn!("message not read after a reaction: {}", loggable(&error));
+            }
+        }
+        Err(error) => {
+            let (never_left, reason) = failure(&error);
+            log::warn!(
+                "reaction {} to {} in {} failed after it was accepted: {reason}",
+                reaction.id,
+                reaction.message_id,
+                reaction.conversation_id
+            );
+            let outcome = if never_left {
+                ReactionOutcome::Failed
+            } else {
+                ReactionOutcome::MaybeSent
+            };
+            hub.reaction_failed(reaction, outcome, reason);
+        }
     }
 }
 
@@ -264,10 +344,15 @@ mod tests {
 
     use mcp::{Proposal, ProposalImage};
     use store::MessageRecord;
+    use teams_core::{Error, SyncConfig};
+    use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
 
     use super::{
-        Delivery, created_before_ready, delivery_for, reaction_value, settle, settle_reaction,
+        Delivery, created_before_ready, delivery_for, failure, reaction_value, run, settle,
+        settle_reaction,
     };
+    use crate::web::fake::{CHAT, Fake, chat_engine};
 
     fn proposal() -> Proposal {
         Proposal {
@@ -435,6 +520,158 @@ mod tests {
         );
         assert_eq!(settle(&hub, &store, &proposal, ready), None, "never twice");
         assert_eq!(settle(&hub, &store, &next, ready), Some(Delivery::Flat));
+    }
+
+    /// `run` over a fake Teams, signed in a second ago.
+    async fn delivering(fake: &Arc<Fake>) -> (Arc<mcp::AgentHub>, JoinHandle<()>) {
+        let engine = Arc::new(chat_engine(fake, SyncConfig::default()).await);
+        let store = Arc::new(store::Store::open_in_memory().unwrap());
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let hub = mcp::AgentHub::new(store.clone(), crate::server_policy(false), sender);
+        let ready = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let running = tokio::spawn(run(engine, store, hub.clone(), events, ready));
+        (hub, running)
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("it happens within seconds");
+    }
+
+    /// Writes each text once the one before is answered, as an agent that waits for `sent` does.
+    async fn write_all(hub: &mcp::AgentHub, texts: &[&str]) {
+        for text in texts {
+            let proposal = hub
+                .add_proposal(mcp::NewProposal {
+                    conversation_id: CHAT.to_owned(),
+                    ..new_proposal(text)
+                })
+                .unwrap();
+            until(|| hub.pending_proposal(CHAT).is_none()).await;
+            assert_eq!(
+                proposal_outcome(hub, &proposal.id).await,
+                Some(mcp::Outcome::Sent)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_made_during_a_slow_send_all_go_out_in_order() {
+        let fake = Arc::new(Fake::default());
+        let gate = Arc::new(Notify::new());
+        *fake.post_gate.lock().unwrap() = Some(gate.clone());
+        let (hub, running) = delivering(&fake).await;
+        write_all(&hub, &["one", "two", "three"]).await;
+        assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
+        gate.notify_one();
+        until(|| fake.chatsvc_posts.lock().unwrap().len() == 3).await;
+        let posts = fake.chatsvc_posts.lock().unwrap().clone();
+        for (post, text) in posts.iter().zip(["one", "two", "three"]) {
+            assert!(post.1.contains(text), "{}", post.1);
+        }
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn nothing_goes_out_after_a_shutdown_began() {
+        let fake = Arc::new(Fake::default());
+        let gate = Arc::new(Notify::new());
+        *fake.post_gate.lock().unwrap() = Some(gate.clone());
+        let (hub, running) = delivering(&fake).await;
+        write_all(&hub, &["one", "two"]).await;
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
+    }
+
+    /// The outcome and feedback that follow the first answer, or `None` after a short wait.
+    async fn second_outcome(hub: &mcp::AgentHub) -> Option<(String, String)> {
+        for _ in 0..50 {
+            let (events, _) = hub.wait_events(Some(0), Duration::ZERO).await;
+            let events = serde_json::to_value(events).unwrap();
+            if !events[1].is_null() {
+                let text = |field: &str| events[1][field].as_str().unwrap().to_owned();
+                assert_eq!(events[1]["proposal_id"], events[0]["proposal_id"]);
+                return Some((text("outcome"), text("feedback")));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_told_once_and_not_retried() {
+        for (status, outcome, reason) in [
+            (403, "failed", "HTTP 403"),
+            (
+                503,
+                "maybe_sent",
+                "it may have been sent, check the conversation first: HTTP 503",
+            ),
+        ] {
+            let fake = Arc::new(Fake::default());
+            *fake.failing_post.lock().unwrap() = Some(status);
+            let (hub, running) = delivering(&fake).await;
+            write_all(&hub, &["one"]).await;
+            assert_eq!(
+                second_outcome(&hub).await,
+                Some((outcome.to_owned(), reason.to_owned()))
+            );
+            let post = format!("chatsvc post {CHAT}");
+            assert_eq!(fake.calls().iter().filter(|call| **call == post).count(), 1);
+            running.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reaction_fails_only_when_the_reaction_itself_does() {
+        let fake = Arc::new(Fake::default());
+        let (hub, running) = delivering(&fake).await;
+        // Set, though the fake has no such message to read back.
+        let in_chat = |conversation_id: &str| mcp::NewReactionProposal {
+            conversation_id: conversation_id.to_owned(),
+            ..new_reaction("\u{1F44D}")
+        };
+        hub.add_reaction_proposal(in_chat(CHAT)).unwrap();
+        until(|| fake.calls().contains(&"chat_message m1".to_owned())).await;
+        assert_eq!(second_outcome(&hub).await, None);
+        running.abort();
+
+        let (hub, running) = delivering(&fake).await;
+        hub.add_reaction_proposal(in_chat("19:unknown@thread.v2"))
+            .unwrap();
+        let (outcome, _) = second_outcome(&hub).await.unwrap();
+        assert_eq!(outcome, "failed");
+        running.abort();
+    }
+
+    #[test]
+    fn a_missing_sign_in_is_a_failure_that_says_where_to_sign_in() {
+        let session = |error| failure(&Error::Graph(graph::Error::Session(error)));
+        let (never_left, reason) = session(session::Error::LoginRequired("x".to_owned()));
+        assert!(
+            never_left && reason.contains("sign in at /signin"),
+            "{reason}"
+        );
+        for uncertain in [
+            session::Error::WriteInterrupted("secret".to_owned()),
+            session::Error::Cdp("secret".to_owned()),
+            session::Error::api(408, "u", serde_json::Value::Null),
+        ] {
+            let (never_left, reason) = session(uncertain);
+            assert!(!never_left && reason.starts_with("it may have been sent"));
+            assert!(!reason.contains("secret"));
+        }
+        // The post worked and its answer could not be read.
+        assert!(!failure(&Error::Unsupported("a send answer without a creation time")).0);
     }
 
     #[tokio::test]

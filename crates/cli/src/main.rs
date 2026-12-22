@@ -1,7 +1,6 @@
 mod cache_commands;
 mod chat_commands;
 mod target;
-mod token_claims;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -78,12 +77,6 @@ enum Command {
         #[arg(long)]
         database: Option<PathBuf>,
     },
-    /// Print the audience and scopes Teams grants for each scope. Never prints a token.
-    TokenClaims {
-        /// `<resource>/<name>`, repeatable. Defaults to a set of mail and calendar scopes.
-        #[arg(long = "scope")]
-        scopes: Vec<String>,
-    },
     /// Print new messages as they arrive, for one chat or channel or for all. Runs until Ctrl-C.
     Watch {
         chat: Option<String>,
@@ -140,7 +133,6 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             message_id,
             database,
         } => chat_commands::delete(graph, database, &chat, &message_id).await?,
-        Command::TokenClaims { scopes } => token_claims::run(graph.session(), scopes).await?,
         Command::Watch { chat, database } => {
             chat_commands::watch(graph, database, chat.as_deref()).await?
         }

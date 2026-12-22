@@ -1,0 +1,9 @@
+{
+  "name": "Rusty Teams",
+  "short_name": "Teams",
+  "display": "standalone",
+  "start_url": "/",
+  "background_color": "#0f0f10",
+  "theme_color": "#0f0f10",
+  "icons": [{ "src": "/icon.png", "sizes": "256x256", "type": "image/png" }]
+}

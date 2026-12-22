@@ -22,16 +22,21 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 graph.workspace = true
 log = "0.4"
 mcp.workspace = true
+percent-encoding.workspace = true
+rand = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 session.workspace = true
 store.workspace = true
 subtle = "2"
 teams-core.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 chrono.workspace = true
 futures-util.workspace = true
+# For the fake remote shared with the tests of `teams-core`.
+image = { version = "0.25", default-features = false, features = ["png"] }
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
