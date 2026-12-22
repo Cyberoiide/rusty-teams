@@ -41,6 +41,7 @@ pub struct ServerOptions {
     /// Extra `Host` values accepted besides loopback, e.g. a reverse proxy name.
     pub allowed_hosts: Vec<String>,
     /// Merged behind the host check only; these routes do their own authentication.
+    /// The paths `/mcp` and `/healthz` are reserved: a route on either panics at start.
     pub routes: Router,
 }
 
