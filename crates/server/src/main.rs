@@ -344,8 +344,8 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     ));
     shutdown_signal().await;
     log::info!("stopping");
-    // A send cut off here was already answered sent; writes not yet taken stay pending in the
-    // store. Neither is sent on the next start.
+    // A send cut off or still queued here was already answered sent; writes not yet taken stay
+    // pending in the store. None is sent on the next start.
     connect.abort();
     handle.shutdown().await;
     // Before the browser stops, or the watchdog would start it again.
