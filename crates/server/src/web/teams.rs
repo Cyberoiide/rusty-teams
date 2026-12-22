@@ -3,86 +3,101 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use agent_source::message_html::send_html;
 use store::MessageRecord;
-use teams_core::{BoxFuture, Delta, Draft, Error, MessageExtras, Result};
+use teams_core::{BoxFuture, Delta, Error, Result};
 use tokio::sync::watch;
 
+use super::features::{
+    activity_push, calendar, calls, channels, chat_list, chat_side, composer, custom_emoji, mail,
+    message_actions, message_content, settings_more, signin_embed,
+};
 use super::{Change, WebState};
-use crate::loggable;
+use crate::{loggable, never_left};
 
 /// The newest messages whose senders get a photo when a chat opens: a few pages of the page.
 const SENDERS_OF: usize = 300;
 /// Send ids remembered. A browser repeats a request within seconds, so a few are plenty.
 const RECENT_SENDS: usize = 64;
+/// A longer send id is not one the page made.
+pub const MAX_SEND_ID_BYTES: usize = 64;
 
-/// The engine calls of the web app. A trait only because the engine's futures are known to be
-/// `Send` for one remote, not for any: the tests run the same engine over a fake remote.
-pub trait Teams: Send + Sync {
-    fn fetch_newer<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Delta>>;
-    fn load_older<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Vec<MessageRecord>>>;
-    fn send<'a>(&'a self, chat: &'a str, html: &'a str) -> BoxFuture<'a, Result<MessageRecord>>;
-    fn mark_read<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
-    fn react<'a>(
-        &'a self,
-        chat: &'a str,
-        message: &'a str,
-        value: &'a str,
-        on: bool,
-    ) -> BoxFuture<'a, Result<()>>;
-    fn fetch_avatars<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<()>>;
-}
-
-macro_rules! impl_teams {
-    ($engine:ty) => {
-        impl Teams for $engine {
-            fn fetch_newer<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Delta>> {
-                Box::pin(<$engine>::fetch_newer(self, chat))
-            }
-            fn load_older<'a>(
-                &'a self,
-                chat: &'a str,
-            ) -> BoxFuture<'a, Result<Vec<MessageRecord>>> {
-                Box::pin(<$engine>::load_older(self, chat))
-            }
-            fn send<'a>(
-                &'a self,
-                chat: &'a str,
-                html: &'a str,
-            ) -> BoxFuture<'a, Result<MessageRecord>> {
-                Box::pin(async move {
-                    self.send_message_with_extras(chat, html, None, &[], &MessageExtras::default())
-                        .await
-                })
-            }
-            fn mark_read<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>> {
-                Box::pin(<$engine>::mark_read(self, chat))
-            }
-            fn react<'a>(
-                &'a self,
-                chat: &'a str,
-                message: &'a str,
-                value: &'a str,
-                on: bool,
-            ) -> BoxFuture<'a, Result<()>> {
-                Box::pin(async move {
-                    if on {
-                        self.set_reaction(chat, message, value).await
-                    } else {
-                        self.unset_reaction(chat, message, value).await
-                    }
-                })
-            }
-            fn fetch_avatars<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<()>> {
-                Box::pin(<$engine>::fetch_avatars(self, ids))
-            }
+/// Implements a trait for the engine and for the tests' engine over a fake Teams. The web app
+/// reaches the engine through traits only because its futures are known to be `Send` for one
+/// remote, not for any.
+macro_rules! for_engines {
+    (impl $calls:ident { $($body:tt)* }) => {
+        impl $calls for crate::Engine {
+            $($body)*
+        }
+        #[cfg(test)]
+        impl $calls for teams_core::SyncEngine<crate::web::fake::Handle> {
+            $($body)*
         }
     };
 }
+pub(crate) use for_engines;
 
-impl_teams!(crate::Engine);
-#[cfg(test)]
-impl_teams!(teams_core::SyncEngine<super::fake::Handle>);
+/// The engine calls the web app needs whatever its features are.
+pub trait Core: Send + Sync {
+    fn fetch_newer<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Delta>>;
+    fn load_older<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Vec<MessageRecord>>>;
+    fn mark_read<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn fetch_avatars<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<()>>;
+}
+
+for_engines!(impl Core {
+    fn fetch_newer<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Delta>> {
+        Box::pin(self.fetch_newer(chat))
+    }
+    fn load_older<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Vec<MessageRecord>>> {
+        Box::pin(self.load_older(chat))
+    }
+    fn mark_read<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.mark_read(chat))
+    }
+    fn fetch_avatars<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.fetch_avatars(ids))
+    }
+});
+
+/// The engine as `WebState` holds it: the core calls and those each feature declares. Never call
+/// it directly, or two features with a call of one name clash: `WebState::core` and the `teams`
+/// function of each feature give the part that is theirs.
+pub trait Teams:
+    Core
+    + message_content::Calls
+    + message_actions::Calls
+    + composer::Calls
+    + chat_list::Calls
+    + channels::Calls
+    + custom_emoji::Calls
+    + activity_push::Calls
+    + calendar::Calls
+    + signin_embed::Calls
+    + mail::Calls
+    + chat_side::Calls
+    + settings_more::Calls
+    + calls::Calls
+{
+}
+
+impl<T> Teams for T where
+    T: Core
+        + message_content::Calls
+        + message_actions::Calls
+        + composer::Calls
+        + chat_list::Calls
+        + channels::Calls
+        + custom_emoji::Calls
+        + activity_push::Calls
+        + calendar::Calls
+        + signin_embed::Calls
+        + mail::Calls
+        + chat_side::Calls
+        + settings_more::Calls
+        + calls::Calls
+{
+}
 
 /// Why a call to Teams failed, as far as a page can act on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +137,7 @@ pub struct Reads(Mutex<HashMap<Read, watch::Receiver<Answer>>>);
 /// goes away does not cut it off for the others.
 pub async fn read(
     state: &Arc<WebState>,
-    teams: &Arc<dyn Teams>,
+    teams: &Arc<dyn Core>,
     read: Read,
 ) -> std::result::Result<(), Failure> {
     let mut answer = {
@@ -145,7 +160,7 @@ pub async fn read(
         .unwrap_or(Err(Failure::Teams))
 }
 
-async fn run(state: Arc<WebState>, teams: Arc<dyn Teams>, read: Read, tell: watch::Sender<Answer>) {
+async fn run(state: Arc<WebState>, teams: Arc<dyn Core>, read: Read, tell: watch::Sender<Answer>) {
     let (chat, outcome) = match &read {
         Read::Newer(chat) => (
             chat,
@@ -172,7 +187,7 @@ async fn run(state: Arc<WebState>, teams: Arc<dyn Teams>, read: Read, tell: watc
 }
 
 /// The chat list only asks for the faces it draws; a group chat shows more people than those.
-async fn fetch_sender_photos(state: &WebState, teams: &dyn Teams, chat: &str) {
+async fn fetch_sender_photos(state: &WebState, teams: &dyn Core, chat: &str) {
     let Ok(messages) = state.store.messages(chat, None, SENDERS_OF) else {
         return;
     };
@@ -187,31 +202,52 @@ async fn fetch_sender_photos(state: &WebState, teams: &dyn Teams, chat: &str) {
     }
 }
 
-fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What became of a message.
+/// What became of a write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sent {
-    Yes { message_id: String },
+    /// The id of what it made: a message, a chat, a meeting.
+    Yes {
+        id: String,
+    },
+    /// Teams cannot have it.
     No(Failure),
     Maybe,
+}
+
+/// The outcome of an engine call that gives the id of what it made.
+impl From<Result<String>> for Sent {
+    fn from(result: Result<String>) -> Self {
+        match result {
+            Ok(id) => Sent::Yes { id },
+            Err(problem) => {
+                log::warn!("web send failed: {}", loggable(&problem));
+                if never_left(&problem) {
+                    Sent::No(Failure::from(&problem))
+                } else {
+                    Sent::Maybe
+                }
+            }
+        }
+    }
 }
 
 /// The sends the page named, with their answers.
 #[derive(Default)]
 pub struct Sends(Mutex<VecDeque<(String, watch::Receiver<Option<Sent>>)>>);
 
-/// Sends `text` once, in its own task: a phone that drops the connection does not cancel it.
+/// Runs `work` once, in its own task: a phone that drops the connection does not cancel it.
 /// Browsers repeat a POST by themselves when a kept-alive connection breaks before the answer. The
-/// page names each send with an `id`, and a repeated one gets the answer of the first.
-pub async fn send(
+/// page names each send with an `id`, and a repeated one gets the answer of the first; its own
+/// `work` is dropped, so nothing may happen outside it. Open pages are told that `chat` changed.
+pub async fn send_once(
     state: &Arc<WebState>,
-    teams: &Arc<dyn Teams>,
     chat: &str,
-    text: &str,
     id: Option<String>,
+    work: impl Future<Output = Sent> + Send + 'static,
 ) -> Sent {
     let mut answer = {
         let mut sends = lock(&state.sends.0);
@@ -226,9 +262,15 @@ pub async fn send(
                     }
                     sends.push_back((id, answer.clone()));
                 }
-                let html = send_html(&Draft::from_markdown(text).to_html());
-                let post = post(state.clone(), teams.clone(), chat.to_owned(), html);
-                tokio::spawn(async move { tell.send(Some(post.await)) });
+                let (state, chat) = (state.clone(), chat.to_owned());
+                tokio::spawn(async move {
+                    let sent = work.await;
+                    if matches!(sent, Sent::Yes { .. }) {
+                        let _ = state.changes.send(Change::Chat(chat));
+                        let _ = state.changes.send(Change::List);
+                    }
+                    tell.send(Some(sent))
+                });
                 answer
             }
         }
@@ -240,71 +282,12 @@ pub async fn send(
         .unwrap_or(Sent::Maybe)
 }
 
-async fn post(state: Arc<WebState>, teams: Arc<dyn Teams>, chat: String, html: String) -> Sent {
-    match teams.send(&chat, &html).await {
-        Ok(sent) => {
-            let _ = state.changes.send(Change::Chat(chat));
-            let _ = state.changes.send(Change::List);
-            Sent::Yes {
-                message_id: sent.message_id,
-            }
-        }
-        Err(problem) => {
-            log::warn!("web send failed: {}", loggable(&problem));
-            if never_left(&problem) {
-                Sent::No(Failure::from(&problem))
-            } else {
-                Sent::Maybe
-            }
-        }
-    }
-}
-
-/// True only when Teams cannot have the message: refused with a 4xx, or stopped before the post
-/// for lack of a token or a chat. Anything else, a broken connection or an error after the post
-/// included, may have gone out.
-fn never_left(error: &Error) -> bool {
-    match error {
-        Error::UnknownConversation(_) | Error::Graph(graph::Error::NotAMember) => true,
-        Error::Graph(graph::Error::Session(inner)) => match inner {
-            session::Error::Api { status, .. } => (400..500).contains(status) && *status != 408,
-            session::Error::Cdp(_) | session::Error::WriteInterrupted(_) => false,
-            session::Error::NoBrowser { .. }
-            | session::Error::NoAppTab
-            | session::Error::LoginRequired(_)
-            | session::Error::NoFreshToken { .. } => true,
-        },
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn session(error: session::Error) -> Error {
         Error::Graph(graph::Error::Session(error))
-    }
-
-    #[test]
-    fn only_a_refusal_counts_as_not_sent() {
-        let api = |status| session(session::Error::api(status, "u", serde_json::Value::Null));
-        for status in [400, 401, 403, 404, 413, 429] {
-            assert!(never_left(&api(status)), "{status}");
-        }
-        for status in [0, 408, 500, 502, 503, 504] {
-            assert!(!never_left(&api(status)), "{status}");
-        }
-        assert!(never_left(&session(session::Error::NoAppTab)));
-        for uncertain in [
-            session(session::Error::WriteInterrupted("closed".to_owned())),
-            session(session::Error::Cdp("timed out".to_owned())),
-            // The post worked and its answer could not be read.
-            Error::Folders("message post has no OriginalArrivalTime".to_owned()),
-            Error::Unsupported("a send answer without a creation time"),
-        ] {
-            assert!(!never_left(&uncertain), "{uncertain}");
-        }
     }
 
     #[test]

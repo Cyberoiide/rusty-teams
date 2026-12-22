@@ -101,6 +101,25 @@ pub fn needs_sign_in(error: &session::Error) -> bool {
         || error.teams_session_expired()
 }
 
+/// True only when Teams cannot have a write: refused with a 4xx, or stopped before the request for
+/// lack of a token or a conversation. Anything else, a broken connection or an error after the
+/// write included, may have reached Teams.
+pub fn never_left(error: &teams_core::Error) -> bool {
+    use teams_core::Error;
+    match error {
+        Error::UnknownConversation(_) | Error::Graph(graph::Error::NotAMember) => true,
+        Error::Graph(graph::Error::Session(inner)) => match inner {
+            session::Error::Api { status, .. } => (400..500).contains(status) && *status != 408,
+            session::Error::Cdp(_) | session::Error::WriteInterrupted(_) => false,
+            session::Error::NoBrowser { .. }
+            | session::Error::NoAppTab
+            | session::Error::LoginRequired(_)
+            | session::Error::NoFreshToken { .. } => true,
+        },
+        _ => false,
+    }
+}
+
 /// Error text fit for a log line. A service answer, a parser error or a page exception can quote
 /// message content, so those become fixed text; an HTTP error keeps only its status. The matches
 /// are exhaustive so a new variant has to be classified here.
@@ -173,6 +192,9 @@ pub struct Runtime {
     pub browser: browser::Browser,
     /// Not the MCP token: the agent has no business on this page.
     pub web_token: String,
+    /// For the sign-in inside the web app, which has the session cookie instead of the token.
+    #[allow(dead_code)]
+    pub web: Arc<web::WebState>,
 }
 
 /// Routes served beside `/mcp`, behind the host check only: both pages check the web token
@@ -200,12 +222,15 @@ async fn run_demo(arguments: Arguments) -> Result<(), String> {
     // Read only: nothing delivers what an agent would write.
     let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let hub = AgentHub::new(store.clone(), server_policy(true), ui_tx);
-    let state = Arc::new(web::WebState::new(
+    let mut state = web::WebState::new(
         store,
         source.clone(),
         DEMO_TOKEN.to_owned(),
         Arc::new(|| Box::pin(async { false })),
-    ));
+    );
+    state.demo = true;
+    let state = Arc::new(state);
+    web::features::demo(&state).map_err(|error| format!("cannot fill the demo data: {error}"))?;
     let handle = mcp::start_with(
         hub,
         source as Arc<dyn TeamsSource>,
@@ -239,7 +264,8 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     if arguments.demo {
         return run_demo(arguments).await;
     }
-    let path = data_dir(&arguments)?.join("teams.db");
+    let data_dir = data_dir(&arguments)?;
+    let path = data_dir.join("teams.db");
     let store = Arc::new(
         Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
     );
@@ -297,22 +323,21 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let source = Arc::new(AppSource::new(store.clone()));
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let hub = AgentHub::new(store.clone(), server_policy(arguments.read_only), ui_tx);
+    let web_db = web::open_db(&data_dir).map_err(|error| format!("cannot open web.db: {error}"))?;
+    let web = web::WebState::new(store.clone(), source.clone(), web_token.clone(), {
+        let browser = browser.clone();
+        Arc::new(move || {
+            let browser = browser.clone();
+            Box::pin(async move { browser.teams_sign_in_ready().await })
+        })
+    });
+    let web = Arc::new(web.with_db(web_db));
     let runtime = Arc::new(Runtime {
         browser: browser.clone(),
-        web_token: web_token.clone(),
-    });
-    let web = Arc::new(web::WebState::new(
-        store.clone(),
-        source.clone(),
         web_token,
-        {
-            let browser = browser.clone();
-            Arc::new(move || {
-                let browser = browser.clone();
-                Box::pin(async move { browser.teams_sign_in_ready().await })
-            })
-        },
-    ));
+        web: web.clone(),
+    });
+    web::features::signin_embed::boot(&runtime);
     // Up before sign-in, so the sign-in page is reachable. Until then reads answer what the cache
     // has, and what only Teams knows (images, the calendar, transcripts) answers NotConnected.
     // Writes and reactions are taken; those still waiting at sign-in are answered stale, unsent.
@@ -385,13 +410,10 @@ async fn connect(
         .unwrap_or_default();
     source.set_engine(engine.clone());
     // From here the web app can write; before, its writes answer 503.
+    let _ = web.session.set(session.clone());
     let _ = web.engine.set(engine.clone());
-    tokio::spawn(sync::run(
-        engine.clone(),
-        session,
-        web.changes.clone(),
-        hub.clone(),
-    ));
+    web::features::start(&web);
+    tokio::spawn(sync::run(engine.clone(), session, web, hub.clone()));
     deliver::run(engine, store, hub, ui_rx, ready_at).await;
 }
 
@@ -484,6 +506,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refusal_counts_as_not_sent() {
+        use teams_core::Error;
+        let session = |error| Error::Graph(graph::Error::Session(error));
+        let api = |status| session(session::Error::api(status, "u", serde_json::Value::Null));
+        for status in [400, 401, 403, 404, 413, 429] {
+            assert!(never_left(&api(status)), "{status}");
+        }
+        for status in [0, 408, 500, 502, 503, 504] {
+            assert!(!never_left(&api(status)), "{status}");
+        }
+        assert!(never_left(&session(session::Error::NoAppTab)));
+        for uncertain in [
+            session(session::Error::WriteInterrupted("closed".to_owned())),
+            session(session::Error::Cdp("timed out".to_owned())),
+            // The post worked and its answer could not be read.
+            Error::Folders("message post has no OriginalArrivalTime".to_owned()),
+            Error::Unsupported("a send answer without a creation time"),
+        ] {
+            assert!(!never_left(&uncertain), "{uncertain}");
+        }
+    }
+
+    #[test]
     fn only_a_piped_chromium_is_accepted() {
         let to_local = |path: &str| path.to_owned();
         let inputs = browser::ConfigInputs {
@@ -545,16 +590,17 @@ mod tests {
         let source = Arc::new(AppSource::new(store.clone()));
         let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = AgentHub::new(store.clone(), server_policy(true), ui_tx);
-        let runtime = Arc::new(Runtime {
-            browser: signin::test_browser(),
-            web_token: "web".to_owned(),
-        });
         let web = Arc::new(web::WebState::new(
             store,
             source.clone(),
             "web".to_owned(),
             Arc::new(|| Box::pin(async { false })),
         ));
+        let runtime = Arc::new(Runtime {
+            browser: signin::test_browser(),
+            web_token: "web".to_owned(),
+            web: web.clone(),
+        });
         let handle = mcp::start_with(
             hub,
             source as Arc<dyn TeamsSource>,

@@ -34,6 +34,7 @@ fn text(change: &Change) -> String {
         Change::List => json!({"type": "changed", "chat": null}),
         Change::Chat(chat) => json!({"type": "changed", "chat": chat}),
         Change::Photos => json!({"type": "photos"}),
+        Change::Event { kind, data } => json!({"type": kind, "data": data}),
     }
     .to_string()
 }
@@ -141,6 +142,15 @@ mod tests {
         );
         state.changes.send(Change::Photos).unwrap();
         assert_eq!(next_text(&mut client).await, r#"{"type":"photos"}"#);
+        let typing = Change::Event {
+            kind: "typing",
+            data: json!({"chat": "c"}),
+        };
+        state.changes.send(typing).unwrap();
+        assert_eq!(
+            next_text(&mut client).await,
+            r#"{"data":{"chat":"c"},"type":"typing"}"#
+        );
     }
 
     #[tokio::test]

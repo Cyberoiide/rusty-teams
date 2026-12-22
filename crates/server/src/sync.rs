@@ -10,7 +10,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::web::Change;
+use crate::web::{Change, WebState, features};
 use crate::{Engine, loggable};
 
 const SIDEBAR_EVERY: Duration = Duration::from_secs(120);
@@ -34,28 +34,23 @@ const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
 
 /// Keeps the store current: the chat list on a timer and when something arrives, its folders and
 /// photos after it, messages as they arrive or change, and the MSAL key. The web app hears of
-/// each applied step on `changes`, a waiting agent of each new message on `hub`.
-pub async fn run(
-    engine: Arc<Engine>,
-    session: Session,
-    changes: broadcast::Sender<Change>,
-    hub: Arc<AgentHub>,
-) {
+/// each applied step and of each event, a waiting agent of each new message on `hub`.
+pub async fn run(engine: Arc<Engine>, session: Session, web: Arc<WebState>, hub: Arc<AgentHub>) {
     // One waiting nudge is enough: it stands for everything that arrived before the read.
     let (nudge, nudges) = mpsc::channel(1);
     let (listed, folders_after) = watch::channel(());
     let photos_after = listed.subscribe();
     tokio::spawn(msal_key_loop(session));
-    tokio::spawn(forward_events(engine.subscribe(), changes.clone()));
+    tokio::spawn(forward_events(engine.subscribe(), web.clone()));
     tokio::spawn(folder_loop(engine.clone(), folders_after));
     tokio::spawn(photo_loop(engine.clone(), photos_after));
     tokio::spawn(sidebar_loop(
         engine.clone(),
-        changes.clone(),
+        web.changes.clone(),
         nudges,
         listed,
     ));
-    live_loop(engine, changes, nudge, hub).await;
+    live_loop(engine, web, nudge, hub).await;
 }
 
 async fn sidebar_loop(
@@ -94,19 +89,20 @@ async fn sidebar_loop(
 }
 
 /// Passes on what the engine changes by itself: folders, and photos once they are stored.
-async fn forward_events(
-    mut events: broadcast::Receiver<CoreEvent>,
-    changes: broadcast::Sender<Change>,
-) {
+async fn forward_events(mut events: broadcast::Receiver<CoreEvent>, web: Arc<WebState>) {
     loop {
-        let change = match events.recv().await {
+        let event = events.recv().await;
+        if let Ok(event) = &event {
+            features::core_event(&web, event);
+        }
+        let change = match event {
             Ok(CoreEvent::FoldersChanged) => Change::List,
             // Missed some: photos are the only change that nothing else would tell of again.
             Ok(CoreEvent::AvatarsChanged { .. }) | Err(RecvError::Lagged(_)) => Change::Photos,
             Ok(_) => continue,
             Err(RecvError::Closed) => return,
         };
-        let _ = changes.send(change);
+        let _ = web.changes.send(change);
     }
 }
 
@@ -195,7 +191,7 @@ async fn fetch_listed_photos<R: Remote>(engine: &SyncEngine<R>) -> teams_core::R
 /// `teams-probe watch`: restarts the live connection when it ends, with a growing delay.
 async fn live_loop(
     engine: Arc<Engine>,
-    changes: broadcast::Sender<Change>,
+    web: Arc<WebState>,
     nudge: mpsc::Sender<()>,
     hub: Arc<AgentHub>,
 ) {
@@ -210,7 +206,8 @@ async fn live_loop(
                         // Full: a nudge is already waiting.
                         let _ = nudge.try_send(());
                     }
-                    handle_event(&engine, &changes, &hub, event);
+                    features::realtime(&web, &event);
+                    handle_event(&engine, &web, &hub, event);
                 }
                 log::warn!("live updates ended, restarting");
             }
@@ -240,7 +237,7 @@ fn changes_list(event: &RealtimeEvent) -> bool {
 
 fn handle_event(
     engine: &Arc<Engine>,
-    changes: &broadcast::Sender<Change>,
+    web: &Arc<WebState>,
     hub: &Arc<AgentHub>,
     event: RealtimeEvent,
 ) {
@@ -251,15 +248,14 @@ fn handle_event(
             };
             // Each one waits for its message on its own, so a slow one holds up no other.
             let engine = Arc::clone(engine);
-            let changes = changes.clone();
+            let web = Arc::clone(web);
             let hub = Arc::clone(hub);
             tokio::spawn(async move {
-                let arrived = news
-                    .arrived
-                    .then(|| (news.conversation_id.clone(), news.message_id.clone()));
-                apply(&engine, &changes, news).await;
-                if let Some((conversation_id, message_id)) = arrived {
-                    tell_agent(engine.store(), &hub, &conversation_id, &message_id);
+                apply(&engine, &web.changes, &news).await;
+                let (conversation_id, message_id) = (&news.conversation_id, &news.message_id);
+                features::arrived(&web, conversation_id, message_id, news.arrived);
+                if news.arrived {
+                    tell_agent(engine.store(), &hub, conversation_id, message_id);
                 }
             });
         }
@@ -303,7 +299,11 @@ fn news(event: &MessageEvent) -> Option<News> {
     })
 }
 
-async fn apply<R: Remote>(engine: &SyncEngine<R>, changes: &broadcast::Sender<Change>, news: News) {
+async fn apply<R: Remote>(
+    engine: &SyncEngine<R>,
+    changes: &broadcast::Sender<Change>,
+    news: &News,
+) {
     let News {
         conversation_id,
         message_id,
@@ -313,31 +313,31 @@ async fn apply<R: Remote>(engine: &SyncEngine<R>, changes: &broadcast::Sender<Ch
     // ones before it are missing.
     let stored = engine
         .store()
-        .messages_by_id(&conversation_id, std::slice::from_ref(&message_id))
+        .messages_by_id(conversation_id, std::slice::from_ref(message_id))
         .is_ok_and(|found| !found.is_empty());
-    let fetched = if arrived || !stored {
-        match engine.fetch_newer(&conversation_id).await {
+    let fetched = if *arrived || !stored {
+        match engine.fetch_newer(conversation_id).await {
             Ok(_) => engine
-                .fetch_until_cached(&conversation_id, &message_id, &ARRIVAL_RETRY_DELAYS)
+                .fetch_until_cached(conversation_id, message_id, &ARRIVAL_RETRY_DELAYS)
                 .await
                 .map(|_| ()),
             Err(error) => Err(error),
         }
     } else {
         engine
-            .refresh_message(&conversation_id, &message_id)
+            .refresh_message(conversation_id, message_id)
             .await
             .map(|_| ())
     };
     if let Err(error) = fetched {
         log::warn!(
             "{} message {message_id} in {conversation_id} not fetched: {}",
-            if arrived { "new" } else { "changed" },
+            if *arrived { "new" } else { "changed" },
             loggable(&error)
         );
     }
     // Also after a failed wait: the first fetch may have stored it already.
-    let _ = changes.send(Change::Chat(conversation_id));
+    let _ = changes.send(Change::Chat(conversation_id.clone()));
 }
 
 /// What the app's message bridge does with a message once it is stored: `new_message` for a
@@ -446,11 +446,11 @@ mod tests {
                 .body_html
                 .clone()
         };
-        apply(&engine, &changes, step(true)).await;
+        apply(&engine, &changes, &step(true)).await;
         assert!(body().contains("before"));
         assert_eq!(heard.try_recv().unwrap(), Change::Chat(CHAT.to_owned()));
         fake.set_chat_messages(vec![message(1, 1, "<p>after</p>")]);
-        apply(&engine, &changes, step(false)).await;
+        apply(&engine, &changes, &step(false)).await;
         assert!(body().contains("after"));
         assert_eq!(heard.try_recv().unwrap(), Change::Chat(CHAT.to_owned()));
     }
@@ -469,7 +469,7 @@ mod tests {
             message_id: "m0003".to_owned(),
             arrived: false,
         };
-        apply(&engine, &changes, update).await;
+        apply(&engine, &changes, &update).await;
         let stored: Vec<String> = engine
             .store()
             .messages(CHAT, None, 5)
@@ -520,8 +520,9 @@ mod tests {
             .unwrap()
             .insert("user-ada".to_owned(), b"photo".to_vec());
         let engine = chat_engine(&fake, SyncConfig::default()).await;
-        let (changes, mut heard) = broadcast::channel(4);
-        tokio::spawn(forward_events(engine.subscribe(), changes));
+        let web = crate::web::testing::state_on(engine.store().clone());
+        let mut heard = web.changes.subscribe();
+        tokio::spawn(forward_events(engine.subscribe(), web));
         fetch_listed_photos(&engine).await.unwrap();
         assert!(engine.avatar("user-ada").is_some());
         assert_eq!(heard.recv().await.unwrap(), Change::Photos);

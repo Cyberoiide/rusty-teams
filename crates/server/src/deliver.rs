@@ -8,7 +8,7 @@ use store::{MessageRecord, Store};
 use teams_core::{Draft, Error, MentionInput, MessageExtras, Remote, SyncEngine};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use crate::{loggable, needs_sign_in};
+use crate::{loggable, never_left};
 
 const NO_IMAGES: &str = "images are not supported by teams-server";
 
@@ -236,19 +236,6 @@ fn failure(error: &Error) -> (bool, String) {
         format!("it may have been sent, check the conversation first: {reason}")
     };
     (never_left, reason)
-}
-
-/// The same rule as `never_left` of the web app: refused with a 4xx, or stopped before the request
-/// for lack of a token or a conversation. Anything else may have reached Teams.
-fn never_left(error: &Error) -> bool {
-    match error {
-        Error::UnknownConversation(_) | Error::Graph(graph::Error::NotAMember) => true,
-        Error::Graph(graph::Error::Session(inner)) => match inner {
-            session::Error::Api { status, .. } => (400..500).contains(status) && *status != 408,
-            inner => needs_sign_in(inner) || matches!(inner, session::Error::NoFreshToken { .. }),
-        },
-        _ => false,
-    }
 }
 
 /// The value the app sends for an agent's reaction (`agent_direct::add_reaction`).
