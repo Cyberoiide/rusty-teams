@@ -1,12 +1,13 @@
 // The chat list island (crates/app/src/views/sidebar.rs): "Chat" header, Unread / Chats filter
 // pills, collapsible sections, one row per chat.
-import { chatAvatar, face } from "./avatar.js";
-import { chatHref, el, icon } from "./dom.js";
+import { chatAvatar } from "./avatar.js";
+import { chatHref, el, icon, keyedChildren } from "./dom.js";
+import { chatMenu, handlers, shown, sidebarSections } from "./registry.js";
 import { listTime } from "./time.js";
+import { menu, onLongPress } from "./ui.js";
 
 const COLLAPSED_KEY = "rt.collapsed-sections";
 const AVATAR_SIZE = 36;
-const OWN_AVATAR_SIZE = 32;
 const FILTERS = [
   ["unread", "Unread", (chat) => chat.unread],
   ["chats", "Chats", (chat) => (chat.kind || "").toLowerCase() !== "meeting"],
@@ -25,6 +26,20 @@ function previewText(chat) {
   if (chat.own_preview) return `You: ${chat.preview}`;
   if (chat.preview_sender) return `${chat.preview_sender}: ${chat.preview}`;
   return chat.preview;
+}
+
+function openMenu(chat, anchor) {
+  const items = shown(chatMenu, chat);
+  if (items.length === 0) return;
+  menu(
+    anchor,
+    items.map((item) => ({
+      label: typeof item.label === "function" ? item.label(chat) : item.label,
+      icon: item.icon,
+      danger: item.danger,
+      run: () => item.run(chat, anchor),
+    })),
+  );
 }
 
 function row(chat, selected) {
@@ -48,11 +63,20 @@ function row(chat, selected) {
   node.classList.toggle("selected", selected);
   node.classList.toggle("unread", unread);
   if (selected) node.setAttribute("aria-current", "page");
+  if (chatMenu.length > 0) {
+    onLongPress(node, (point) => openMenu(chat, point));
+    node.addEventListener("contextmenu", (event) => {
+      if (event.pointerType === "touch") return;
+      event.preventDefault();
+      openMenu(chat, { x: event.clientX, y: event.clientY });
+    });
+  }
   return node;
 }
 
-// `me` is the signed-in user; the phone layout shows them in the header, where the title bar was.
-export function createSidebar(me) {
+// `ownAvatar` is that of the signed-in user, or `null`; the phone layout shows it in the header,
+// where the title bar was.
+export function createSidebar(ownAvatar) {
   const collapsed = loadCollapsed();
   let filter = null;
   let last = { sections: [], openId: null };
@@ -61,17 +85,20 @@ export function createSidebar(me) {
   const notice = el("div", "sidebar-notice");
   notice.hidden = true;
   const list = el("div", "chat-list");
+  const pillItems = keyedChildren(pills);
+  const listItems = keyedChildren(list);
   const element = el(
     "aside",
     "island sidebar",
     el(
       "div",
       "page-header",
-      me ? el("span", "own-avatar", face(me.id, me.name, OWN_AVATAR_SIZE)) : null,
+      ownAvatar,
       el("h1", "page-title", "Chat"),
     ),
     el("div", "filter-bar", pills),
     notice,
+    ...shown(sidebarSections).map((section) => section.create()),
     list,
   );
 
@@ -92,7 +119,7 @@ export function createSidebar(me) {
       "section-header",
       icon(isCollapsed ? "keyboard_arrow_right" : "keyboard_arrow_down", 16),
       el("span", "section-title", section.title || ""),
-      isCollapsed && unreadChats > 0 ? el("span", "count-badge", String(unreadChats)) : null,
+      unreadChats > 0 ? el("span", "count-badge", String(unreadChats)) : null,
     );
     header.type = "button";
     header.setAttribute("aria-expanded", String(!isCollapsed));
@@ -103,36 +130,57 @@ export function createSidebar(me) {
   function draw() {
     const { sections, openId } = last;
     const keep = filter ? FILTERS.find(([id]) => id === filter)[2] : () => true;
-    pills.replaceChildren(
-      ...FILTERS.map(([id, label]) => {
-        const pill = el("button", "filter-pill", label);
-        pill.type = "button";
-        pill.classList.toggle("active", filter === id);
-        pill.setAttribute("aria-pressed", String(filter === id));
-        pill.addEventListener("click", () => {
-          filter = filter === id ? null : id;
-          draw();
-        });
-        return pill;
+    pillItems.draw(
+      FILTERS.map(([id, label]) => {
+        const active = filter === id;
+        return { id, shown: active, build: () => filterPill(id, label, active) };
       }),
     );
-    const nodes = [];
+    const items = [];
     for (const section of sections) {
       const chats = section.chats.filter(keep);
       if (filter && chats.length === 0) continue;
       const isCollapsed = collapsed.has(section.id);
-      const unreadChats = chats.filter((chat) => chat.unread).length;
-      nodes.push(sectionHeader(section, isCollapsed, unreadChats));
+      const unreadChats = isCollapsed ? chats.filter((chat) => chat.unread).length : 0;
+      items.push({
+        id: `section ${section.id}`,
+        shown: [section.title, isCollapsed, unreadChats],
+        build: () => sectionHeader(section, isCollapsed, unreadChats),
+      });
       if (isCollapsed) continue;
-      if (chats.length === 0) nodes.push(el("div", "section-hint", "Empty."));
-      for (const chat of chats) nodes.push(row(chat, chat.id === openId));
+      if (chats.length === 0) {
+        items.push({ id: `empty ${section.id}`, shown: null, build: () => el("div", "section-hint", "Empty.") });
+      }
+      for (const chat of chats) {
+        const selected = chat.id === openId;
+        items.push({
+          id: `chat ${chat.id}`,
+          shown: [chat, selected, listTime(chat.at)],
+          build: () => row(chat, selected),
+        });
+      }
     }
-    list.replaceChildren(...nodes);
+    listItems.draw(items);
+  }
+
+  function filterPill(id, label, active) {
+    const pill = el("button", active ? "filter-pill active" : "filter-pill", label);
+    pill.type = "button";
+    pill.setAttribute("aria-pressed", String(active));
+    pill.addEventListener("click", () => {
+      filter = active ? null : id;
+      draw();
+    });
+    return pill;
   }
 
   return {
     element,
-    redraw: draw,
+    // New photos: the faces are drawn again.
+    redraw() {
+      listItems.forget();
+      draw();
+    },
     render(sections, openId) {
       last = { ...last, sections, openId };
       draw();
@@ -148,10 +196,17 @@ export function createSidebar(me) {
         notice.hidden = true;
         return;
       }
+      notice.hidden = false;
+      if (handlers.signIn) {
+        const button = el("button", "notice-action", "Sign in to Teams");
+        button.type = "button";
+        button.addEventListener("click", () => handlers.signIn());
+        notice.replaceChildren(button);
+        return;
+      }
       const link = el("a", null, "/signin");
       link.href = "/signin";
       notice.replaceChildren("Sign in to Teams at ", link);
-      notice.hidden = false;
     },
     markRead(chatId) {
       for (const section of last.sections) {
@@ -159,6 +214,7 @@ export function createSidebar(me) {
       }
       draw();
     },
+    chats: () => last.sections.flatMap((section) => section.chats),
     chat(chatId) {
       for (const section of last.sections) {
         const found = section.chats.find((chat) => chat.id === chatId);

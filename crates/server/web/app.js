@@ -1,11 +1,17 @@
+// The page around the views: the token form, the rail, the address (`#/<view>/…`), live updates.
+import "./features.js";
 import { api, AuthError, reload, whenLoginStuck } from "./api.js";
 import { face, forgetMissing } from "./avatar.js";
 import { createComposer } from "./composer.js";
 import { createConversation } from "./conversation.js";
-import { el, icon } from "./dom.js";
+import { el, icon, keyedChildren } from "./dom.js";
+import { accountMenu, app, handlers, live, rail, settings, shortcuts, shown, views } from "./registry.js";
 import { createSidebar } from "./sidebar.js";
+import { closeOverlays, menu } from "./ui.js";
 
-const app = document.getElementById("app");
+const page = document.getElementById("app");
+const TITLE_AVATAR_SIZE = 28;
+const LIST_AVATAR_SIZE = 32;
 const LIST_DEBOUNCE_MS = 300;
 const STATUS_POLL_MS = 30000;
 // PING_EVERY in src/web/live.rs. A socket silent for two of them is dead, whatever it says.
@@ -21,7 +27,7 @@ const KEYBOARD_MIN_PX = 120;
 let shell = null;
 
 function show(...nodes) {
-  app.replaceChildren(...nodes);
+  page.replaceChildren(...nodes);
 }
 
 // The token goes to the server once and is never kept here: the cookie is the session.
@@ -58,6 +64,7 @@ function tokenForm() {
 function signedOut() {
   if (shell) shell.stop();
   shell = null;
+  closeOverlays();
   const form = tokenForm();
   show(el("div", "token-page", form));
   form.querySelector("input").focus();
@@ -69,12 +76,6 @@ function failed(error) {
   else console.warn(error && error.message);
   // Teams signed out since: the notice above the list says so.
   if (error && error.code === "teams not signed in" && shell) shell.checkStatus();
-}
-
-// Names a send: browsers repeat a request when its connection breaks, and the server then knows it.
-// Not `crypto.randomUUID`, which plain http, as on the mesh address, does not have.
-function sendId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function reloadButton() {
@@ -91,37 +92,106 @@ whenLoginStuck((yes) => {
   else loginNotice.remove();
 });
 
+rail.push({ id: "chat", order: 20, label: "Chat", icon: "chat_bubble", activeIcon: "chat_bubble_fill" });
+views.push({ id: "settings", create: settingsView });
+
+function openAccountMenu(anchor) {
+  const items = shown(accountMenu).map((item) => ({
+    ...item,
+    node: item.node && ((close) => item.node(close)),
+    run: () => item.run(anchor),
+  }));
+  if (settings.length > 0) {
+    items.push({ label: "Settings", icon: "settings", run: () => void (location.hash = "#/settings") });
+  }
+  menu(anchor, items);
+}
+
+// The signed-in user, a button once a feature has something for its menu.
+function ownAvatar(me, size) {
+  if (!me) return null;
+  const opens = accountMenu.length + settings.length > 0;
+  const node = el(opens ? "button" : "span", "own-avatar", face(me.id, me.name, size));
+  if (opens) {
+    node.type = "button";
+    node.setAttribute("aria-label", "Account and settings");
+    node.addEventListener("click", () => openAccountMenu(node));
+  }
+  return node;
+}
+
 function titleBar(me) {
   const logo = el("img", "logo");
   logo.src = "/icon.png";
   logo.alt = "";
-  const search = el("div", "title-search", icon("search", 14), el("span", null, "Search chats, people and channels"));
-  search.setAttribute("aria-disabled", "true");
-  search.title = "Search comes later";
+  const opens = handlers.openSearch !== null;
+  const search = el(
+    opens ? "button" : "div",
+    "title-search",
+    icon("search", 14),
+    el("span", null, "Search chats, people and channels"),
+  );
+  if (opens) {
+    search.type = "button";
+    search.addEventListener("click", () => handlers.openSearch());
+  } else {
+    search.setAttribute("aria-disabled", "true");
+    search.title = "Search comes later";
+  }
   return el(
     "header",
     "title-bar",
     el("div", "title-lead", logo, el("span", "app-name", "Rusty Teams")),
     search,
-    el("div", "title-trail", me ? el("span", "own-avatar", face(me.id, me.name, 28)) : null),
+    el("div", "title-trail", ownAvatar(me, TITLE_AVATAR_SIZE)),
   );
 }
 
-function rail() {
-  const chat = el("a", "rail-item active", icon("chat_bubble_fill", 20), el("span", "rail-label", "Chat"));
-  chat.href = "#/";
-  chat.setAttribute("aria-current", "page");
-  return el("nav", "rail", chat);
+function settingsView() {
+  const back = el("a", "back-link", icon("arrow_back", 24));
+  back.href = "#/";
+  back.setAttribute("aria-label", "Back to chats");
+  const main = el(
+    "main",
+    "island settings",
+    el("header", "page-header", back, el("h1", "page-title", "Settings")),
+    el(
+      "div",
+      "settings-sections",
+      ...shown(settings).map((section) =>
+        el("section", "settings-section", el("h2", "settings-title", section.title), section.create()),
+      ),
+    ),
+  );
+  return { main, open() {} };
 }
 
-function routeId() {
-  const match = /^#\/chat\/(.+)$/.exec(location.hash);
-  if (!match) return null;
+// The parts of `#/<view>/<part>/…`; `#/` is the chat list.
+function readRoute() {
   try {
-    return decodeURIComponent(match[1]);
+    const [id, ...parts] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+    return { id: id || "chat", parts: parts.filter(Boolean) };
   } catch {
-    return null;
+    return { id: "chat", parts: [] };
   }
+}
+
+// "mod+k": Ctrl or Cmd, then Alt, then Shift, then the key.
+function keysOf(event) {
+  const held = [event.ctrlKey || event.metaKey ? "mod" : "", event.altKey ? "alt" : "", event.shiftKey ? "shift" : ""];
+  return [...held, event.key.toLowerCase()].filter(Boolean).join("+");
+}
+
+// Without Ctrl or Cmd a key belongs to the text being typed, and to an open dialog in any case.
+function onShortcut(event) {
+  if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+  const typing = event.target.closest?.("input, textarea, select, [contenteditable]");
+  if (typing && !event.ctrlKey && !event.metaKey) return;
+  const keys = keysOf(event);
+  const found = shown(shortcuts).find((shortcut) => shortcut.keys === keys);
+  if (!found) return;
+  event.preventDefault();
+  found.run();
 }
 
 function createShell(status) {
@@ -140,11 +210,11 @@ function createShell(status) {
   let listLoading = false;
   let listAgain = false;
 
-  const sidebar = createSidebar(status.me);
+  const sidebar = createSidebar(ownAvatar(status.me, LIST_AVATAR_SIZE));
   const composer = createComposer({
-    async send(chatId, text) {
+    async send(chatId, payload) {
       try {
-        await api("POST", `/api/chats/${encodeURIComponent(chatId)}/messages`, { text, id: sendId() });
+        await api("POST", `/api/chats/${encodeURIComponent(chatId)}/messages`, payload);
       } catch (error) {
         failed(error);
         throw error;
@@ -188,9 +258,15 @@ function createShell(status) {
     }
   }
 
+  // To the features: what the server sent, and what the page knows itself.
+  function tell(message) {
+    for (const entry of live) if (entry.type === message.type) entry.handle(message);
+  }
+
   function signedIn(yes) {
     teamsSignedIn = yes;
     sidebar.signedIn(yes);
+    tell({ type: "status", data: { teams_signed_in: yes } });
     clearInterval(statusTimer);
     statusTimer = null;
     if (!yes) statusTimer = setInterval(checkStatus, STATUS_POLL_MS);
@@ -213,8 +289,14 @@ function createShell(status) {
     listTimer = setTimeout(refreshList, LIST_DEBOUNCE_MS);
     if (chat === null || chat === conversation.current()) {
       clearTimeout(chatTimer);
-      chatTimer = setTimeout(() => conversation.changed(), LIST_DEBOUNCE_MS);
+      chatTimer = setTimeout(() => conversation.refresh(), LIST_DEBOUNCE_MS);
     }
+  }
+
+  // What is drawn did not change, but how it looks did: photos, the time format.
+  function redraw() {
+    sidebar.redraw();
+    conversation.redraw();
   }
 
   // One per burst: the server fetches photos in batches.
@@ -222,8 +304,7 @@ function createShell(status) {
     clearTimeout(photoTimer);
     photoTimer = setTimeout(() => {
       forgetMissing();
-      sidebar.redraw();
-      conversation.redraw();
+      redraw();
       for (const own of root.querySelectorAll(".own-avatar")) {
         own.replaceChildren(face(status.me.id, status.me.name, parseInt(own.firstChild.style.width, 10)));
       }
@@ -240,7 +321,10 @@ function createShell(status) {
     ws.addEventListener("open", () => {
       heardAt = Date.now();
       // Back after a drop: whatever changed meanwhile was missed.
-      if (reconnecting) changed(null);
+      if (reconnecting) {
+        changed(null);
+        tell({ type: "resync" });
+      }
       reconnecting = false;
       retry = RETRY_MIN_MS;
     });
@@ -254,6 +338,7 @@ function createShell(status) {
       }
       if (message.type === "changed") changed(typeof message.chat === "string" ? message.chat : null);
       if (message.type === "photos") photosChanged();
+      tell(message);
     });
     ws.addEventListener("close", () => {
       if (stopped || socket !== ws) return;
@@ -291,6 +376,7 @@ function createShell(status) {
     checkStatus();
     refreshList();
     conversation.catchUp();
+    tell({ type: "resync" });
     replaceDeadSocket();
   }
 
@@ -299,23 +385,111 @@ function createShell(status) {
     if (socket !== null) replaceDeadSocket();
   }, PING_MS);
 
-  function route() {
-    const id = routeId();
-    // The phone layout shows the list or the chat, never both (app.css, max-width 699px).
-    root.classList.toggle("chat-open", id !== null);
-    sidebar.select(id);
-    conversation.open(id);
+  const railBar = el("nav", "rail");
+  const tabBar = el("nav", "tab-bar");
+  const railItems = [railBar, tabBar].map(keyedChildren);
+  const lists = el("div", "list-group", railBar);
+  const islands = el("div", "islands", lists);
+  const root = el("div", "shell", titleBar(status.me), islands, tabBar);
+
+  // The views opened so far, by id. `list` is the pane beside the rail, `main` the one that fills
+  // the rest; either may be missing.
+  const opened = new Map();
+  let current = null;
+
+  function viewOf(id) {
+    const known = opened.get(id);
+    if (known) return known;
+    const entry = views.find((found) => found.id === id);
+    return entry ? addView(id, entry.create()) : viewOf("chat");
   }
 
-  const root = el(
-    "div",
-    "shell",
-    titleBar(status.me),
-    el("div", "islands", el("div", "list-group", rail(), sidebar.element), conversation.element),
-  );
+  function addView(id, view) {
+    if (view.list) lists.append(view.list);
+    if (view.main) islands.append(view.main);
+    opened.set(id, { ...view, id });
+    showPanes(opened.get(id), false);
+    return opened.get(id);
+  }
+
+  function showPanes(view, yes) {
+    for (const pane of [view.list, view.main]) if (pane) pane.hidden = !yes;
+  }
+
+  function railItem(item, active, badge) {
+    const node = el(
+      "a",
+      active ? "rail-item active" : "rail-item",
+      icon((active && item.activeIcon) || item.icon, 20),
+      el("span", "rail-label", item.label),
+      badge ? el("span", badge === true ? "rail-dot" : "rail-badge", badge === true ? null : String(badge)) : null,
+    );
+    node.href = item.id === "chat" ? "#/" : `#/${item.id}`;
+    if (active) node.setAttribute("aria-current", "page");
+    return node;
+  }
+
+  // The rail, and the same items at the bottom of a narrow window, where the rail folds away.
+  function drawRail() {
+    const items = shown(rail).map((item) => {
+      const active = item.id === current.id;
+      const badge = (item.badge && item.badge()) || 0;
+      return { id: item.id, shown: [active, badge], build: () => railItem(item, active, badge) };
+    });
+    for (const bar of railItems) bar.draw(items);
+    root.classList.toggle("tabbed", items.length > 1);
+  }
+
+  function route() {
+    const { id, parts } = readRoute();
+    closeOverlays();
+    const next = viewOf(id);
+    if (current !== next) {
+      if (current) {
+        if (current.close) current.close();
+        showPanes(current, false);
+      }
+      showPanes(next, true);
+      current = next;
+    }
+    // The phone layout shows the list or the other pane, never both (app.css, max-width 699px).
+    root.classList.toggle("chat-open", !next.list || parts.length > 0);
+    // Something is open inside the view: the way out is back, not the tab bar.
+    root.classList.toggle("inside", parts.length > 0);
+    drawRail();
+    next.open(parts);
+  }
+
+  const showChat = (id, messageId) => {
+    sidebar.select(id);
+    conversation.open(id, messageId);
+  };
+  addView("chat", {
+    list: sidebar.element,
+    main: conversation.element,
+    open: ([id = null, messageId = null]) => showChat(id, messageId),
+    // A chat that is not on the screen is not marked read.
+    close: () => showChat(null, null),
+  });
+  Object.assign(app, {
+    me: status.me,
+    root,
+    islands,
+    conversation,
+    composer,
+    chat: (id) => sidebar.chat(id),
+    chats: () => sidebar.chats(),
+    refreshList,
+    drawRail,
+    redraw,
+    failed,
+    teamsSignedIn: () => teamsSignedIn,
+  });
+
   show(root);
   signedIn(status.teams_signed_in);
   window.addEventListener("hashchange", route);
+  window.addEventListener("keydown", onShortcut);
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("pageshow", resume);
   route();
@@ -333,6 +507,7 @@ function createShell(status) {
       clearTimeout(chatTimer);
       clearInterval(statusTimer);
       window.removeEventListener("hashchange", route);
+      window.removeEventListener("keydown", onShortcut);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("pageshow", resume);
       if (socket) socket.close();

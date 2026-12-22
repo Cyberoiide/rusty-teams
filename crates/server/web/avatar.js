@@ -1,6 +1,7 @@
 // Avatars as the desktop app draws them (crates/app/src/views/avatar.rs): a stored photo, else
 // initials on one of the six --avatar-<n> colors, picked by the same FNV-1a hash of the user id.
 import { el, icon } from "./dom.js";
+import { faces } from "./registry.js";
 
 const PALETTE_LENGTH = 6; // --avatar-0 … --avatar-5 in theme.css
 const INITIALS_RATIO = 0.36;
@@ -76,8 +77,9 @@ function initialsDisc(name, key, size, ratio) {
 // One person: their photo when the server has one, initials until then.
 export function face(userId, name, size, ratio = INITIALS_RATIO) {
   const node = initialsDisc(name, userId || name || "", size, ratio);
-  if (userId) photo(node, `/api/avatars/${encodeURIComponent(userId)}`);
-  return node;
+  if (!userId) return node;
+  photo(node, `/api/avatars/${encodeURIComponent(userId)}`);
+  return faces.reduce((drawn, entry) => entry.draw(drawn, userId, size), node);
 }
 
 function iconDisc(name, size, className) {
