@@ -434,7 +434,28 @@ impl TeamsTools {
                     .ok_or_else(|| format!("unknown before_message_id {message_id}"))?;
                 Some((message.created_at, message_id))
             }
-            None => None,
+            None => {
+                let last_message_at = match kind {
+                    ConversationKind::Channel => store
+                        .channel(&params.conversation_id)
+                        .map_err(failure)?
+                        .and_then(|channel| channel.last_message_at),
+                    _ => store
+                        .chat(&params.conversation_id)
+                        .map_err(failure)?
+                        .and_then(|chat| chat.last_message_at),
+                };
+                let candidate = RecentCandidate {
+                    title: String::new(),
+                    conversation_id: params.conversation_id.clone(),
+                    kind,
+                    last_message_at,
+                    after: DateTime::<Utc>::MIN_UTC,
+                };
+                self.refresh_stale(&store, &[candidate], DateTime::<Utc>::MIN_UTC)
+                    .await;
+                None
+            }
         };
         let records = match &params.thread_root_id {
             Some(root_id) => {
