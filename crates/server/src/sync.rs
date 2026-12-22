@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chatsvc::{EventKind, MessageEvent, Realtime, RealtimeEvent, StatusKind};
+use mcp::AgentHub;
 use session::Session;
+use store::Store;
 use teams_core::{CoreEvent, Remote, SyncEngine};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
@@ -21,6 +23,8 @@ const REFUSED_DELAY_MIN: Duration = Duration::from_secs(120);
 const REFUSED_DELAY_MAX: Duration = Duration::from_secs(60 * 60);
 const RESTART_DELAY_MIN: Duration = Duration::from_secs(2);
 const RESTART_DELAY_MAX: Duration = Duration::from_secs(30);
+/// `PREVIEW_CHARACTERS` of the app's message bridge.
+const PREVIEW_CHARACTERS: usize = 200;
 /// A new message is often not fetchable yet when its notification arrives; the app waits the same way.
 const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -30,8 +34,13 @@ const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
 
 /// Keeps the store current: the chat list on a timer and when something arrives, its folders and
 /// photos after it, messages as they arrive or change, and the MSAL key. The web app hears of
-/// each applied step on `changes`.
-pub async fn run(engine: Arc<Engine>, session: Session, changes: broadcast::Sender<Change>) {
+/// each applied step on `changes`, a waiting agent of each new message on `hub`.
+pub async fn run(
+    engine: Arc<Engine>,
+    session: Session,
+    changes: broadcast::Sender<Change>,
+    hub: Arc<AgentHub>,
+) {
     // One waiting nudge is enough: it stands for everything that arrived before the read.
     let (nudge, nudges) = mpsc::channel(1);
     let (listed, folders_after) = watch::channel(());
@@ -46,7 +55,7 @@ pub async fn run(engine: Arc<Engine>, session: Session, changes: broadcast::Send
         nudges,
         listed,
     ));
-    live_loop(engine, changes, nudge).await;
+    live_loop(engine, changes, nudge, hub).await;
 }
 
 async fn sidebar_loop(
@@ -188,6 +197,7 @@ async fn live_loop(
     engine: Arc<Engine>,
     changes: broadcast::Sender<Change>,
     nudge: mpsc::Sender<()>,
+    hub: Arc<AgentHub>,
 ) {
     let mut backoff = RESTART_DELAY_MIN;
     loop {
@@ -200,7 +210,7 @@ async fn live_loop(
                         // Full: a nudge is already waiting.
                         let _ = nudge.try_send(());
                     }
-                    handle_event(&engine, &changes, event);
+                    handle_event(&engine, &changes, &hub, event);
                 }
                 log::warn!("live updates ended, restarting");
             }
@@ -228,7 +238,12 @@ fn changes_list(event: &RealtimeEvent) -> bool {
     }
 }
 
-fn handle_event(engine: &Arc<Engine>, changes: &broadcast::Sender<Change>, event: RealtimeEvent) {
+fn handle_event(
+    engine: &Arc<Engine>,
+    changes: &broadcast::Sender<Change>,
+    hub: &Arc<AgentHub>,
+    event: RealtimeEvent,
+) {
     match event {
         RealtimeEvent::Message(event) => {
             let Some(news) = news(&event) else {
@@ -237,7 +252,16 @@ fn handle_event(engine: &Arc<Engine>, changes: &broadcast::Sender<Change>, event
             // Each one waits for its message on its own, so a slow one holds up no other.
             let engine = Arc::clone(engine);
             let changes = changes.clone();
-            tokio::spawn(async move { apply(&engine, &changes, news).await });
+            let hub = Arc::clone(hub);
+            tokio::spawn(async move {
+                let arrived = news
+                    .arrived
+                    .then(|| (news.conversation_id.clone(), news.message_id.clone()));
+                apply(&engine, &changes, news).await;
+                if let Some((conversation_id, message_id)) = arrived {
+                    tell_agent(engine.store(), &hub, &conversation_id, &message_id);
+                }
+            });
         }
         // No log for MessageLoss: it also comes with every fresh connection. The status detail
         // can carry a service answer, so only its kind is logged.
@@ -308,6 +332,32 @@ async fn apply<R: Remote>(engine: &SyncEngine<R>, changes: &broadcast::Sender<Ch
     }
     // Also after a failed wait: the first fetch may have stored it already.
     let _ = changes.send(Change::Chat(conversation_id));
+}
+
+/// What the app's message bridge does with a message once it is stored: `new_message` for a
+/// waiting agent, and the user's own message makes an older pending draft stale.
+fn tell_agent(store: &Store, hub: &AgentHub, conversation_id: &str, message_id: &str) {
+    let found = store
+        .messages_by_id(conversation_id, &[message_id.to_owned()])
+        .ok()
+        .and_then(|mut found| found.remove(message_id))
+        .filter(|message| !message.deleted);
+    let Some(message) = found else {
+        return;
+    };
+    let my_id = store.meta("me_user_id").ok().flatten();
+    let preview: String = store::plain_text(&message.body_html)
+        .chars()
+        .take(PREVIEW_CHARACTERS)
+        .collect();
+    hub.message_arrived(
+        conversation_id,
+        message_id,
+        my_id.is_some() && message.sender_id == my_id,
+        message.created_at,
+        message.sender_name,
+        &preview,
+    );
 }
 
 /// `msal_key_loop` of the app (app-state backend.rs): gives the MSAL cache key an expiry once the
@@ -397,6 +447,38 @@ mod tests {
         apply(&engine, &changes, step(false)).await;
         assert!(body().contains("after"));
         assert_eq!(heard.try_recv().unwrap(), Change::Chat(CHAT.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_stored_arrival_reaches_a_waiting_agent_unless_it_is_the_users_own() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.set_meta("me_user_id", "user-me").unwrap();
+        let stored = |message_id: &str, sender_id: &str| store::MessageRecord {
+            conversation_id: CHAT.to_owned(),
+            message_id: message_id.to_owned(),
+            sender_id: Some(sender_id.to_owned()),
+            sender_name: Some("Ada Example".to_owned()),
+            created_at: Utc::now(),
+            body_html: format!("<p>{}</p>", "n".repeat(300)),
+            ..store::MessageRecord::default()
+        };
+        store
+            .upsert_messages(&[stored("theirs", "user-ada"), stored("mine", "user-me")])
+            .unwrap();
+        let (ui, _events) = mpsc::unbounded_channel();
+        let hub = AgentHub::new(store.clone(), crate::server_policy(false), ui);
+        for message_id in ["mine", "never-fetched", "theirs"] {
+            tell_agent(&store, &hub, CHAT, message_id);
+        }
+        let (events, _) = hub.wait_events(Some(0), Duration::ZERO).await;
+        let kinds: Vec<_> = events.into_iter().map(|event| event.kind).collect();
+        let arrived = mcp::EventKind::NewMessage {
+            conversation_id: CHAT.to_owned(),
+            message_id: "theirs".to_owned(),
+            sender: Some("Ada Example".to_owned()),
+            preview: "n".repeat(PREVIEW_CHARACTERS),
+        };
+        assert_eq!(kinds, [arrived]);
     }
 
     #[tokio::test]
