@@ -2,9 +2,14 @@
 //! session. Everything is embedded, nothing is read from disk.
 
 mod api;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../core/tests/engine/common.rs"]
+pub mod fake;
 mod live;
 mod session;
 mod spans;
+mod teams;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +17,7 @@ use std::sync::Arc;
 
 use agent_source::AppSource;
 use axum::Router;
-use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
@@ -20,8 +25,9 @@ use axum::routing::{get, post, put};
 use store::Store;
 use tokio::sync::{OnceCell, broadcast};
 
-use crate::Engine;
+pub use api::face_ids;
 pub use session::{load_or_create_token, right_token};
+pub use teams::Teams;
 
 const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self'; font-src 'self'";
 const HTML: &str = "text/html; charset=utf-8";
@@ -31,27 +37,36 @@ const FONT: &str = "font/ttf";
 const SVG: &str = "image/svg+xml";
 const PNG: &str = "image/png";
 const MANIFEST: &str = "application/manifest+json";
+/// The page's own files are asked for again on each visit, so an update never mixes old and new.
+const CACHE_PAGE: &str = "no-cache";
+const CACHE_ART: &str = "public, max-age=86400";
 
 /// Whether Teams is signed in. A future because the real check asks the browser.
 pub type SignedIn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
-/// Something changed: the chat that did, or `None` when the chat list did.
-#[derive(Clone, Debug)]
-pub struct Change {
-    pub chat: Option<String>,
+/// Something an open page should fetch again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The chat list.
+    List,
+    /// The messages of one chat, and its row.
+    Chat(String),
+    /// Photos that were missing may be there now.
+    Photos,
 }
 
-/// What the web routes share. Later tasks read the fields the shell does not use yet.
-#[allow(dead_code)]
+/// What the web routes share.
 pub struct WebState {
     pub store: Arc<Store>,
     /// Set once sync is ready.
-    pub engine: OnceCell<Arc<Engine>>,
+    pub engine: OnceCell<Arc<dyn Teams>>,
     pub source: Arc<AppSource>,
     /// The web token. The agent's MCP token does not open the web app.
     pub token: String,
     pub changes: broadcast::Sender<Change>,
     pub signed_in: SignedIn,
+    pub reads: teams::Reads,
+    pub sends: teams::Sends,
 }
 
 impl WebState {
@@ -68,6 +83,8 @@ impl WebState {
             token,
             changes: broadcast::channel(64).0,
             signed_in,
+            reads: teams::Reads::default(),
+            sends: teams::Sends::default(),
         }
     }
 }
@@ -90,6 +107,7 @@ fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
             "/api/chats/{id}/messages",
             get(api::messages).post(api::send_message),
         )
+        .route("/api/chats/{id}/sync", post(api::sync))
         .route("/api/chats/{id}/read", post(api::mark_read))
         .route(
             "/api/chats/{id}/messages/{mid}/reactions/{emoji}",
@@ -123,8 +141,16 @@ async fn files(method: Method, uri: Uri) -> Response {
     let Some((body, content_type)) = asset(uri.path()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+    let cache = match content_type {
+        FONT | SVG | PNG => CACHE_ART,
+        _ => CACHE_PAGE,
+    };
     (
-        [(CONTENT_TYPE, content_type), (CONTENT_SECURITY_POLICY, CSP)],
+        [
+            (CONTENT_TYPE, content_type),
+            (CONTENT_SECURITY_POLICY, CSP),
+            (CACHE_CONTROL, cache),
+        ],
         body,
     )
         .into_response()
@@ -207,14 +233,12 @@ mod tests {
 
     async fn start() -> std::net::SocketAddr {
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let state = Arc::new(WebState {
-            store: store.clone(),
-            engine: OnceCell::new(),
-            source: Arc::new(AppSource::new(store)),
-            token: "t".to_owned(),
-            changes: broadcast::channel(4).0,
-            signed_in: Arc::new(|| Box::pin(async { false })),
-        });
+        let state = Arc::new(WebState::new(
+            store.clone(),
+            Arc::new(AppSource::new(store)),
+            "t".to_owned(),
+            Arc::new(|| Box::pin(async { false })),
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, routes(state)).await });
@@ -253,6 +277,27 @@ mod tests {
         let symbol = head(addr, "/symbols/send.svg").await;
         assert!(symbol.contains("content-type: image/svg+xml"), "{symbol}");
         assert!(head(addr, "/nope.js").await.starts_with("http/1.1 404"));
+    }
+
+    /// A home screen app must not run old scripts against a new server.
+    #[tokio::test]
+    async fn page_files_are_checked_on_each_visit() {
+        let addr = start().await;
+        for path in ["/", "/app.js", "/app.css", "/manifest.webmanifest"] {
+            let answer = head(addr, path).await;
+            assert!(
+                answer.contains("cache-control: no-cache"),
+                "{path}: {answer}"
+            );
+        }
+        for path in [
+            "/icon.png",
+            "/symbols/send.svg",
+            "/fonts/GoogleSansFlex-Bold.ttf",
+        ] {
+            let answer = head(addr, path).await;
+            assert!(answer.contains("max-age=86400"), "{path}: {answer}");
+        }
     }
 
     /// The home screen app: served as a manifest, its colors the dark `--background`, its icon

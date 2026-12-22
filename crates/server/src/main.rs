@@ -97,7 +97,7 @@ pub fn sign_in_message(error: &session::Error) -> String {
     format!("Teams is not signed in ({error}): sign in at /signin")
 }
 
-fn needs_sign_in(error: &session::Error) -> bool {
+pub fn needs_sign_in(error: &session::Error) -> bool {
     matches!(
         error,
         session::Error::NoBrowser { .. }
@@ -382,10 +382,10 @@ async fn connect(
     }
     log::info!("Teams signed in");
     log_granted_scopes(&session).await;
-    let engine = Arc::new(Engine::new(
-        graph::Graph::new(session.clone()),
-        store.clone(),
-    ));
+    let engine = Arc::new(
+        Engine::new(graph::Graph::new(session.clone()), store.clone())
+            .with_folder_source(Arc::new(teams_core::ChatsvcFolderSource::new(&session))),
+    );
     // Whole milliseconds, as the hub stamps `created_at`: a write made just after is not stale.
     let ready_at = chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis())
         .unwrap_or_default();

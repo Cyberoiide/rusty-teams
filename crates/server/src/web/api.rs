@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use agent_source::message_html::send_html;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
@@ -16,9 +15,10 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use store::{ChatRecord, FolderRecord, MessageRecord, Store};
-use teams_core::{ChatSection, Draft, MessageExtras};
+use teams_core::ChatSection;
 
 use super::spans::{self, segment};
+use super::teams::{self, Failure, Read, Sent};
 use super::{Change, WebState};
 
 const DEFAULT_LIMIT: usize = 50;
@@ -27,12 +27,15 @@ const DEFAULT_EDGE: u32 = 1200;
 const MIN_EDGE: u32 = 64;
 const MAX_EDGE: u32 = 2048;
 const FACES: usize = 2;
+/// Reads of older history for one request, when what Teams answers has nothing to show.
+const MAX_OLDER_READS: usize = 3;
 const FAVORITES: &str = "Favorites";
 const OTHER_CHATS: &str = "Other chats";
 const MUTED: &str = "Muted";
 const OTHERS_ID: &str = "others";
 const MUTED_ID: &str = "muted_chats";
 const MAX_TEXT_CHARS: usize = 28_000;
+const MAX_SEND_ID_BYTES: usize = 64;
 const DELETED: &str = "Message deleted";
 const UNKNOWN_USER: &str = "Unknown user";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
@@ -230,6 +233,30 @@ fn others<'a>(
     })
 }
 
+/// The avatar key of a group's own picture.
+fn picture_key(chat: &ChatRecord) -> Option<String> {
+    let url = chat.picture_url.as_deref()?;
+    (chat.kind == "group").then(|| teams_core::chat_picture_key(url))
+}
+
+/// The avatar keys of the faces and group pictures in the chat list, and my own.
+pub fn face_ids(store: &Store) -> Result<Vec<String>, store::Error> {
+    let me = store.meta("me_user_id")?;
+    let mut ids = Vec::new();
+    for chat in store.sidebar()?.chats {
+        match picture_key(&chat) {
+            Some(key) => ids.push(key),
+            None => ids.extend(
+                others(&chat, me.as_deref())
+                    .take(FACES)
+                    .filter_map(|member| member.user_id.clone()),
+            ),
+        }
+    }
+    ids.extend(me);
+    Ok(ids)
+}
+
 /// One chat-list row, with the preview rules of `preview_for` in `sidebar_model.rs`.
 fn chat_row(chat: &ChatRecord, me: Option<&str>) -> Value {
     let sender_id = chat
@@ -262,16 +289,7 @@ fn chat_row(chat: &ChatRecord, me: Option<&str>) -> Value {
         .take(FACES)
         .map(|member| json!({"id": member.user_id, "name": member.display_name}))
         .collect();
-    let picture = chat
-        .picture_url
-        .as_deref()
-        .filter(|_| chat.kind == "group")
-        .map(|url| {
-            format!(
-                "/api/avatars/{}",
-                segment(&teams_core::chat_picture_key(url))
-            )
-        });
+    let picture = picture_key(chat).map(|key| format!("/api/avatars/{}", segment(&key)));
     json!({
         "id": chat.id,
         "title": chat.display_title(),
@@ -311,21 +329,78 @@ pub async fn messages(
         Some(Ok(limit)) => limit.clamp(1, MAX_LIMIT),
         Some(Err(_)) => return error(StatusCode::BAD_REQUEST, "limit"),
     };
-    // One more than asked says whether older ones are left.
-    let mut page = match store.messages(&chat_id, before, limit + 1) {
+    let teams = state.engine.get();
+    let read = || stored_page(store, &chat_id, before, limit, teams.is_some());
+    let mut page = match read() {
         Ok(page) => page,
         Err(problem) => return failed(problem),
     };
-    let more = page.len() > limit;
-    if more {
-        page.remove(0);
+    // The store ran out: ask Teams, which may answer pages that hold nothing to show.
+    for _ in 0..MAX_OLDER_READS {
+        let Some(teams) = teams.filter(|_| page.ran_out) else {
+            break;
+        };
+        if let Err(failure) = teams::read(&state, teams, Read::Older(chat_id.clone())).await {
+            return refused(failure);
+        }
+        page = match read() {
+            Ok(page) => page,
+            Err(problem) => return failed(problem),
+        };
     }
     let me = state.source.me_id();
     let messages: Vec<Value> = page
+        .messages
         .iter()
         .map(|record| message_json(state.source.as_ref(), record, me.as_deref(), &chat))
         .collect();
-    json(json!({"messages": messages, "more": more}))
+    json(json!({"messages": messages, "more": page.more}))
+}
+
+struct StoredPage {
+    messages: Vec<MessageRecord>,
+    /// There are older ones, stored or in Teams.
+    more: bool,
+    /// Nothing stored to show, and Teams has more.
+    ran_out: bool,
+}
+
+/// Up to `limit` stored messages before `before`. `live`: Teams can be asked, so messages stored
+/// before a gap wait until paging back reaches them, and `more` counts what Teams still has.
+/// Else only the store counts.
+fn stored_page(
+    store: &Store,
+    chat_id: &str,
+    before: Option<DateTime<Utc>>,
+    limit: usize,
+    live: bool,
+) -> Result<StoredPage, store::Error> {
+    // One more than asked says whether older ones are left.
+    let mut page = store.messages(chat_id, before, limit + 1)?;
+    let mut left_in_teams = false;
+    // The newest page of a chat never read is left to the sync the page asks for.
+    let mut may_ask = before.is_some();
+    if live {
+        let sync = store.sync_state(chat_id)?;
+        may_ask |= sync.is_some();
+        let sync = sync.unwrap_or_default();
+        // Not `without_islands`: it keeps old messages edited since, and paging back from one of
+        // those would skip the gap.
+        page.retain(|record| {
+            sync.oldest_loaded
+                .is_none_or(|oldest| record.created_at >= oldest)
+        });
+        left_in_teams = sync.has_more;
+    }
+    let left_in_store = page.len() > limit;
+    if left_in_store {
+        page.remove(0);
+    }
+    Ok(StoredPage {
+        more: left_in_store || left_in_teams,
+        ran_out: page.is_empty() && left_in_teams && may_ask,
+        messages: page,
+    })
 }
 
 fn message_json(
@@ -472,57 +547,75 @@ fn cached(store: &Store, key: &str) -> Response {
 #[derive(Deserialize)]
 struct NewMessage {
     text: String,
+    /// Names this send, so the same request arriving twice sends once.
+    id: Option<String>,
 }
 
-fn not_signed_in() -> Response {
-    error(StatusCode::SERVICE_UNAVAILABLE, "teams not signed in")
+/// The page's composer reads these texts: only an answer it knows means "not sent".
+const NOT_SENT: &str = "not sent";
+const MAYBE_SENT: &str = "maybe sent";
+
+fn refused(failure: Failure) -> Response {
+    match failure {
+        Failure::NotSignedIn => error(StatusCode::SERVICE_UNAVAILABLE, "teams not signed in"),
+        Failure::UnknownChat => not_found(),
+        Failure::Teams => error(StatusCode::BAD_GATEWAY, "teams"),
+    }
 }
 
 /// A failed write: the log line carries the error class only, never message text.
 fn write_failed(what: &str, problem: &teams_core::Error) -> Response {
     log::warn!("web {what} failed: {}", crate::loggable(problem));
-    error(StatusCode::BAD_GATEWAY, "teams")
+    refused(Failure::from(problem))
 }
 
 /// Tells open pages. Nobody listening is normal, so the result is dropped.
-fn changed(state: &WebState, chat: Option<&str>) {
-    let _ = state.changes.send(Change {
-        chat: chat.map(str::to_owned),
-    });
+fn changed(state: &WebState, change: Change) {
+    let _ = state.changes.send(change);
 }
 
-/// `POST /api/chats/{id}/messages` `{"text"}`: sent as the agent's direct writes are, with no
-/// review and not through the agent hub.
+/// `POST /api/chats/{id}/sync`: reads the messages the store lacks from Teams. `synced` is false
+/// while there is no Teams to ask (demo mode, or before sign-in); a failed read is an error.
+pub async fn sync(State(state): State<Arc<WebState>>, Path(chat_id): Path<String>) -> Response {
+    let Some(teams) = state.engine.get() else {
+        return json(json!({"synced": false}));
+    };
+    match teams::read(&state, teams, Read::Newer(chat_id)).await {
+        Ok(()) => json(json!({"synced": true})),
+        Err(failure) => refused(failure),
+    }
+}
+
+/// `POST /api/chats/{id}/messages` `{"text", "id"}`: sent as the agent's direct writes are, with no
+/// review and not through the agent hub. 201 is sent and 504 may have been sent; the page may
+/// offer a second try after any other answer of this server.
 pub async fn send_message(
     State(state): State<Arc<WebState>>,
     Path(chat_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let Ok(NewMessage { text }) = serde_json::from_slice(&body) else {
+    let Ok(NewMessage { text, id }) = serde_json::from_slice(&body) else {
         return error(StatusCode::BAD_REQUEST, "text");
     };
     if text.trim().is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return error(StatusCode::BAD_REQUEST, "text");
     }
-    let Some(engine) = state.engine.get() else {
-        return not_signed_in();
+    if id.as_ref().is_some_and(|id| id.len() > MAX_SEND_ID_BYTES) {
+        return error(StatusCode::BAD_REQUEST, "id");
+    }
+    let Some(teams) = state.engine.get() else {
+        return refused(Failure::NotSignedIn);
     };
-    let html = send_html(&Draft::from_markdown(text.trim()).to_html());
-    match engine
-        .send_message_with_extras(&chat_id, &html, None, &[], &MessageExtras::default())
-        .await
-    {
-        Ok(sent) => {
-            changed(&state, Some(&chat_id));
-            changed(&state, None);
-            (
-                StatusCode::CREATED,
-                [(CONTENT_TYPE, "application/json")],
-                json!({"id": sent.message_id}).to_string(),
-            )
-                .into_response()
-        }
-        Err(problem) => write_failed("send", &problem),
+    match teams::send(&state, teams, &chat_id, text.trim(), id).await {
+        Sent::Yes { message_id } => (
+            StatusCode::CREATED,
+            [(CONTENT_TYPE, "application/json")],
+            json!({"id": message_id}).to_string(),
+        )
+            .into_response(),
+        Sent::No(Failure::NotSignedIn) => refused(Failure::NotSignedIn),
+        Sent::No(_) => error(StatusCode::BAD_GATEWAY, NOT_SENT),
+        Sent::Maybe => error(StatusCode::GATEWAY_TIMEOUT, MAYBE_SENT),
     }
 }
 
@@ -531,12 +624,12 @@ pub async fn mark_read(
     State(state): State<Arc<WebState>>,
     Path(chat_id): Path<String>,
 ) -> Response {
-    let Some(engine) = state.engine.get() else {
-        return not_signed_in();
+    let Some(teams) = state.engine.get() else {
+        return refused(Failure::NotSignedIn);
     };
-    match engine.mark_read(&chat_id).await {
+    match teams.mark_read(&chat_id).await {
         Ok(()) => {
-            changed(&state, None);
+            changed(&state, Change::List);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(problem) => write_failed("mark read", &problem),
@@ -569,18 +662,13 @@ async fn react(
     if !state.source.reaction_supported(emoji) {
         return error(StatusCode::BAD_REQUEST, "reaction");
     }
-    let Some(engine) = state.engine.get() else {
-        return not_signed_in();
+    let Some(teams) = state.engine.get() else {
+        return refused(Failure::NotSignedIn);
     };
     let value = crate::deliver::reaction_value(emoji);
-    let done = if on {
-        engine.set_reaction(chat_id, message_id, &value).await
-    } else {
-        engine.unset_reaction(chat_id, message_id, &value).await
-    };
-    match done {
+    match teams.react(chat_id, message_id, &value, on).await {
         Ok(()) => {
-            changed(state, Some(chat_id));
+            changed(state, Change::Chat(chat_id.to_owned()));
             StatusCode::NO_CONTENT.into_response()
         }
         Err(problem) => write_failed("reaction", &problem),
@@ -593,22 +681,27 @@ mod tests {
 
     use agent_source::AppSource;
     use chrono::Duration;
+    use teams_core::SyncConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::{OnceCell, broadcast};
 
     use super::*;
+    use crate::web::fake::{CHAT, Fake, chat_engine, numbered};
     use crate::web::{routes, session};
 
     async fn start(store: Store) -> (SocketAddr, String) {
-        let store = Arc::new(store);
-        let state = Arc::new(WebState {
-            store: store.clone(),
-            engine: OnceCell::new(),
-            source: Arc::new(AppSource::new(store.clone())),
-            token: "secret".to_owned(),
-            changes: broadcast::channel(4).0,
-            signed_in: Arc::new(|| Box::pin(async { false })),
-        });
+        serve(state_on(Arc::new(store))).await
+    }
+
+    fn state_on(store: Arc<Store>) -> Arc<WebState> {
+        Arc::new(WebState::new(
+            store.clone(),
+            Arc::new(AppSource::new(store)),
+            "secret".to_owned(),
+            Arc::new(|| Box::pin(async { false })),
+        ))
+    }
+
+    async fn serve(state: Arc<WebState>) -> (SocketAddr, String) {
         let cookie = format!(
             "cookie: rt_session={}\r\n",
             session::key(&state.store).unwrap()
@@ -1105,5 +1198,264 @@ mod tests {
             let (status, _) = write(addr, method, path, &cookie, "").await;
             assert!(status.starts_with("HTTP/1.1 400"), "{method}: {status}");
         }
+    }
+
+    /// The web app over the real engine, with a fake Teams behind it.
+    async fn start_live(fake: &Arc<Fake>, config: SyncConfig) -> (SocketAddr, String, Arc<Store>) {
+        let engine = chat_engine(fake, config).await;
+        let store = engine.store().clone();
+        let state = state_on(store.clone());
+        assert!(state.engine.set(Arc::new(engine)).is_ok());
+        let (addr, cookie) = serve(state).await;
+        (addr, cookie, store)
+    }
+
+    const LIVE: &str = "/api/chats/19%3Achat%40thread.v2";
+
+    async fn post(addr: SocketAddr, cookie: &str, path: &str, body: &str) -> (String, String) {
+        write(addr, "POST", &format!("{LIVE}/{path}"), cookie, body).await
+    }
+
+    fn numbers(page: &Value) -> Vec<u32> {
+        ids(page)
+            .iter()
+            .map(|id| id.trim_start_matches('m').parse().unwrap())
+            .collect()
+    }
+
+    /// Every message a page reaches by scrolling up, newest page first.
+    async fn scroll_up(addr: SocketAddr, cookie: &str) -> Vec<Vec<u32>> {
+        let mut pages = Vec::new();
+        let mut path = format!("{LIVE}/messages?limit=50");
+        loop {
+            let page = get_json(addr, &path, cookie).await;
+            pages.push(numbers(&page));
+            if page["more"] == false {
+                return pages;
+            }
+            let first = page["messages"][0]["at"].as_str().unwrap();
+            path = format!("{LIVE}/messages?limit=50&before={first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_brings_what_the_store_lacks() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(3));
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        let messages = format!("{LIVE}/messages");
+        let stored = get_json(addr, &messages, &cookie).await;
+        assert_eq!(stored, json!({"messages": [], "more": true}));
+        assert_eq!(*fake.chat_calls.lock().unwrap(), 0, "the store answers");
+        let (status, body) = post(addr, &cookie, "sync", "").await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body, r#"{"synced":true}"#);
+        let synced = get_json(addr, &messages, &cookie).await;
+        assert_eq!(numbers(&synced), [1, 2, 3]);
+        assert_eq!(synced["more"], false);
+        let (status, _) = post(addr, &cookie, "read", "").await;
+        assert!(status.starts_with("HTTP/1.1 204"), "{status}");
+        assert!(
+            fake.calls()
+                .iter()
+                .any(|call| call.starts_with("read horizon"))
+        );
+    }
+
+    #[tokio::test]
+    async fn without_teams_a_sync_changes_nothing_and_is_no_error() {
+        let (addr, cookie) = start(demo_store()).await;
+        let path = format!("/api/chats/{RELEASE}/sync");
+        let (status, body) = write(addr, "POST", &path, &cookie, "").await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body, r#"{"synced":false}"#);
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_says_so() {
+        let fake = Arc::new(Fake::default());
+        *fake.chat_messages_fail.lock().unwrap() = true;
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        let (status, body) = post(addr, &cookie, "sync", "").await;
+        assert!(status.starts_with("HTTP/1.1 502"), "{status}");
+        assert_eq!(body, r#"{"error":"teams"}"#);
+        // The next one is a new read, not the old answer.
+        *fake.chat_messages_fail.lock().unwrap() = false;
+        let (status, _) = post(addr, &cookie, "sync", "").await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, _) = write(addr, "POST", "/api/chats/nope/sync", &cookie, "").await;
+        assert!(status.starts_with("HTTP/1.1 404"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn requests_for_one_chat_share_a_sync() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(3));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.link_page_gate.lock().unwrap() = Some(gate.clone());
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        let held = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(*fake.chat_calls.lock().unwrap(), 1);
+            gate.notify_one();
+        };
+        let (one, two, three, ()) = tokio::join!(
+            post(addr, &cookie, "sync", ""),
+            post(addr, &cookie, "sync", ""),
+            post(addr, &cookie, "sync", ""),
+            held
+        );
+        for (status, body) in [one, two, three] {
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            assert_eq!(body, r#"{"synced":true}"#);
+        }
+        assert_eq!(*fake.chat_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn paging_back_goes_on_in_teams() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(120));
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        post(addr, &cookie, "sync", "").await;
+        let pages = scroll_up(addr, &cookie).await;
+        let expected: Vec<Vec<u32>> = vec![
+            (71..=120).collect(),
+            (21..=70).collect(),
+            (1..=20).collect(),
+        ];
+        assert_eq!(pages, expected);
+    }
+
+    /// The server was down while more arrived than one catch-up reads: the messages stored before
+    /// must not look like they follow the newest ones.
+    #[tokio::test]
+    async fn paging_back_leaves_no_gap() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(8));
+        let config = SyncConfig {
+            page_size: 10,
+            max_catch_up_pages: 2,
+            ..SyncConfig::default()
+        };
+        let (addr, cookie, _) = start_live(&fake, config).await;
+        post(addr, &cookie, "sync", "").await;
+        fake.set_chat_messages(numbered(60));
+        post(addr, &cookie, "sync", "").await;
+        let pages = scroll_up(addr, &cookie).await;
+        assert_eq!(pages[0], (41..=60).collect::<Vec<u32>>());
+        let mut all: Vec<u32> = pages.concat();
+        all.sort_unstable();
+        assert_eq!(all, (1..=60).collect::<Vec<u32>>());
+    }
+
+    #[tokio::test]
+    async fn a_failed_older_read_is_not_the_end_of_the_chat() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(60));
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        post(addr, &cookie, "sync", "").await;
+        let newest = get_json(addr, &format!("{LIVE}/messages"), &cookie).await;
+        *fake.chat_messages_fail.lock().unwrap() = true;
+        let first = newest["messages"][0]["at"].as_str().unwrap();
+        let older = format!("{LIVE}/messages?before={first}");
+        let (status, _, _) = get(addr, &older, &cookie).await;
+        assert!(status.starts_with("http/1.1 502"), "{status}");
+        *fake.chat_messages_fail.lock().unwrap() = false;
+        let page = get_json(addr, &older, &cookie).await;
+        assert_eq!(numbers(&page), (1..=10).collect::<Vec<u32>>());
+    }
+
+    #[tokio::test]
+    async fn a_send_is_sent_not_sent_or_maybe_sent() {
+        let fake = Arc::new(Fake::default());
+        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
+        let hi = r#"{"text":"hi"}"#;
+        for (answer, status, body) in [
+            (Some(403), "HTTP/1.1 502", r#"{"error":"not sent"}"#),
+            (Some(500), "HTTP/1.1 504", r#"{"error":"maybe sent"}"#),
+            (Some(0), "HTTP/1.1 504", r#"{"error":"maybe sent"}"#),
+            (None, "HTTP/1.1 201", r#"{"id":"1727203440000"}"#),
+        ] {
+            let before = fake.calls().len();
+            *fake.failing_post.lock().unwrap() = answer;
+            let (got, text) = post(addr, &cookie, "messages", hi).await;
+            assert!(got.starts_with(status), "{answer:?}: {got}");
+            assert_eq!(text, body);
+            let posts = fake.calls()[before..]
+                .iter()
+                .filter(|call| call.starts_with("chatsvc post"))
+                .count();
+            assert_eq!(posts, 1, "{answer:?} is never tried again");
+        }
+        let sent = store.messages(CHAT, None, 5).unwrap();
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// Chrome was seen to post three times on a connection that broke before the answer.
+    #[tokio::test]
+    async fn a_repeated_request_sends_once() {
+        let fake = Arc::new(Fake::default());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.post_gate.lock().unwrap() = Some(gate.clone());
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        let body = r#"{"text":"hi","id":"one"}"#;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            gate.notify_one();
+        };
+        let (first, repeated, ()) = tokio::join!(
+            post(addr, &cookie, "messages", body),
+            post(addr, &cookie, "messages", body),
+            release
+        );
+        assert!(first.0.starts_with("HTTP/1.1 201"), "{}", first.0);
+        assert_eq!(first, repeated);
+        assert_eq!(first, post(addr, &cookie, "messages", body).await);
+        assert_eq!(fake.chatsvc_posts.lock().unwrap().len(), 1);
+        // The same text again on purpose is a new message.
+        post(addr, &cookie, "messages", r#"{"text":"hi","id":"two"}"#).await;
+        assert_eq!(fake.chatsvc_posts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_does_not_cancel_a_send() {
+        let fake = Arc::new(Fake::default());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.post_gate.lock().unwrap() = Some(gate.clone());
+        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
+        let phone =
+            tokio::spawn(async move { post(addr, &cookie, "messages", r#"{"text":"hi"}"#).await });
+        let wait = std::time::Duration::from_millis(20);
+        while fake.post_gate.lock().unwrap().is_some() {
+            tokio::time::sleep(wait).await;
+        }
+        phone.abort();
+        assert!(phone.await.is_err());
+        tokio::time::sleep(wait * 5).await;
+        gate.notify_one();
+        for _ in 0..100 {
+            if !store.messages(CHAT, None, 5).unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+        }
+        panic!("the message was not sent and stored");
+    }
+
+    #[test]
+    fn listed_faces_are_the_ones_the_list_draws() {
+        let store = demo_store();
+        store
+            .upsert_chats(&[ChatRecord {
+                picture_url: Some("https://demo.invalid/p".to_owned()),
+                picture_known: true,
+                ..chat("19:pictured@thread.v2", false)
+            }])
+            .unwrap();
+        let ids = face_ids(&store).unwrap();
+        assert!(ids.contains(&"demo-me".to_owned()));
+        assert!(ids.contains(&"demo-mara".to_owned()));
+        assert!(ids.contains(&teams_core::chat_picture_key("https://demo.invalid/p")));
     }
 }

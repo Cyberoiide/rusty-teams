@@ -15,6 +15,7 @@ use super::{Change, WebState};
 
 /// The page sends nothing; this only bounds what a client may push.
 const MAX_MESSAGE_BYTES: usize = 1024;
+/// `PING_MS` in web/app.js: the page replaces a socket silent for two of these.
 const PING_EVERY: Duration = Duration::from_secs(25);
 /// A client that takes no message for this long (asleep, half-open TCP) counts as gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,8 +29,13 @@ pub async fn live(State(state): State<Arc<WebState>>, upgrade: WebSocketUpgrade)
         .on_upgrade(move |socket| serve(socket, changes))
 }
 
-fn changed(chat: Option<&str>) -> String {
-    json!({"type": "changed", "chat": chat}).to_string()
+fn text(change: &Change) -> String {
+    match change {
+        Change::List => json!({"type": "changed", "chat": null}),
+        Change::Chat(chat) => json!({"type": "changed", "chat": chat}),
+        Change::Photos => json!({"type": "photos"}),
+    }
+    .to_string()
 }
 
 async fn serve(mut socket: WebSocket, mut changes: broadcast::Receiver<Change>) {
@@ -37,9 +43,9 @@ async fn serve(mut socket: WebSocket, mut changes: broadcast::Receiver<Change>) 
     loop {
         let text = tokio::select! {
             change = changes.recv() => match change {
-                Ok(change) => changed(change.chat.as_deref()),
+                Ok(change) => text(&change),
                 // Missed some: one "the list changed" makes the page fetch everything again.
-                Err(RecvError::Lagged(_)) => changed(None),
+                Err(RecvError::Lagged(_)) => text(&Change::List),
                 Err(RecvError::Closed) => return,
             },
             _ = ping.tick() => json!({"type": "ping"}).to_string(),
@@ -63,7 +69,6 @@ mod tests {
     use agent_source::AppSource;
     use futures_util::StreamExt;
     use store::Store;
-    use tokio::sync::{OnceCell, broadcast};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -72,14 +77,12 @@ mod tests {
 
     async fn start() -> (SocketAddr, Arc<WebState>) {
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let state = Arc::new(WebState {
-            store: store.clone(),
-            engine: OnceCell::new(),
-            source: Arc::new(AppSource::new(store)),
-            token: "t".to_owned(),
-            changes: broadcast::channel(2).0,
-            signed_in: Arc::new(|| Box::pin(async { false })),
-        });
+        let state = Arc::new(WebState::new(
+            store.clone(),
+            Arc::new(AppSource::new(store)),
+            "t".to_owned(),
+            Arc::new(|| Box::pin(async { false })),
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = routes(state.clone());
@@ -125,19 +128,19 @@ mod tests {
         }
         state
             .changes
-            .send(Change {
-                chat: Some("19:a@thread.v2".to_owned()),
-            })
+            .send(Change::Chat("19:a@thread.v2".to_owned()))
             .unwrap();
         assert_eq!(
             next_text(&mut client).await,
             r#"{"chat":"19:a@thread.v2","type":"changed"}"#
         );
-        state.changes.send(Change { chat: None }).unwrap();
+        state.changes.send(Change::List).unwrap();
         assert_eq!(
             next_text(&mut client).await,
             r#"{"chat":null,"type":"changed"}"#
         );
+        state.changes.send(Change::Photos).unwrap();
+        assert_eq!(next_text(&mut client).await, r#"{"type":"photos"}"#);
     }
 
     #[tokio::test]

@@ -122,6 +122,10 @@ pub(crate) struct Fake {
     pub(crate) extras_sent: Mutex<Vec<MessageExtras>>,
     pub(crate) subjects_sent: Mutex<Vec<Option<String>>>,
     pub(crate) chatsvc_posts: Mutex<Vec<(String, String, String, serde_json::Value)>>,
+    /// A chat post is answered with this HTTP status, 0 for a lost connection.
+    pub(crate) failing_post: Mutex<Option<u16>>,
+    /// A chat post waits here before it goes out.
+    pub(crate) post_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) folder_requests: Mutex<usize>,
     pub(crate) directory_users: Mutex<Vec<User>>,
     pub(crate) horizons: Mutex<Vec<chatsvc::MemberHorizon>>,
@@ -627,7 +631,18 @@ impl Remote for Handle {
         properties: &serde_json::Value,
     ) -> Result<String> {
         let conversation_id = conversation.conversation_id();
+        let gate = self.post_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         self.record(format!("chatsvc post {conversation_id}"));
+        if let Some(status) = *self.failing_post.lock().unwrap() {
+            return Err(Error::Graph(graph::Error::Session(session::Error::api(
+                status,
+                "https://chatsvc.invalid/messages",
+                json!({"errorCode": status}),
+            ))));
+        }
         self.chatsvc_posts.lock().unwrap().push((
             conversation_id,
             html.to_owned(),

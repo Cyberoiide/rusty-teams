@@ -9683,6 +9683,7 @@ dependencies = [
  "env_logger",
  "futures-util",
  "graph",
+ "image",
  "log",
  "mcp",
  "percent-encoding",
