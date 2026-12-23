@@ -428,6 +428,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     refresh,
     catchUp,
     reveal,
+    // Shows the tab of a feature, or "chat".
+    showTab,
     // After "mark as unread": the page would mark the chat read again at once. `false` when
     // that did not work. Gives whether it was kept unread before.
     keepUnread(kept = true) {
