@@ -12,6 +12,7 @@ pub mod custom_emoji;
 pub mod mail;
 pub mod message_actions;
 pub mod message_content;
+pub mod notify_sounds;
 pub mod settings_more;
 pub mod signin_embed;
 
@@ -69,7 +70,7 @@ pub trait Feature: Sync {
     }
 }
 
-static FEATURES: [&dyn Feature; 13] = [
+static FEATURES: [&dyn Feature; 14] = [
     &message_content::Feature,
     &message_actions::Feature,
     &composer::Feature,
@@ -83,6 +84,7 @@ static FEATURES: [&dyn Feature; 13] = [
     &chat_side::Feature,
     &settings_more::Feature,
     &calls::Feature,
+    &notify_sounds::Feature,
 ];
 
 pub fn routes() -> Router<Arc<WebState>> {

@@ -9,6 +9,8 @@ mod feed;
 mod push;
 mod rules;
 
+pub use rules::Kind;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -119,7 +121,12 @@ impl super::Feature for Feature {
 
     fn core_event(&self, state: &Arc<WebState>, event: &CoreEvent) {
         match event {
-            CoreEvent::ActivityChanged => tell_page(state),
+            CoreEvent::ActivityChanged => {
+                tell_page(state);
+                if state.core().is_some() {
+                    tokio::spawn(notify_activity(state.clone()));
+                }
+            }
             // Asked by anyone: the user changed it, say.
             CoreEvent::PresenceStatusChanged(status) => {
                 state.ext::<Status>().told(is_busy(status));
@@ -727,12 +734,8 @@ async fn do_not_disturb(state: &WebState, teams: &dyn Calls) -> Option<bool> {
     heard.busy
 }
 
-/// Tells every device that wants it of a message that just arrived, once.
+/// Tells the open pages and every device that wants it of a message that just arrived, once.
 async fn notify(state: &Arc<WebState>, chat: &str, message_id: &str) -> store::Result<()> {
-    let devices = devices(state)?;
-    if devices.is_empty() {
-        return Ok(());
-    }
     let found = state
         .store
         .messages_by_id(chat, &[message_id.to_owned()])?
@@ -743,16 +746,47 @@ async fn notify(state: &Arc<WebState>, chat: &str, message_id: &str) -> store::R
     let account = teams_core::stored_chat_settings(&state.store)
         .settings()
         .notifications;
-    let teams = teams(state);
-    let own = teams
-        .as_ref()
+    let own = teams(state)
         .map(|teams| teams.chat_setting(chat))
         .unwrap_or_default();
-    let Some(news) = rules::news(&state.store, &record, &account, own, Utc::now())? else {
-        return Ok(());
+    match rules::news(&state.store, &record, &account, own, Utc::now())? {
+        Some(news) => tell(state, Some(chat), message_id, news).await,
+        None => Ok(()),
+    }
+}
+
+/// Notifies of the unread activities that just came and say something of their own: reactions,
+/// calls, apps, teams. Each once.
+async fn notify_activity(state: Arc<WebState>) {
+    let snapshot = snapshot(&state);
+    let sidebar = match state.store.sidebar() {
+        Ok(sidebar) => sidebar,
+        Err(problem) => return log::warn!("no activity notifications: {problem}"),
     };
+    let account = teams_core::stored_chat_settings(&state.store)
+        .settings()
+        .notifications;
+    let now = Utc::now();
+    for item in snapshot.items.iter().filter(|item| !snapshot.is_read(item)) {
+        let Some(news) = feed::news(item, &sidebar, &account, now) else {
+            continue;
+        };
+        if let Err(problem) = tell(&state, None, &item.message_id, news).await {
+            log::warn!("no notification: {problem}");
+        }
+    }
+}
+
+/// Tells of `news` once: the open pages, so they play its sound, then the devices. `chat` is `None`
+/// for an activity, which `id` names. "Do not disturb" lets only urgent messages through.
+async fn tell(
+    state: &Arc<WebState>,
+    chat: Option<&str>,
+    id: &str,
+    news: rules::News,
+) -> store::Result<()> {
     let mut hidden = false;
-    if let Some(teams) = teams.filter(|_| !news.urgent) {
+    if let Some(teams) = teams(state).filter(|_| !news.urgent) {
         match do_not_disturb(state, &*teams).await {
             Some(true) => return Ok(()),
             Some(false) => {}
@@ -760,13 +794,29 @@ async fn notify(state: &Arc<WebState>, chat: &str, message_id: &str) -> store::R
             None => hidden = true,
         }
     }
-    if !first_time(state, chat, message_id)? {
+    let place = chat.unwrap_or("activity");
+    if !first_time(state, place, id)? {
+        return Ok(());
+    }
+    let tag = format!("{place}/{id}");
+    super::notify_sounds::told(
+        state,
+        super::notify_sounds::Told {
+            id: tag.clone(),
+            kind: news.kind,
+            chat: chat.map(str::to_owned),
+            title: news.title.clone(),
+            body: news.body(shows_preview(state) && !hidden).to_owned(),
+            href: news.href.clone(),
+        },
+    );
+    let devices = devices(state)?;
+    if devices.is_empty() {
         return Ok(());
     }
     // The chat list may not count this message yet.
     let badge = counts(state)?.1.max(1);
     let to_me = news.to_me;
-    let tag = format!("{chat}/{message_id}");
     let message = Arc::new(Message {
         tag: tag.clone(),
         payload: move |device: &Device| {
@@ -776,6 +826,7 @@ async fn notify(state: &Arc<WebState>, chat: &str, message_id: &str) -> store::R
                 "tag": tag,
                 "href": news.href,
                 "badge": badge,
+                "kind": news.kind.key(),
             })
         },
     });
@@ -1112,6 +1163,7 @@ mod tests {
                 "tag": "group/7",
                 "href": "#/chat/group/7",
                 "badge": 1,
+                "kind": "message",
             })
         );
         assert_eq!(shown(laptop, LAPTOP)["body"], "New message");
@@ -1124,6 +1176,79 @@ mod tests {
                 .unwrap()
                 .last_read_at
                 .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_pages_hear_of_a_message_without_any_device() {
+        let state = state_on(Arc::new(store()));
+        let mut heard = state.changes.subscribe();
+        arrive(&state, message("group", "7", Utc::now()));
+        all_done().await;
+        let told = Change::Event {
+            kind: "notify",
+            data: json!({"id": "group/7", "kind": "message", "chat": "group"}),
+        };
+        assert_eq!(heard.recv().await.unwrap(), told);
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reaction_in_the_feed_notifies_once_with_its_kind() {
+        let fake = Arc::new(Fake::default());
+        let engine = chat_engine(&fake, SyncConfig::default()).await;
+        let state = state_on(engine.store().clone());
+        assert!(state.engine.set(Arc::new(engine)).is_ok());
+        let phone = Browser::new(PHONE);
+        add(&state, &phone.target, true, false);
+        let posted = outbox(&state, always(Some(201)));
+        let now = Utc::now().timestamp_millis();
+        let item = |id: &str, activity_type: &str, at: i64| ActivityItem {
+            message_id: id.to_owned(),
+            activity_type: activity_type.to_owned(),
+            activity_subtype: "like".to_owned(),
+            source_thread_id: CHAT.to_owned(),
+            source_user_name: "Ada Example".to_owned(),
+            preview: "Ship it".to_owned(),
+            count: 1,
+            timestamp_ms: at,
+            version_ms: at,
+            ..ActivityItem::default()
+        };
+        fake.activity_feed.lock().unwrap().items = vec![
+            item("a1", "reactionInChat", now),
+            item("a2", "mentionInChat", now),
+            item(
+                "a3",
+                "reactionInChat",
+                now - rules::FRESH.num_milliseconds(),
+            ),
+        ];
+        teams(&state).unwrap().refresh().await;
+        let mut heard = state.changes.subscribe();
+        for _ in 0..2 {
+            super::super::Feature::core_event(&Feature, &state, &CoreEvent::ActivityChanged);
+            all_done().await;
+        }
+        let posted = lock(&posted);
+        assert_eq!(posted.len(), 1);
+        let shown: Value = serde_json::from_slice(&phone.open(&posted[0].2)).unwrap();
+        assert_eq!(shown["kind"], "reaction");
+        assert_eq!(shown["title"], "Ada Example reacted to your message");
+        assert_eq!(shown["tag"], "activity/a1");
+        let mut events = Vec::new();
+        while let Ok(change) = heard.try_recv() {
+            if let Change::Event {
+                kind: "notify",
+                data,
+            } = change
+            {
+                events.push(data);
+            }
+        }
+        assert_eq!(
+            events,
+            [json!({"id": "activity/a1", "kind": "reaction", "chat": null})]
         );
     }
 
