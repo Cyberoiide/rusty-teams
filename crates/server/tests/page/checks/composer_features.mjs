@@ -512,6 +512,8 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const blocked = await page.ev(() => [document.querySelector(".dialog-button.primary").disabled, document.querySelector(".composer-schedule-problem").textContent]);
   check("an empty box cannot be scheduled, and the dialog says why", blocked.join() === "true,Nothing to schedule yet", blocked);
   await click(".dialog-close");
+  // A closed dialog leaves the page with its close event, a little later: the next one is not found before.
+  await page.until(() => document.querySelector(".composer-schedule") === null);
   await type("see you tomorrow");
   await rightClick();
   const setTime = () => page.ev(() => {
@@ -533,11 +535,18 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await page.until(() => document.querySelector(".dialog-problem")?.textContent !== "" && !document.querySelector(".dialog-button.primary").disabled);
   const stayed = await seen(".composer-schedule");
   mock.take();
+  // The toast goes after 5 s: its text is kept when first seen. The list is read once the line says it could not be.
+  await page.ev(() => (window.toastSaid = undefined));
   await click(".dialog-button.primary");
-  await page.until(() => document.querySelector(".toast") !== null);
-  await quiet();
+  await page.until(
+    (maybe) => {
+      window.toastSaid ??= document.querySelector(".toast")?.textContent;
+      return window.toastSaid === maybe && !document.querySelector(".composer-schedule") && document.querySelector(".composer-scheduled-unread") !== null;
+    },
+    "This may already be scheduled. Check the list before trying again.",
+  );
   check("a try that surely failed is tried again with a new id", stayed && scheduleIds.length === 2 && scheduleIds[0] !== scheduleIds[1], scheduleIds);
-  const cut = [await seen(".composer-schedule"), await box(), await page.ev(() => document.querySelector(".toast")?.textContent)];
+  const cut = [await seen(".composer-schedule"), await box(), await page.ev(() => window.toastSaid)];
   check(
     "after an unclear answer the dialog closes, the list is read again and the text stays",
     cut.join("|") === "false|see you tomorrow|This may already be scheduled. Check the list before trying again." && mock.take().some((call) => call.line === "GET /api/chats/c1/scheduled"),
@@ -546,7 +555,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const lineSays = () => page.ev(() => document.querySelector(".composer-scheduled").textContent);
   const unread = await lineSays();
   await click(".composer-scheduled-unread button");
-  await quiet();
+  await page.until(() => document.querySelector(".composer-scheduled").textContent === "1 scheduled message");
   const read = await lineSays();
   check("a list that could not be read says so, and Try again shows the message", unread === "Scheduled messages could not be loadedTry again" && read === "1 scheduled message", [unread, read]);
   unreadable = 1;
@@ -560,12 +569,21 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await rightClick();
   await setTime();
   await click(".dialog-button.primary");
-  await quiet();
+  // The button takes no click until the answer is there.
+  await page.until(
+    (said) => document.querySelector(".composer-schedule-problem")?.textContent === said && !document.querySelector(".dialog-button.primary").disabled,
+    "Custom emoji cannot go in a scheduled message.",
+  );
   const emoji = [await page.ev(() => document.querySelector(".composer-schedule-problem")?.textContent), await box()];
   check("a custom emoji is refused with its reason and the text stays", emoji.join("|") === "Custom emoji cannot go in a scheduled message.|see you tomorrow", emoji);
   undoEmoji();
   await click(".dialog-button.primary");
-  await quiet();
+  await page.until(
+    () =>
+      !document.querySelector(".composer-schedule") &&
+      document.querySelector(".composer-input").value === "" &&
+      document.querySelector(".composer-scheduled-line")?.textContent === "2 scheduled messages",
+  );
   const posted = mock.take().filter((call) => call.line === "POST /api/chats/c1/scheduled").at(-1)?.body || {};
   check(
     "the dialog says the time in words and posts it with the offset",
@@ -581,7 +599,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const undoEdit = mock.route("PATCH", "/api/chats/c1/scheduled/s1", () => ({ status: 400, body: { error: "custom emoji" } }));
   await type("now :party:");
   await enter();
-  await quiet();
+  await page.until(() => document.querySelector(".composer-problem")?.textContent === "Custom emoji cannot go in a scheduled message.");
   undoEdit();
   const edited = [await box(), await page.ev(() => document.querySelector(".composer-problem").textContent)];
   check("so is one in an edit", edited.join("|") === "now :party:|Custom emoji cannot go in a scheduled message.", edited);
@@ -591,6 +609,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   // A confirm takes no click in its first moments (ui.js).
   await page.ev(() => new Promise((resolve) => setTimeout(resolve, 500)));
   await click(".dialog-button.danger");
+  await page.until(() => document.querySelector(".composer-scheduled-line") === null && document.querySelector("dialog[open]") === null);
   await quiet();
   check("deleting one asks first, then deletes it", mock.take().some((call) => call.line === "DELETE /api/chats/c1/scheduled/s1") && !(await seen(".composer-scheduled-line")));
   await page.ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
