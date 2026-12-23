@@ -527,6 +527,27 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   });
   const afterGrowth = await place(false);
   check("content that grows above the view does not move it", beforeGrowth.join() === afterGrowth.join(), [beforeGrowth, afterGrowth]);
+  // Safari has no anchoring of its own, as this style makes Chromium.
+  mock.take();
+  const safari = await page.ev(async () => {
+    // Through the CSSOM: the page's CSP refuses a style element.
+    const style = new CSSStyleSheet();
+    style.replaceSync(".channels-scroll { overflow-anchor: none !important; }");
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, style];
+    const scroll = document.querySelector(".channels-scroll");
+    const card = document.querySelector(".channels-card[data-mark]");
+    const before = [scroll.scrollTop, Math.round(card.getBoundingClientRect().top)];
+    document.querySelector(".channels-card .channels-root").style.minHeight = "700px";
+    for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+    const after = [scroll.scrollTop, Math.round(card.getBoundingClientRect().top)];
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== style);
+    return { before, after };
+  });
+  check(
+    "without the browser's anchoring a growth above the view moves nothing and reads nothing",
+    safari.before[1] === safari.after[1] && safari.after[0] > safari.before[0] && count(mock.take(), READ_RANDOM) === 0,
+    safari,
+  );
 
   // An own reaction: its thread is read again, however far back. An emoji of the pack has its own route.
   const KEY = "tlcustom-https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-test-9/views/imgo#wave";

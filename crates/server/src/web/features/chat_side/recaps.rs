@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::demo;
 use crate::web::WebState;
-use crate::web::api::{error, json, not_found, refused, time};
+use crate::web::api::{error, failed, json, not_found, refused, time};
 use crate::web::teams::{Failure, lock};
 
 /// Why a recap has no transcript: `"none"`, `"no access"` or `"failed"`.
@@ -97,19 +97,44 @@ const OCCURRENCES_FRESH: Duration = Duration::from_secs(5 * 60);
 #[derive(Default)]
 struct Occurrences(Mutex<HashMap<String, (Instant, Vec<Occurrence>)>>);
 
-/// `fresh`: listed again even when a list is kept.
 async fn occurrences(
     state: &WebState,
     recap: &Recap<'_>,
     chat_id: &str,
-    fresh: bool,
 ) -> std::result::Result<Vec<Occurrence>, TranscriptError> {
-    if let Some(found) = kept(state, chat_id).filter(|_| !fresh) {
+    if let Some(found) = kept(state, chat_id) {
         return Ok(found);
     }
     let found = recap.occurrences(chat_id).await?;
     keep(state, chat_id, &found, Instant::now());
     Ok(found)
+}
+
+/// The recording of `message_id`: from the kept list, else `list`ed once, as one newer than the
+/// kept list may be.
+async fn occurrence(
+    state: &WebState,
+    chat_id: &str,
+    message_id: &str,
+    list: impl AsyncFnOnce() -> std::result::Result<Vec<Occurrence>, TranscriptError>,
+) -> std::result::Result<Option<Occurrence>, TranscriptError> {
+    let pick =
+        |listed: Vec<Occurrence>| listed.into_iter().find(|one| one.message_id == message_id);
+    if let Some(found) = kept(state, chat_id).and_then(pick) {
+        return Ok(Some(found));
+    }
+    let listed = list().await?;
+    keep(state, chat_id, &listed, Instant::now());
+    Ok(pick(listed))
+}
+
+/// A chat that is not in the store is asked nothing about.
+fn unknown(state: &WebState, chat_id: &str) -> Option<Response> {
+    match state.store.chat(chat_id) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(not_found()),
+        Err(problem) => Some(failed(problem)),
+    }
 }
 
 /// The list of `chat_id` when it is younger than `OCCURRENCES_FRESH`.
@@ -133,13 +158,16 @@ pub(super) async fn list(
     State(state): State<Arc<WebState>>,
     Path(chat_id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = unknown(&state, &chat_id) {
+        return refusal;
+    }
     let occurrences = if state.demo {
         Ok(demo::occurrences(&chat_id, Utc::now()))
     } else {
         let Some(session) = state.session.get() else {
             return refused(Failure::NotSignedIn);
         };
-        occurrences(&state, &Recap::new(session), &chat_id, false).await
+        occurrences(&state, &Recap::new(session), &chat_id).await
     };
     match occurrences {
         Ok(occurrences) => {
@@ -157,6 +185,9 @@ pub(super) async fn one(
     State(state): State<Arc<WebState>>,
     Path((chat_id, message_id)): Path<(String, String)>,
 ) -> Response {
+    if let Some(refusal) = unknown(&state, &chat_id) {
+        return refusal;
+    }
     if state.demo {
         demo_one(&chat_id, &message_id)
     } else {
@@ -190,22 +221,13 @@ async fn live_one(
     chat_id: &str,
     message_id: &str,
 ) -> Response {
-    // A recording newer than the kept list: listed once more.
-    let mut found = None;
-    for fresh in [false, true] {
-        let listed = match occurrences(state, recap, chat_id, fresh).await {
-            Ok(listed) => listed,
-            Err(TranscriptError::NoRecording) => return not_found(),
-            Err(problem) => return recap_failed("recaps", &problem),
-        };
-        found = listed.into_iter().find(|one| one.message_id == message_id);
-        if found.is_some() {
-            break;
-        }
-    }
-    let Some(occurrence) = &found else {
-        return not_found();
+    let list = async || recap.occurrences(chat_id).await;
+    let occurrence = match occurrence(state, chat_id, message_id, list).await {
+        Ok(Some(found)) => found,
+        Ok(None) | Err(TranscriptError::NoRecording) => return not_found(),
+        Err(problem) => return recap_failed("recaps", &problem),
     };
+    let occurrence = &occurrence;
     let details = match recap.details(occurrence).await {
         Ok(details) => details,
         Err(TranscriptError::NoRecording) => return not_found(),
@@ -255,5 +277,28 @@ mod tests {
         keep(&state, "b", &[occurrence("r2")], old);
         assert_eq!(kept(&state, "b"), None);
         assert_eq!(kept(&state, "a"), Some(vec![occurrence("r1")]));
+    }
+
+    #[tokio::test]
+    async fn a_recording_is_listed_at_most_once_per_ask() {
+        let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+        let lists = std::cell::Cell::new(0);
+        let listing = |ids: &'static [&'static str]| {
+            let lists = &lists;
+            async move || {
+                lists.set(lists.get() + 1);
+                Ok(ids.iter().map(|id| occurrence(id)).collect())
+            }
+        };
+        // Nothing kept: one list, also when it is not there.
+        let found = super::occurrence(&state, "a", "r2", listing(&["r1"])).await;
+        assert_eq!((found.unwrap(), lists.get()), (None, 1));
+        // Kept: no list.
+        let found = super::occurrence(&state, "a", "r1", listing(&["r1"])).await;
+        assert_eq!((found.unwrap(), lists.get()), (Some(occurrence("r1")), 1));
+        // Newer than the kept list: listed once more, and that list kept.
+        let found = super::occurrence(&state, "a", "r2", listing(&["r2", "r1"])).await;
+        assert_eq!((found.unwrap(), lists.get()), (Some(occurrence("r2")), 2));
+        assert_eq!(kept(&state, "a").unwrap().len(), 2);
     }
 }

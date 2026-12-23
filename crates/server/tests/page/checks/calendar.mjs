@@ -484,12 +484,18 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
     occurrence === "off,on,on" && whole === "on,-,on" && series.length === 1 && series[0].line === "POST /api/calendar/response" && series[0].body.event === "m1" && series[0].body.uid === null,
     [occurrence, whole, series],
   );
-  events = [december("Interview", 23, "10:00", "11:00", { response: "none", series: true, master: "m2" })];
+  const interview = december("Interview", 23, "10:00", "11:00", { response: "none", series: true, master: "m2" });
+  events = [interview];
   await reload();
+  mock.take();
+  await press(".calendar-block-open", "Interview");
+  const detailsAsked = lines().filter(({ line }) => line.startsWith("GET /api/calendar/event")).map(({ line }) => line);
+  check("an occurrence's details are asked without its uid", detailsAsked.join() === `GET /api/calendar/event?id=${interview.id}`, detailsAsked);
   const tries = [];
   for (const [name, answer, stays, message] of [
     ["not sent", { status: 502, body: { error: "not sent" } }, true, "Your response could not be sent."],
     ["not signed in", { status: 503, body: { error: "teams not signed in" } }, true, "Teams is not signed in."],
+    ["no event", { status: 400, body: { error: "event" } }, true, "Your response could not be sent."],
     ["maybe sent", { status: 504, body: { error: "maybe sent" } }, false, "Your response may have been sent. The calendar is loaded again."],
     ["a proxy's error", { status: 502, body: { error: "bad gateway" } }, false, "Your response may have been sent. The calendar is loaded again."],
     ["no answer", { drop: true }, false, "Your response may have been sent. The calendar is loaded again."],
@@ -508,7 +514,7 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
     const loaded = all.some(({ line }) => line.startsWith("GET /api/calendar?"));
     check(`an answer: ${name}`, tried(all) === 1 && (await isOpen()) === stays && told === message && (stays || loaded), [tried(all), told, loaded]);
   }
-  check("each try has its own id", new Set(tries).size === 5, tries);
+  check("each try has its own id", new Set(tries).size === 6, tries);
   await close();
 
   // New meeting.
@@ -872,4 +878,32 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   await close();
   await quiet();
   check("and nothing was sent from it", writes().length === 0);
+
+  // A closed new meeting searches no more: not the second ask after a partial answer, not after a late one.
+  const peopleAsks = () => lines().filter(({ line }) => line.startsWith("GET /api/people")).length;
+  await newMeeting();
+  search = () => ({ body: { people: [], partial: true } });
+  await set(PERSON, "pat");
+  await page.until(() => document.querySelector(".calendar-people-list")?.textContent === "Still searching the directory…");
+  await close();
+  mock.take();
+  await wait(1300);
+  await quiet();
+  const afterPartial = peopleAsks();
+  const lateSearch = hold();
+  search = () => lateSearch.held;
+  await newMeeting();
+  mock.take();
+  await set(PERSON, "quinn");
+  let lateAsks = 0;
+  for (let i = 0; i < 100 && lateAsks === 0; i++) {
+    await wait(50);
+    lateAsks += peopleAsks();
+  }
+  await close();
+  lateSearch.release({ body: { people: [], partial: true } });
+  await wait(1300);
+  await quiet();
+  lateAsks += peopleAsks();
+  check("a closed new meeting searches no more", afterPartial === 0 && lateAsks === 1, [afterPartial, lateAsks]);
 }

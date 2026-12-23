@@ -338,7 +338,10 @@ function createView() {
       markRead();
     }
     if (postsScroll.scrollHeight - postsScroll.scrollTop - postsScroll.clientHeight < OLDER_THRESHOLD) loadOlder();
+    holdPlace();
   });
+  // Safari has no scroll anchoring: a picture that loads above the post in view would move it.
+  new ResizeObserver(keepPlace).observe(cardsBox);
 
   const startPost = el(
     "button",
@@ -610,6 +613,28 @@ function createView() {
     newPosts.hidden = newest <= seenTop;
   }
 
+  // The first post in view and where it is, while the list is scrolled away from its top.
+  let place = null;
+
+  function holdPlace() {
+    place = null;
+    // Hidden, it has no layout to measure.
+    if (postsScroll.clientHeight === 0 || postsScroll.scrollTop <= 0) return;
+    const edge = postsScroll.getBoundingClientRect().top;
+    const node = shown.map((post) => drawn.get(post.root.id)?.node).find((card) => card && card.getBoundingClientRect().bottom > edge);
+    if (node) place = { node, top: node.getBoundingClientRect().top };
+  }
+
+  // After the posts changed size: the post in view goes back where it was. Moving the scroll
+  // changes no size, so this does not run again for it.
+  function keepPlace() {
+    if (place && place.node.isConnected && postsScroll.clientHeight > 0) {
+      const moved = place.node.getBoundingClientRect().top - place.top;
+      if (Math.abs(moved) >= 1) postsScroll.scrollTop += moved;
+    }
+    holdPlace();
+  }
+
   // Posts come and go above the view without moving what is under the finger: the first post in
   // view that keeps its place in the order stays where it is.
   function drawPosts() {
@@ -635,6 +660,7 @@ function createView() {
     }
     postsScroll.style.overflowAnchor = "";
     shown = posts;
+    holdPlace();
     drawNewPosts();
     let note = "";
     if (posts.length === 0 && offline) note = "Teams is not signed in yet";

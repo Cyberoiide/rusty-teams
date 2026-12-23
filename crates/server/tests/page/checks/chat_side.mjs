@@ -367,4 +367,31 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   check("opening recaps only reads", onlyReads(mock.take()));
   await tab("Chat");
   check("leaving the tab drops the transcript", !(await page.ev(() => document.body.textContent.includes("Next week then"))));
+
+  // Phone panels again, on a new page that still has Copilot.
+  await start();
+  await page.size(390, 844, true);
+  await openChat("c1");
+  await quiet();
+  const readsOf = (calls) => count(calls, "POST /api/chats/c1/read");
+  mock.take();
+  await click('.header-action[aria-label="Open chat details"]');
+  await click(".chat-side-panel .chat-side-panel-back");
+  check("a phone panel closed with nothing new reads nothing", readsOf(mock.take()) === 0);
+  await click('.header-action[aria-label="Open chat details"]');
+  mock.arrive("c1");
+  await quiet();
+  await click('.header-action[aria-label="Open Copilot"]');
+  const between = [await seen(".chat-side-copilot"), readsOf(mock.take())];
+  await click(".chat-side-panel .chat-side-panel-back");
+  const closed = readsOf(mock.take());
+  check("from one phone panel to the next the chat stays unread, then is read once", between.join() === "true,0" && closed === 1, [between, closed]);
+  await click('.header-action[aria-label="Open chat details"]');
+  mock.arrive("c1");
+  await quiet();
+  await click('.chat-side-panel .chat-side-see-all[title="See all shared files"]');
+  const shown = [await textOf(".tab.active"), await seen(".chat-side-panel"), await seen(".chat-side-shared"), readsOf(mock.take())];
+  await tab("Chat");
+  const back2 = readsOf(mock.take());
+  check("See all on a phone shows Shared in place of the panel, and the chat is read once it shows", shown.join() === "Shared,false,true,0" && back2 === 1, [shown, back2]);
 }

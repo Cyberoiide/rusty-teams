@@ -22,7 +22,7 @@ const REPLIES = [
 ];
 const GROUPS = { accepted: "Accepted", tentative: "Tentative", declined: "Declined", none: "Didn't respond" };
 const NOT_SENT_CODES = ["not sent", "teams not signed in", "body", "id"];
-const ANSWER_FIELDS = ["response"];
+const ANSWER_FIELDS = ["response", "event"];
 
 // True only when the server or the login in front of it says that nothing went to Teams. `fields`
 // are the codes of the route's own checks.
@@ -277,7 +277,8 @@ export function openEvent(listed, page) {
     },
   });
 
-  const uid = listed.uid ? `&uid=${encode(listed.uid)}` : "";
+  // As for an answer: an occurrence looked up by its uid could find its series.
+  const uid = listed.uid && !listed.series && !listed.master ? `&uid=${encode(listed.uid)}` : "";
   // In the query: a proxy may refuse the `%2F` of an id in a path.
   api("GET", `/api/calendar/event?id=${encode(listed.id)}${uid}`).then(
     (details) => {

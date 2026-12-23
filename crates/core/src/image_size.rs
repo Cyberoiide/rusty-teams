@@ -36,7 +36,11 @@ fn gif(bytes: &[u8]) -> Option<ImageInfo> {
         return None;
     }
     // Browsers grow the screen to hold a first frame that is larger.
-    let (right, bottom) = gif_first_frame(bytes).unwrap_or_default();
+    let (right, bottom) = match gif_first_frame(bytes) {
+        Some(Ok(end)) => end,
+        Some(Err(())) => return None,
+        None => (0, 0),
+    };
     Some(ImageInfo {
         content_type: "image/gif",
         width: le16(bytes, 6)?.max(right),
@@ -44,8 +48,9 @@ fn gif(bytes: &[u8]) -> Option<ImageInfo> {
     })
 }
 
-/// Where the first frame of a GIF ends, from the left and from the top.
-fn gif_first_frame(bytes: &[u8]) -> Option<(u32, u32)> {
+/// Where the first frame of a GIF ends, from the left and from the top; `None` without one in
+/// these bytes, `Err` when a browser could find another one.
+fn gif_first_frame(bytes: &[u8]) -> Option<Result<(u32, u32), ()>> {
     let flags = *bytes.get(10)?;
     let mut at = 13;
     if flags & 0x80 != 0 {
@@ -54,13 +59,20 @@ fn gif_first_frame(bytes: &[u8]) -> Option<(u32, u32)> {
     loop {
         match *bytes.get(at)? {
             b',' => {
-                return Some((
+                return Some(Ok((
                     le16(bytes, at + 1)? + le16(bytes, at + 5)?,
                     le16(bytes, at + 3)? + le16(bytes, at + 7)?,
-                ));
+                )));
             }
             // An extension: its label, then blocks that start with their length, up to an empty one.
             b'!' => {
+                // A control block shorter than its 4 bytes: Firefox reads 4 anyway, so the blocks
+                // after it, and the frame, are not where this reads them.
+                if bytes.get(at + 1) == Some(&0xf9)
+                    && bytes.get(at + 2).is_some_and(|&length| length < 4)
+                {
+                    return Some(Err(()));
+                }
                 at += 2;
                 loop {
                     let length = usize::from(*bytes.get(at)?);
@@ -195,6 +207,23 @@ mod tests {
         // A frame within the screen does not shrink it.
         bytes[6..10].copy_from_slice(b"\0\x10\0\x10");
         assert_eq!(size(&bytes), Some((4096, 4096)));
+    }
+
+    #[test]
+    fn a_gif_with_a_short_control_block_is_refused() {
+        // A 16 x 16 screen without a colour table, then a block, then a 32 x 32 frame.
+        let with = |block: &[u8]| {
+            let mut bytes = b"GIF89a\x10\0\x10\0\0\0\0".to_vec();
+            bytes.extend(block);
+            bytes.extend(b",\0\0\0\0\x20\0\x20\0\0\x02\x02D\x01\0;");
+            sniff(&bytes).map(|info| (info.width, info.height))
+        };
+        for length in 0..4 {
+            assert_eq!(with(&[b'!', 0xf9, length, 0, 0, 0, 0, 0]), None, "{length}");
+        }
+        assert_eq!(with(b"!\xf9\x04\0\0\0\0\0"), Some((32, 32)));
+        // Any other extension may have short blocks.
+        assert_eq!(with(b"!\xfe\x01x\0"), Some((32, 32)));
     }
 
     #[test]
