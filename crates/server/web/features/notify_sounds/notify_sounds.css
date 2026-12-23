@@ -1,0 +1,236 @@
+/* The section in the settings: the switch lines of activity_push.css. */
+.notify-sounds-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.notify-sounds-setting {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.notify-sounds-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.notify-sounds-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.notify-sounds-settings > .notify-sounds-hint {
+  margin-top: 8px;
+}
+
+.notify-sounds-note {
+  margin: 0 0 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--amber) 15%, transparent);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.notify-sounds-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background: var(--border-strong);
+  cursor: pointer;
+}
+
+.notify-sounds-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+
+.notify-sounds-switch:checked {
+  background: var(--accent);
+}
+
+.notify-sounds-switch:checked::before {
+  transform: translateX(16px);
+}
+
+.notify-sounds-switch:focus-visible {
+  outline-offset: 2px;
+}
+
+.notify-sounds-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.notify-sounds-rows {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.notify-sounds-row {
+  min-height: 52px;
+  padding: 6px 0;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notify-sounds-actions {
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+
+.notify-sounds-button {
+  height: 32px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+
+.notify-sounds-button:hover {
+  background: var(--surface-raised);
+}
+
+.notify-sounds-button:disabled {
+  opacity: 0.5;
+  background: none;
+  cursor: default;
+}
+
+/* The banner: a toast of the desktop app, 360 wide, under the title bar. */
+.notify-sounds-banner {
+  position: fixed;
+  /* It is a popover: these undo the browser's own style of one. */
+  inset: auto;
+  margin: 0;
+  border: 0;
+  top: 56px;
+  right: 16px;
+  width: 360px;
+  max-width: calc(100vw - 32px);
+  padding: 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-radius: 10px;
+  background: var(--popup);
+  color: var(--foreground);
+  box-shadow: 0 0 2px #0000003d, 0 8px 16px #00000047;
+}
+
+.notify-sounds-banner.mention {
+  background: var(--toast-mention);
+}
+
+.notify-sounds-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.notify-sounds-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.notify-sounds-body {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.notify-sounds-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--border-strong);
+  color: var(--foreground);
+}
+
+.notify-sounds-close:hover {
+  background: var(--text-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notify-sounds-switch::before {
+    transition: none;
+  }
+}
+
+@media (max-width: 699px) {
+  /* The buttons go under the name. */
+  .notify-sounds-row {
+    flex-wrap: wrap;
+    gap: 4px 16px;
+  }
+
+  .notify-sounds-row > .notify-sounds-label {
+    flex-basis: 100%;
+  }
+
+  .notify-sounds-actions {
+    margin-left: -10px;
+  }
+
+  .notify-sounds-button {
+    height: 44px;
+  }
+
+  .notify-sounds-banner {
+    top: calc(8px + env(safe-area-inset-top));
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-width: none;
+  }
+
+  .notify-sounds-close {
+    width: 44px;
+    height: 44px;
+    margin: -10px -10px -10px 0;
+    background: none;
+  }
+}

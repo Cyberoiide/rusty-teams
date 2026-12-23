@@ -559,20 +559,27 @@ async function workerChecks({ mock, page, check, quiet }) {
   }
   const data = (text) => ({ data: { json: () => JSON.parse(text) } });
 
+  const asked = ["matchAll", { type: "window", includeUncontrolled: true }];
   const pushed = { title: "Jonas Ortega", body: "Ready for the demo?", tag: "chat-1", href: "#/chat/c1", badge: 4 };
   const good = await run("push", data(JSON.stringify(pushed)));
   is("the worker only takes pushes and taps", good.handlers, ["push", "notificationclick"]);
-  is("a push shows one notification and the number", good.log, [
-    ["Jonas Ortega", { body: "Ready for the demo?", icon: "/icon.png", tag: "chat-1", data: { href: "#/chat/c1" } }],
-    ["badge", 4],
-  ]);
-  const plain = [["Rusty Teams", { body: "New message", icon: "/icon.png", data: {} }]];
+  const shown = (silent) => ["Jonas Ortega", { body: "Ready for the demo?", icon: "/icon.png", tag: "chat-1", data: { href: "#/chat/c1" }, silent }];
+  is("a push shows one notification and the number", good.log, [asked, ["badge", 4], shown(false)]);
+  const plain = [asked, ["Rusty Teams", { body: "New message", icon: "/icon.png", data: {}, silent: false }]];
   for (const [name, event] of [["missing", { data: null }], ["broken", data("{")], ["null", data("null")], ["odd", data('{"title":7,"tag":{}}')]]) {
     is(`a ${name} payload still shows one`, (await run("push", event)).log, plain);
   }
-  is("without numbers on icons", (await run("push", data(JSON.stringify(pushed)), { badge: false })).log.length, 1);
+  is("without numbers on icons", (await run("push", data(JSON.stringify(pushed)), { badge: false })).log.length, 2);
+  // The app on the screen plays its own sound: only that one makes the notification silent.
+  for (const [name, windows, silent] of [
+    ["the app on the screen", [["app", "https://teams.example/#/chat/c2", { visibilityState: "visible" }]], true],
+    ["the app hidden", [["app", "https://teams.example/#/chat/c2"]], false],
+    ["another page on the screen", [["login", "https://teams.example/login", { visibilityState: "visible" }]], false],
+  ]) {
+    const { log } = await run("push", data(JSON.stringify(pushed)), { windows, badge: false });
+    is(`${name}: ${silent ? "silent" : "with its sound"}`, log, [asked, shown(silent)]);
+  }
 
-  const asked = ["matchAll", { type: "window", includeUncontrolled: true }];
   const tap = async (href, setup) => {
     let closed = 0;
     const { log } = await run("notificationclick", { notification: { close: () => (closed += 1), data: href === undefined ? null : { href } } }, setup);
