@@ -251,37 +251,52 @@ live.push({
 });
 
 // A tapped notification's address, kept for a reload: a login proxy that sends the page through its
-// login brings it back without the part after #.
+// login brings it back without the part after #. Kept until the page got through to the server
+// with it, or went elsewhere.
 const OPEN_KEY = "rt.notification-open";
 const OPEN_FOR_MS = 120000;
 const isAddress = (href) => typeof href === "string" && href.startsWith("#/") && href.length < 2048;
 
-function openTapped(href) {
+function keep(value) {
   try {
-    sessionStorage.setItem(OPEN_KEY, JSON.stringify({ href, at: Date.now() }));
+    if (value) sessionStorage.setItem(OPEN_KEY, JSON.stringify(value));
+    else sessionStorage.removeItem(OPEN_KEY);
   } catch {
     // Private mode: it opens now, only not after a login.
   }
+}
+
+function kept() {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(OPEN_KEY));
+    return value && Date.now() - value.at < OPEN_FOR_MS && isAddress(value.href) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function openTapped(href) {
+  keep({ href, at: Date.now() });
   location.hash = href;
 }
 
 navigator.serviceWorker?.addEventListener("message", ({ data }) => {
   if (data?.type === "open" && isAddress(data.href)) openTapped(data.href);
 });
+window.addEventListener("hashchange", () => {
+  if (kept()?.href !== location.hash) keep(null);
+});
+// The live socket gets past a login proxy only with a login: the chat is open for good.
+live.push({ id: "push-open", type: "connected", handle: () => keep(null) });
 
 // Before app.js reads the address. A new window of the worker names it in `?open=` as well.
 (() => {
-  let kept = null;
-  try {
-    kept = JSON.parse(sessionStorage.getItem(OPEN_KEY));
-    sessionStorage.removeItem(OPEN_KEY);
-  } catch {
-    // Nothing kept.
-  }
   const asked = new URLSearchParams(location.search).get("open");
-  const fresh = kept && Date.now() - kept.at < OPEN_FOR_MS ? kept.href : null;
-  const target = [asked, fresh].find(isAddress);
+  const before = kept();
+  const target = isAddress(asked) ? asked : before?.href;
   const here = location.hash.replace(/^#\/?$/, "");
+  if (here && here !== target) keep(null);
+  else if (target) keep({ href: target, at: target === before?.href ? before.at : Date.now() });
   if (asked !== null) history.replaceState(null, "", `/${here || target || ""}`);
   else if (target && !here) location.hash = target;
 })();

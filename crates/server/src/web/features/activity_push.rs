@@ -32,7 +32,6 @@ use teams_core::{
     ActivitySnapshot, BoxFuture, CoreEvent, DesktopNotifications, Result, stored_activity_feed,
 };
 use tokio::sync::Semaphore;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 
 use self::push::{Outcome, Post, Target};
@@ -97,22 +96,15 @@ impl super::Feature for Feature {
 
     fn realtime(&self, state: &Arc<WebState>, event: &RealtimeEvent) {
         // What arrived while away comes with no event of its own: sync reads the chat list again.
+        // Connected and MessageLoss come together, and share one catch-up.
         if let RealtimeEvent::Status(status) = event
             && matches!(status.kind, StatusKind::Connected | StatusKind::MessageLoss)
             && state.core().is_some()
+            && lock(&state.ext::<CatchUp>().0)
+                .replace(Instant::now())
+                .is_none()
         {
-            let (state, mut changes) = (state.clone(), state.changes.subscribe());
-            tokio::spawn(async move {
-                let listed = async {
-                    while !matches!(
-                        changes.recv().await,
-                        Ok(Change::List) | Err(RecvError::Closed)
-                    ) {}
-                };
-                if tokio::time::timeout(LIST_WAIT, listed).await.is_ok() {
-                    catch_up(&state).await;
-                }
-            });
+            tokio::spawn(catch_up_when_listed(state.clone()));
         }
         // The chat list reads the feed too, every two minutes and after a new connection.
         if let RealtimeEvent::Message(message) = event
@@ -124,8 +116,13 @@ impl super::Feature for Feature {
     }
 
     fn core_event(&self, state: &Arc<WebState>, event: &CoreEvent) {
-        if matches!(event, CoreEvent::ActivityChanged) {
-            tell_page(state);
+        match event {
+            CoreEvent::ActivityChanged => tell_page(state),
+            // Asked by anyone: the user changed it, say.
+            CoreEvent::PresenceStatusChanged(status) => {
+                *lock(&state.ext::<Status>().kept) = Some((Instant::now(), Some(is_busy(status))));
+            }
+            _ => {}
         }
     }
 
@@ -195,12 +192,13 @@ for_engines!(impl Calls {
         self.chat_desktop_notifications(chat)
     }
     fn do_not_disturb(&self) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(async move {
-            let status = self.refresh_own_status().await?;
-            Ok(status.availability.eq_ignore_ascii_case("DoNotDisturb"))
-        })
+        Box::pin(async move { Ok(is_busy(&self.refresh_own_status().await?)) })
     }
 });
+
+fn is_busy(status: &chatsvc::PresenceStatus) -> bool {
+    status.availability.eq_ignore_ascii_case("DoNotDisturb")
+}
 
 /// The engine; `None` before sign-in and in demo mode.
 fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
@@ -580,6 +578,39 @@ fn listed(state: &WebState, id: &str) -> bool {
     matches!(state.store.chat(id), Ok(Some(_))) || matches!(state.store.channel(id), Ok(Some(_)))
 }
 
+/// Since when a catch-up waits for the chat list: the newest new connection. `None` when none waits.
+#[derive(Default)]
+struct CatchUp(Mutex<Option<Instant>>);
+
+/// One at a time. It waits for a read of the chat list that started after the new connection; one
+/// that comes meanwhile asks for a read after it.
+async fn catch_up_when_listed(state: Arc<WebState>) {
+    let pending = state.ext::<CatchUp>();
+    let since = || *lock(&pending.0);
+    let mut listed = state.ext::<crate::sync::SidebarRead>().subscribe();
+    loop {
+        let Some(asked) = since() else { return };
+        let after =
+            |read: &Option<Instant>| (*read).zip(since()).is_some_and(|(at, from)| at >= from);
+        // Not the value itself: it would hold up sync's next read.
+        let read = tokio::time::timeout_at(asked + LIST_WAIT, listed.wait_for(after))
+            .await
+            .map(|read| read.is_ok());
+        let served = since();
+        match read {
+            Ok(true) => catch_up(&state).await,
+            Err(_) if served != Some(asked) => continue,
+            // No read in time: the next new connection tries again.
+            _ => {}
+        }
+        let mut waiting = lock(&pending.0);
+        if *waiting == served {
+            *waiting = None;
+            return;
+        }
+    }
+}
+
 /// Notifies of the messages that arrived while live updates were away: the newest of each unread
 /// chat whose last message is new enough. `notify` drops the old ones and those told already.
 async fn catch_up(state: &Arc<WebState>) {
@@ -612,24 +643,32 @@ async fn catch_up(state: &Arc<WebState>) {
     }
 }
 
-/// Whether the user is on "Do not disturb", asked at most every `STATUS_FRESH`.
-async fn do_not_disturb(state: &WebState, teams: &dyn Calls) -> bool {
-    #[derive(Default)]
-    struct Status(Mutex<Option<(Instant, bool)>>);
-    let kept = state.ext::<Status>();
-    if let Some((at, busy)) = *lock(&kept.0)
-        && at.elapsed() < STATUS_FRESH
-    {
+/// The user's "Do not disturb" as last heard, `None` when it could not be asked, and the one ask
+/// under way.
+#[derive(Default)]
+struct Status {
+    kept: Mutex<Option<(Instant, Option<bool>)>>,
+    asking: tokio::sync::Mutex<()>,
+}
+
+/// Whether the user is on "Do not disturb", `None` when unknown. Asked at most every
+/// `STATUS_FRESH`, also when it fails, and once for messages that come together.
+async fn do_not_disturb(state: &WebState, teams: &dyn Calls) -> Option<bool> {
+    let status = state.ext::<Status>();
+    let fresh = || (*lock(&status.kept)).filter(|(at, _)| at.elapsed() < STATUS_FRESH);
+    if let Some((_, busy)) = fresh() {
         return busy;
     }
-    match tokio::time::timeout(STATUS_WAIT, teams.do_not_disturb()).await {
-        Ok(Ok(busy)) => {
-            *lock(&kept.0) = Some((Instant::now(), busy));
-            busy
-        }
-        // Unknown: as if free, and asked again next time.
-        _ => false,
+    let _asking = status.asking.lock().await;
+    if let Some((_, busy)) = fresh() {
+        return busy;
     }
+    let busy = tokio::time::timeout(STATUS_WAIT, teams.do_not_disturb())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    *lock(&status.kept) = Some((Instant::now(), busy));
+    busy
 }
 
 /// Tells every device that wants it of a message that just arrived, once.
@@ -656,10 +695,14 @@ async fn notify(state: &Arc<WebState>, chat: &str, message_id: &str) -> store::R
     let Some(news) = rules::news(&state.store, &record, &account, own, Utc::now())? else {
         return Ok(());
     };
-    if let Some(teams) = teams.filter(|_| !news.urgent)
-        && do_not_disturb(state, &*teams).await
-    {
-        return Ok(());
+    let mut hidden = false;
+    if let Some(teams) = teams.filter(|_| !news.urgent) {
+        match do_not_disturb(state, &*teams).await {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            // Unknown: told, but not what it says.
+            None => hidden = true,
+        }
     }
     if !first_time(state, chat, message_id)? {
         return Ok(());
@@ -673,7 +716,7 @@ async fn notify(state: &Arc<WebState>, chat: &str, message_id: &str) -> store::R
         payload: move |device: &Device| {
             json!({
                 "title": news.title,
-                "body": news.body(device.preview),
+                "body": news.body(device.preview && !hidden),
                 "tag": tag,
                 "href": news.href,
                 "badge": badge,
@@ -1079,8 +1122,8 @@ mod tests {
         assert_eq!(tell("4", "Busy", normal).await, 2);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_message_that_came_while_away_notifies_once_after_the_new_connection() {
+    /// A signed-in state with an unread chat whose newest message came while away.
+    async fn away() -> (Arc<Fake>, Arc<WebState>, Posted) {
         let fake = Arc::new(Fake::default());
         let engine = chat_engine(&fake, SyncConfig::default()).await;
         let state = state_on(engine.store().clone());
@@ -1100,23 +1143,165 @@ mod tests {
             ..chat
         };
         state.store.upsert_chats(&[unread]).unwrap();
-        let connected = RealtimeEvent::Status(chatsvc::StatusEvent {
-            kind: StatusKind::Connected,
+        (fake, state, posted)
+    }
+
+    fn live(state: &Arc<WebState>, kind: StatusKind) {
+        let event = RealtimeEvent::Status(chatsvc::StatusEvent {
+            kind,
             detail: String::new(),
         });
+        super::super::Feature::realtime(&Feature, state, &event);
+    }
+
+    /// Sync read the chat list, starting at `at`.
+    fn listed_at(state: &WebState, at: Instant) {
+        state.ext::<crate::sync::SidebarRead>().read(at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_came_while_away_notifies_once_after_the_new_connection() {
+        let (_fake, state, posted) = away().await;
         // The second time, as after another new connection, it is told already.
         for told in [1, 1] {
             let before = lock(&posted).len();
-            super::super::Feature::realtime(&Feature, &state, &connected);
+            live(&state, StatusKind::Connected);
             tokio::time::sleep(LIST_WAIT / 2).await;
             // Nothing before the chat list was read.
             assert_eq!(lock(&posted).len(), before);
-            changed(&state, Change::List);
+            listed_at(&state, Instant::now());
             all_done().await;
             assert_eq!(lock(&posted).len(), told);
         }
         let posted = lock(&posted);
         assert_eq!(posted[0].1, PHONE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_read_of_the_chat_list_after_the_new_connection_brings_the_catch_up() {
+        let (_fake, state, posted) = away().await;
+        let before = Instant::now();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        live(&state, StatusKind::Connected);
+        // A send or a folder change tells the page of the list, and a read under way ends.
+        changed(&state, Change::List);
+        listed_at(&state, before);
+        tokio::time::sleep(LIST_WAIT / 2).await;
+        assert_eq!(lock(&posted).len(), 0);
+        listed_at(&state, Instant::now());
+        all_done().await;
+        assert_eq!(lock(&posted).len(), 1);
+        // Without a read in time, nothing is caught up, and the next connection waits again.
+        live(&state, StatusKind::Connected);
+        all_done().await;
+        assert!(lock(&state.ext::<CatchUp>().0).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_that_come_together_share_one_catch_up() {
+        let (fake, state, posted) = away().await;
+        let reads = || *fake.chat_calls.lock().unwrap();
+        let mut asked = Vec::new();
+        for kinds in [
+            &[StatusKind::Connected][..],
+            &[
+                StatusKind::Connected,
+                StatusKind::MessageLoss,
+                StatusKind::Connected,
+            ],
+        ] {
+            let before = reads();
+            for kind in kinds {
+                live(&state, *kind);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            listed_at(&state, Instant::now());
+            all_done().await;
+            asked.push(reads() - before);
+        }
+        assert!(asked[0] > 0);
+        assert_eq!(asked[0], asked[1]);
+        assert_eq!(lock(&posted).len(), 1);
+    }
+
+    /// Answers whether the user is on "Do not disturb" after a second, or fails then.
+    struct Asked {
+        answer: Mutex<Option<bool>>,
+        times: Mutex<usize>,
+    }
+
+    impl Calls for Asked {
+        fn refresh(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn refresh_settings(&self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn mark_read<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn mark_all_read(&self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn chat_setting(&self, _: &str) -> DesktopNotifications {
+            DesktopNotifications::default()
+        }
+        fn do_not_disturb(&self) -> BoxFuture<'_, Result<bool>> {
+            *lock(&self.times) += 1;
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                lock(&self.answer).ok_or(teams_core::Error::Unsupported("no status"))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_status_is_asked_once_for_messages_together_and_seldom_when_it_fails() {
+        let state = state_on(Arc::new(store()));
+        let asked = Asked {
+            answer: Mutex::new(None),
+            times: Mutex::new(0),
+        };
+        let ask = || do_not_disturb(&state, &asked);
+        assert_eq!(tokio::join!(ask(), ask(), ask()), (None, None, None));
+        assert_eq!(*lock(&asked.times), 1);
+        // A failed ask is not tried again for every message.
+        *lock(&asked.answer) = Some(false);
+        assert_eq!(ask().await, None);
+        assert_eq!(*lock(&asked.times), 1);
+        tokio::time::sleep(STATUS_FRESH).await;
+        assert_eq!(ask().await, Some(false));
+        assert_eq!(*lock(&asked.times), 2);
+        // The user turned it on: heard at once, with no ask.
+        let busy = chatsvc::PresenceStatus {
+            availability: "DoNotDisturb".to_owned(),
+            ..chatsvc::PresenceStatus::default()
+        };
+        let event = CoreEvent::PresenceStatusChanged(busy);
+        super::super::Feature::core_event(&Feature, &state, &event);
+        assert_eq!(ask().await, Some(true));
+        assert_eq!(*lock(&asked.times), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_status_notifies_without_the_text() {
+        let fake = Arc::new(Fake::default());
+        let engine = chat_engine(&fake, SyncConfig::default()).await;
+        let state = state_on(engine.store().clone());
+        assert!(state.engine.set(Arc::new(engine)).is_ok());
+        let phone = Browser::new(PHONE);
+        add(&state, &phone.target, true, false);
+        let posted = outbox(&state, always(Some(201)));
+        *lock(&state.ext::<Status>().kept) = Some((Instant::now(), None));
+        state
+            .store
+            .upsert_messages(&[message(CHAT, "1", Utc::now())])
+            .unwrap();
+        notify(&state, CHAT, "1").await.unwrap();
+        all_done().await;
+        let posted = lock(&posted);
+        let shown: Value = serde_json::from_slice(&phone.open(&posted[0].2)).unwrap();
+        assert_eq!(shown["body"], "New message");
     }
 
     #[tokio::test(start_paused = true)]
