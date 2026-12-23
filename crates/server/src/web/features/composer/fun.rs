@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{StatusCode, Uri};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use chatsvc::teams_cdn::STICKER_BASE_URL;
 use serde::Deserialize;
@@ -309,7 +310,11 @@ pub async fn image(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
         return error(StatusCode::BAD_REQUEST, "url");
     };
     if state.demo {
-        return picture(demo_tile(&url).into_bytes(), "image/svg+xml");
+        let mut tile = picture(demo_tile(&url).into_bytes(), "");
+        // `picture` serves no SVG of others; this one is drawn here, its text escaped.
+        tile.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
+        return tile;
     }
     match fetch(&url).await {
         Some((bytes, content_type)) => picture(bytes, content_type),

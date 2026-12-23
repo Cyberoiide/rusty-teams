@@ -29,7 +29,7 @@ use teams_core::{
     BoxFuture, CoreEvent, Draft, MentionInput, MessageExtras, ReceiptState, Result, Span,
 };
 
-use super::composer::{Mention, mention_inputs};
+use super::composer::{Mention, mention_inputs, placed};
 use super::{custom_emoji, for_engines};
 use crate::demo;
 use crate::web::api::{
@@ -572,6 +572,7 @@ async fn reply(
         let (state, chat_id) = (state.clone(), chat_id.clone());
         async move {
             match custom_emoji::outgoing_html(&state, &chat_id, html).await {
+                Ok((html, _)) if !placed(&html, &mentions) => Sent::No(Failure::Teams),
                 Ok((html, ams)) => {
                     let sent = teams
                         .reply(&chat_id, &message_id, &html, &mentions, &ams)

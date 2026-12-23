@@ -307,6 +307,9 @@ async fn send_with(
         Ok(out) => out,
         Err(failure) => return Sent::No(failure),
     };
+    if !placed(&html, mentions) {
+        return Sent::No(Failure::Teams);
+    }
     let extras = MessageExtras {
         ams_references: ams,
         images: taken.pictures.clone(),
@@ -349,7 +352,13 @@ pub(super) fn mention_inputs(
             })
         })
         .collect::<Option<_>>()?;
-    (apply_mentions(html, &inputs).1.len() == inputs.len()).then_some(inputs)
+    placed(html, &inputs).then_some(inputs)
+}
+
+/// Every mention finds its `@name`. Asked again after `outgoing_html`: a picture in place of its
+/// `:name:` can take away the character that opened the mention, as in "x:wave:@Ada".
+pub(super) fn placed(html: &str, mentions: &[MentionInput]) -> bool {
+    apply_mentions(html, mentions).1.len() == mentions.len()
 }
 
 /// `q` of the query, or `None` when it is too long to be typed.
@@ -705,6 +714,14 @@ mod tests {
             posts[0].1
         );
         assert_eq!(posts[1].1.matches("schema.skype.com/Mention").count(), 2);
+    }
+
+    #[test]
+    fn a_picture_can_take_the_place_of_a_mention() {
+        let ada = [MentionInput::user("u", "Ada")];
+        assert!(placed("<p>x:wave:@Ada</p>", &ada));
+        assert!(!placed("<p>x<img alt=\":wave:\">@Ada</p>", &ada));
+        assert!(placed("<p>x <img alt=\":wave:\">@Ada</p>", &ada));
     }
 
     #[tokio::test]
