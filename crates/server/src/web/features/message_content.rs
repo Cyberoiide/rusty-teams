@@ -303,7 +303,7 @@ fn stored(store: &Store, key: &str) -> Response {
 
 /// Whether the server may fetch a public picture from the host of `url`: a domain name, not an
 /// address literal or `localhost`. Where the name points, and every redirect, the session's
-/// anonymous client checks.
+/// public-only client checks.
 fn is_named_host(url: &str) -> bool {
     let host = reqwest::Url::parse(url).ok().and_then(|parsed| {
         parsed
