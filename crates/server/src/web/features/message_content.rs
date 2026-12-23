@@ -6,7 +6,6 @@ mod card;
 mod demo;
 mod video;
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -289,98 +288,31 @@ async fn serve_picture(state: &WebState, image: &ImageRef, public: bool) -> Resp
         return stored(&state.store, image.key());
     };
     match load(&*teams, image, public, PICTURE_WAIT).await {
-        Some(found) => picture(found.bytes, picture_type(&found.content_type)),
+        Some(found) => picture(found.bytes, &found.content_type),
         None => error(StatusCode::BAD_GATEWAY, "image"),
     }
 }
 
 fn stored(store: &Store, key: &str) -> Response {
     match store.image(key) {
-        Ok(Some(image)) => picture(image.bytes, picture_type(&image.content_type)),
+        Ok(Some(image)) => picture(image.bytes, &image.content_type),
         Ok(None) => not_found(),
         Err(problem) => failed(problem),
     }
 }
 
-/// Another host said what its bytes are: anything but a picture would be a page of this origin
-/// (a form, a refresh), and an SVG is a document too. Those go out as plain bytes.
-fn picture_type(kind: &str) -> &str {
-    let lower = kind.trim().to_ascii_lowercase();
-    let picture = lower.starts_with("image/") && !lower.starts_with("image/svg");
-    if picture {
-        kind
-    } else {
-        "application/octet-stream"
-    }
-}
-
-/// Whether the server may fetch a public picture from the host of `url`: a domain name (no
-/// address literal, no `localhost`) whose addresses are all public. shortcut: the engine looks
-/// the name up again when it fetches, so a name that changes its answer in between (DNS
-/// rebinding) gets through; upgrade by fetching from the checked address in core.
-async fn is_public_host(url: &str) -> bool {
-    let Some(host) = reqwest::Url::parse(url).ok().and_then(|parsed| {
+/// Whether the server may fetch a public picture from the host of `url`: a domain name, not an
+/// address literal or `localhost`. Where the name points, and every redirect, the session's
+/// anonymous client checks.
+fn is_named_host(url: &str) -> bool {
+    let host = reqwest::Url::parse(url).ok().and_then(|parsed| {
         parsed
             .domain()
             .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase())
-    }) else {
-        return false;
-    };
-    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
-        return false;
-    }
-    match resolve(&host).await {
-        Ok(addresses) => !addresses.is_empty() && addresses.into_iter().all(is_public_address),
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(test))]
-async fn resolve(host: &str) -> std::io::Result<Vec<IpAddr>> {
-    let found = tokio::net::lookup_host((host, 443)).await?;
-    Ok(found.map(|address| address.ip()).collect())
-}
-
-/// The tests ask no real DNS.
-#[cfg(test)]
-async fn resolve(host: &str) -> std::io::Result<Vec<IpAddr>> {
-    match host {
-        "example.com" => Ok(vec![IpAddr::from([93, 184, 215, 14])]),
-        "inside.example.com" => Ok(vec![
-            IpAddr::from([93, 184, 215, 14]),
-            IpAddr::from([10, 0, 0, 5]),
-        ]),
-        _ => Err(std::io::ErrorKind::NotFound.into()),
-    }
-}
-
-fn is_public_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || a == 0
-                // Shared address space (RFC 6598).
-                || (a == 100 && (64..128).contains(&b)))
-        }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public_address(IpAddr::V4(v4)),
-            None => {
-                let first = v6.segments()[0];
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    // Unique local fc00::/7 and link-local fe80::/10.
-                    || (first & 0xfe00) == 0xfc00
-                    || (first & 0xffc0) == 0xfe80)
-            }
-        },
-    }
+    });
+    host.is_some_and(|host| {
+        !host.is_empty() && host != "localhost" && !host.ends_with(".localhost")
+    })
 }
 
 /// `GET /api/chats/{id}/messages/{mid}/preview-image`
@@ -420,8 +352,7 @@ async fn card_image(
     if public && !is_https(&url) {
         return not_found();
     }
-    // Without an engine only the store answers: nothing is fetched.
-    if public && teams(&state).is_some() && !is_public_host(&url).await {
+    if public && !is_named_host(&url) {
         return not_found();
     }
     // The desktop's key for a card picture.
@@ -800,21 +731,6 @@ mod tests {
         store.put_image(&image, 1 << 30).unwrap();
     }
 
-    #[test]
-    fn only_a_picture_keeps_its_type() {
-        assert_eq!(picture_type("image/png"), "image/png");
-        assert_eq!(picture_type("IMAGE/JPEG"), "IMAGE/JPEG");
-        for kind in [
-            "text/html",
-            "image/svg+xml",
-            "application/xhtml+xml",
-            "",
-            " text/html",
-        ] {
-            assert_eq!(picture_type(kind), "application/octet-stream", "{kind}");
-        }
-    }
-
     /// A host that answers a card picture with a page: its bytes go out as bytes, never as a page.
     #[tokio::test]
     async fn a_picture_answered_as_html_is_not_served_as_html() {
@@ -837,84 +753,18 @@ mod tests {
     }
 
     #[test]
-    fn private_addresses_are_not_public() {
-        for address in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "0.0.0.0",
-            "100.64.0.1",
-            "::1",
-            "::",
-            "fd00::1",
-            "fe80::1",
-            "::ffff:10.0.0.1",
-        ] {
-            assert!(!is_public_address(address.parse().unwrap()), "{address}");
-        }
-        for address in ["93.184.215.14", "8.8.8.8", "2606:4700::1111"] {
-            assert!(is_public_address(address.parse().unwrap()), "{address}");
-        }
-    }
-
-    #[tokio::test]
-    async fn only_a_name_with_public_addresses_is_a_public_host() {
+    fn only_a_domain_name_is_fetched_from() {
         for url in [
             "https://127.0.0.1/a.png",
             "https://[::1]/a.png",
             "https://localhost/a.png",
             "https://cam.localhost./a.png",
-            "https://inside.example.com/a.png",
-            "https://unknown.example.org/a.png",
             "not a url",
         ] {
-            assert!(!is_public_host(url).await, "{url}");
+            assert!(!is_named_host(url), "{url}");
         }
-        assert!(is_public_host("https://example.com/a.png").await);
-        assert!(is_public_host("https://EXAMPLE.com./a.png").await);
-    }
-
-    /// A card picture on this machine or its network is never fetched.
-    #[tokio::test]
-    async fn card_pictures_of_private_hosts_are_refused() {
-        let fake = Arc::new(Fake::default());
-        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
-        let urls = [
-            "https://127.0.0.1/a.png",
-            "https://[::1]/a.png",
-            "https://localhost/a.png",
-            "https://cam.localhost/a.png",
-            "https://inside.example.com/a.png",
-            "https://unknown.example.org/a.png",
-        ];
-        let images: Vec<Value> = urls
-            .iter()
-            .map(|url| json!({"type": "Image", "url": url}))
-            .collect();
-        store
-            .upsert_messages(&[record(
-                "<p>card</p>",
-                json!([{
-                    "content_type": "application/vnd.microsoft.card.adaptive", "id": "c",
-                    "content": json!({"type": "AdaptiveCard", "body": images}).to_string()
-                }]),
-            )])
-            .unwrap();
-        let page = get_json(addr, &format!("{LIVE}/messages"), &cookie).await;
-        let items = page["messages"][0]["cards"][0]["items"]
-            .as_array()
-            .unwrap()
-            .clone();
-        // Core's card parser already drops address literals and `localhost`.
-        assert_eq!(items.len(), 2);
-        for (item, url) in items.iter().zip(&urls[4..]) {
-            let src = item["src"].as_str().unwrap();
-            let refused = status(addr, src, &cookie).await;
-            assert!(refused.starts_with("http/1.1 404"), "{url}: {refused}");
-        }
-        assert!(fake.external_requests.lock().unwrap().is_empty());
+        assert!(is_named_host("https://example.com/a.png"));
+        assert!(is_named_host("https://EXAMPLE.com./a.png"));
     }
 
     #[tokio::test]

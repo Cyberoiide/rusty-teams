@@ -12,7 +12,6 @@ pub const CHAT_ID: &str = "19:demo-files@thread.v2";
 const BOT: (&str, &str) = ("28:demo-launch-bot", "Launch Bot");
 pub const CARD_IMAGE: &str = "https://example.com/images/launch-banner.png";
 pub const PREVIEW_IMAGE: &str = "https://eu-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fexample.com%2Flaunch.png";
-const PLACEHOLDER: &[u8] = include_bytes!("demo-picture.png");
 
 const CHAT: Chat = Chat {
     id: CHAT_ID,
@@ -132,7 +131,7 @@ pub fn add(store: &Store) -> store::Result<()> {
         store.put_image(
             &ImageRecord {
                 key: key.to_owned(),
-                bytes: PLACEHOLDER.to_vec(),
+                bytes: crate::demo::PLACEHOLDER_IMAGE.to_vec(),
                 content_type: "image/png".to_owned(),
                 fetched_at: Utc::now(),
             },
