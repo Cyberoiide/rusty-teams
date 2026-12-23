@@ -20,7 +20,7 @@ function button(glyph, label, className) {
 }
 
 export function openViewer(image) {
-  const nodes = pictures(image.closest(".timeline") || document);
+  const nodes = pictures(image.closest(".timeline, [data-gallery]") || document);
   const gallery = nodes.map((node) => ({ src: node.getAttribute("src"), alt: node.alt }));
   if (gallery.length === 0) return;
   let index = Math.max(0, nodes.indexOf(image));
