@@ -157,19 +157,20 @@ fn stored_mentions(store: &Store) -> Vec<Option<Value>> {
         .filter(|item| MENTION_TYPES.contains(&item.activity_type.as_str()))
         .collect();
     mentions.sort_by_key(|item| std::cmp::Reverse(item.timestamp_ms));
+    // One without a message to open counts as left out too.
     mentions
         .into_iter()
-        .filter_map(|item| {
-            Some(Row {
+        .map(|item| {
+            let item = Row {
                 chat_id: &item.source_thread_id,
                 message_id: item.source_message_id.as_deref()?,
                 author: Some(item.source_user_name.as_str()).filter(|name| !name.is_empty()),
                 author_id: item.source_user_id.as_deref(),
                 at: DateTime::from_timestamp_millis(item.timestamp_ms)?,
                 preview: &item.preview,
-            })
+            };
+            row(store, item)
         })
-        .map(|item| row(store, item))
         .collect()
 }
 
@@ -262,6 +263,11 @@ mod tests {
                     source_thread_id: "19:channel@thread.tacv2".to_owned(),
                     ..item("mention", "4", 4_000)
                 },
+                // No message to open.
+                ActivityItem {
+                    source_message_id: None,
+                    ..item("mention", "5", 5_000)
+                },
             ],
             ..ActivitySnapshot::default()
         };
@@ -277,7 +283,7 @@ mod tests {
             .map(|row| row["message_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["3", "1"]);
-        assert_eq!(mentions["left_out"], 1);
+        assert_eq!(mentions["left_out"], 2);
         assert_eq!(mentions["mentions"][0]["place"], "Lunch crew");
         assert_eq!(mentions["mentions"][0]["at"], "1970-01-01T00:00:02.000Z");
     }

@@ -73,7 +73,10 @@ function historyChoice(value, label, checked, ...more) {
 
 function addPeople(chat, members, added) {
   let buttons = [];
-  const sender = postOnce("They may have been added. If they are not there, close this and start again.");
+  const sender = postOnce(
+    "They may have been added. If they are not there, close this and start again.",
+    "They may have been added. Check the people of the chat before you add them again.",
+  );
   const field = peopleField(() => (buttons[0].disabled = sender.busy || field.picked().length === 0), members);
   const days = el("input", "chat-list-days");
   days.type = "number";

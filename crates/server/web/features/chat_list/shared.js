@@ -48,11 +48,15 @@ function notDone({ name, status, code }) {
   return NOT_DONE.has(code) || (status < 500 && REFUSED.has(code));
 }
 
+// The writes of these dialogs still under way, by path and body. A dialog closed while one runs and
+// opened again for the same joins it: the same request never runs twice at once.
+const running = new Map();
+
 // For a dialog whose button must not do its work twice. `post` gives the answer, throws when nothing
 // was done, and gives `null` when it may have worked: `note`, for the body of the dialog, then says
-// `unsure`, or a toast when that dialog is closed by then. Pressed again for the same, it sends the
-// same id, and the server does it once.
-export function postOnce(unsure) {
+// `unsure`, or a toast says `later` when every dialog that waited is closed by then. Pressed again
+// for the same, it sends the same id, and the server does it once.
+export function postOnce(unsure, later) {
   const note = el("p", "dialog-problem");
   note.setAttribute("role", "alert");
   let id = null;
@@ -61,22 +65,37 @@ export function postOnce(unsure) {
     note,
     busy: false,
     async post(path, body) {
-      const wanted = JSON.stringify(body);
-      if (wanted !== last) id = sendId();
-      last = wanted;
+      // The same group can be picked in another order. Keep the original order in the request.
+      const people = body.people?.map((person) => person.id ?? person).sort();
+      const key = JSON.stringify([path, people ? { ...body, people } : body]);
+      let run = running.get(key);
+      if (run) id = run.id;
+      else {
+        if (key !== last) id = sendId();
+        run = { id, notes: new Set(), told: false, answer: api("POST", path, { ...body, id }) };
+        running.set(key, run);
+        const release = () => running.delete(key);
+        run.answer.then(release, release);
+      }
+      last = key;
+      run.notes.add(note);
       note.textContent = "";
       sender.busy = true;
       try {
-        return await api("POST", path, { ...body, id });
+        return await run.answer;
       } catch (error) {
         // The server keeps this answer to the id. After any other the id stays: a try before may have
         // worked.
         if (NOT_DONE.has(error.code)) last = null;
         if (notDone(error)) throw error;
-        app.failed(error);
-        app.refreshList();
         note.textContent = unsure;
-        if (!note.closest("dialog[open]")) toast(unsure);
+        // Once for all the dialogs that waited on it.
+        if (!run.told) {
+          run.told = true;
+          app.failed(error);
+          app.refreshList();
+          if (![...run.notes].some((shown) => shown.closest("dialog[open]"))) toast(later);
+        }
         return null;
       } finally {
         sender.busy = false;

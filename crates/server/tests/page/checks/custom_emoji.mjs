@@ -223,7 +223,7 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
     said.push(await page.ev(() => [...document.querySelectorAll(".toast")].at(-1)?.textContent.slice(0, 13)));
     back();
   }
-  check("only a reaction that surely failed asks to try again", said.join() === "That did not ,Maybe reacted,Maybe reacted,Maybe reacted", said);
+  check("only a reaction that surely failed asks to try again", said.join() === "That did not ,The reaction ,The reaction ,The reaction ", said);
 
   // Add to my emoji: the message with :party:, which the pack has not got.
   mock.take();

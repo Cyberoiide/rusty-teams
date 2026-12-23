@@ -45,7 +45,10 @@ function nameDialog({ title, action, placeholder, value = "", note = null, save 
 
 // Only makes the section, as the desktop app does: the chat stays where it is.
 function newSection() {
-  const sender = postOnce("The section may have been created. If it is not there, close this and start again.");
+  const sender = postOnce(
+    "The section may have been created. If it is not there, close this and start again.",
+    "The section may have been created. Check the chat list before you make it again.",
+  );
   nameDialog({
     title: "New section",
     action: "Create",

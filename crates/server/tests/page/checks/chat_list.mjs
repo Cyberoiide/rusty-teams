@@ -10,7 +10,10 @@ export function routes(mock) {
   mock.route("GET", "/api/status/own", () => ({ body: OWN }));
 }
 
-export default async function ({ mock, page, check, quiet, hold, start, count }) {
+export default async function ({ mock, page, check, quiet: settle, hold, start, count }) {
+  // Calls a check holds back on purpose, for every wait of the helpers below.
+  let holding = 0;
+  const quiet = (held = 0) => settle(Math.max(held, holding));
   mock.chats.c1.row = { partner: "u1", importance: "urgent", unread_count: 120, member_count: 2 };
   mock.chats.g1 = chat("g1", "Garden Group", (i) => text(`garden ${i}`), {
     kind: "group",
@@ -158,6 +161,29 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   );
   check("the rail counts unread chats that are not muted", (await ev(() => document.querySelector(".rail .rail-badge")?.textContent)) === "4");
 
+  // "More options" is beside the link of its row, not in it: it opens the menu, not the chat.
+  await ev((selector) => document.querySelector(selector).focus(), rowOf("c1"));
+  for (const type of ["keyDown", "keyUp"]) {
+    await page.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  }
+  check("Tab from a chat link focuses its visible menu button", await ev((selector) => {
+    const button = document.querySelector(selector).parentElement.querySelector(".chat-list-more");
+    return document.activeElement === button && button.getClientRects().length > 0 && getComputedStyle(button).opacity === "1";
+  }, rowOf("c1")));
+  const nested = await ev(() => document.querySelectorAll(".chat-list a button").length);
+  const was = await hash();
+  mock.take();
+  await ev((selector) => document.querySelector(selector).parentElement.querySelector(".chat-list-more").click(), rowOf("c1"));
+  await quiet();
+  const offered = await labels();
+  calls = mock.take();
+  check(
+    "More options opens the menu of the chat and neither opens nor reads it",
+    nested === 0 && offered.includes("Hide") && (await hash()) === was && !calls.some((call) => call.line.endsWith("/read")),
+    [nested, offered, calls.map((call) => call.line)],
+  );
+  await closeAll();
+
   await ev(() => void (window.dotRow = document.querySelector('a.chat-row[href="#/chat/c1"]')));
   mock.take();
   mock.tell({ type: "presence", data: { u1: "available" } });
@@ -194,6 +220,19 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   await quiet();
   const tap = [await hash(), stayed];
   check("a tap on a row still opens the chat after a list redraw", tap.join() === "#/chat/c2,true", tap);
+  // A second click on the selected row leaves it focused, without redrawing it.
+  const at = await ev((selector) => {
+    const rect = document.querySelector(selector).getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  }, rowOf("c2"));
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await page.send("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+  }
+  await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+  check("the time returns when the mouse leaves a clicked row", await page.until((selector) => {
+    const row = document.querySelector(selector);
+    return row === document.activeElement && getComputedStyle(row.querySelector(".chat-time")).visibility === "visible";
+  }, rowOf("c2")));
   await ev(() => void (location.hash = "#/"));
   await quiet();
 
@@ -344,6 +383,29 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   back();
   await closeAll();
 
+  // Picking the same group in reverse order must join the pending request, not create a second group.
+  const group = hold();
+  const unholdGroup = mock.route("POST", "/api/chats", () => group.held);
+  mock.take();
+  for (const [first, second] of [["pat", "quinn"], ["quinn", "pat"]]) {
+    await openNewChat(first);
+    await pickPerson(second);
+    await ev(() => document.querySelector("dialog[open] .dialog-button.primary").click());
+    holding = 2;
+    await quiet();
+    if (first === "pat") await closeAll();
+  }
+  group.release({ status: 504, body: { error: "maybe sent" } });
+  holding = 0;
+  await quiet();
+  const groupPosts = sent("POST /api/chats");
+  check("the same group in reverse order is created once, in the original order", groupPosts.length === 1 && groupPosts[0].body.people.join() === "p1,p2");
+  check("only the open dialog shows the warning", await ev(() =>
+    document.querySelector("dialog[open]").textContent.includes("may have been created") && !document.querySelector(".toast:popover-open")?.textContent.includes("may have been created"),
+  ));
+  unholdGroup();
+  await closeAll();
+
   // Closed before the answer: the warning still shows, above the participants too.
   const warned = async (path, open, button, words) => {
     const answer = hold();
@@ -358,11 +420,31 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
       await click();
     }
     await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).close());
+    // Opened again for the same while it runs: it waits on the one under way.
+    holding = 1;
+    await closeAll();
+    await open();
+    await click();
+    await quiet();
+    const waits = await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).querySelector(".dialog-button.primary").disabled);
+    await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).close());
+    holding = 0;
     answer.release({ status: 504, body: { error: "maybe sent" } });
     await quiet();
     const toast = await ev(() => document.querySelector(".toast:popover-open")?.textContent);
     const posts = mock.take().filter((call) => call.line.startsWith("POST ")).length;
-    check(`closed while it runs, "${button}" still warns, and ran once`, toast?.startsWith(words) && posts === 1, [toast, posts]);
+    check(
+      `closed while it runs, "${button}" still warns for a closed dialog, and ran once when started again`,
+      toast?.startsWith(words) && !toast.includes("close this") && posts === 1 && waits === true,
+      [toast, posts, waits],
+    );
+    // Settled: the next try is a request of its own.
+    await open();
+    mock.take();
+    await click();
+    await quiet();
+    const after = mock.take().filter((call) => call.line.startsWith("POST ")).length;
+    check(`after the answer, "${button}" sends again`, after === 1, after);
     undo();
     await closeAll();
   };

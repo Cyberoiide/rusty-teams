@@ -1,14 +1,20 @@
 /* Every rule starts with a class of this feature, or of sidebar.js, which is part of it. */
 
-/* Rows of the list (views/sidebar.rs): the hover "More options", the importance glyph. */
-.chat-row {
+/* Rows of the list (views/sidebar.rs): the hover "More options" over the link of the row, the
+   importance glyph. */
+.chat-list-row {
   position: relative;
+}
+
+.chat-list-row:hover > .chat-row:not(.selected) {
+  background: var(--row-hover);
 }
 
 .chat-list-more {
   position: absolute;
   top: 6px;
-  right: 6px;
+  /* Inside the row's 6px margin, as before. */
+  right: 12px;
   width: 24px;
   height: 24px;
   display: none;
@@ -24,11 +30,18 @@
 }
 
 @media not (pointer: coarse) {
-  .chat-row:hover .chat-list-more {
+  .chat-list-more {
     display: flex;
+    opacity: 0;
+    pointer-events: none;
   }
 
-  .chat-row:hover .chat-time {
+  .chat-list-row:is(:hover, :has(> :focus-visible)) .chat-list-more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .chat-list-row:is(:hover, :has(> :focus-visible)) .chat-time {
     visibility: hidden;
   }
 }
