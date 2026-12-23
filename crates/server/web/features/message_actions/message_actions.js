@@ -99,7 +99,7 @@ async function react(message, ctx, anchor) {
     if (stopped || (error.code && error.status !== 504)) notDone(error);
     else {
       app.failed(error);
-      toast("Maybe reacted: check before trying again.");
+      toast("The reaction may or may not have changed: check before trying again.");
     }
   }
 }
@@ -192,18 +192,33 @@ async function remove(message, ctx) {
   }
 }
 
+// The marks as unread under way, by chat: `{ running, worked, before, here }`. Only when the last
+// of them is answered and none worked may the chat be read again.
+const unreadMarks = new Map();
+
 async function markUnread(message, ctx) {
+  const chatId = ctx.chatId;
   // First: the server's news of the change would have the open chat marked read again.
-  const here = app.conversation.current() === ctx.chatId;
+  const here = app.conversation.current() === chatId;
   // Unread already from an earlier mark that worked: a failure here leaves that one alone.
   const before = here && app.conversation.keepUnread();
+  let mark = unreadMarks.get(chatId);
+  if (!mark) unreadMarks.set(chatId, (mark = { running: 0, worked: false, before, here }));
+  mark.here ||= here;
+  mark.running += 1;
   try {
     await api("POST", path(ctx, message, "/unread"));
+    mark.worked = true;
     app.refreshList();
   } catch (error) {
-    if (here && !before && app.conversation.current() === ctx.chatId) app.conversation.keepUnread(false);
     notDone(error);
+  } finally {
+    mark.running -= 1;
   }
+  if (mark.running > 0) return;
+  unreadMarks.delete(chatId);
+  // Not for another chat opened meanwhile.
+  if (!mark.worked && mark.here && !mark.before && app.conversation.current() === chatId) app.conversation.keepUnread(false);
 }
 
 // Saved and pinned, asked once for the lines of one menu.

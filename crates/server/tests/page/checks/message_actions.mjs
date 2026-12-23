@@ -9,7 +9,7 @@ const OWN = "m117";
 const ANNS = "m119";
 const AT = "/api/chats/c1/messages";
 
-export default async function ({ mock, page, check, quiet, start, openChat, count }) {
+export default async function ({ mock, page, check, quiet, hold, start, openChat, count }) {
   const { messages } = mock.chats.c1;
   for (const message of messages) message.copy_text = `message ${message.id.slice(1)}`;
   Object.assign(messages[117], { receipt: { read: true, label: "Seen" } });
@@ -26,14 +26,14 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   const writes = () => mock.take().filter(({ line }) => !line.startsWith("GET ") && !line.startsWith("SOCKET"));
   const writeLines = () => writes().map(({ line }) => line);
   const row = (id) => `[...document.querySelectorAll(".msg-row")].find((row) => row.querySelector(".body")?.textContent.startsWith("message ${id.slice(1)}"))`;
-  const openMenu = async (id) => {
+  const openMenu = async (id, held = 0) => {
     await page.ev(`${row(id)}.querySelector(".message-tools button:last-child").click()`);
-    await quiet();
+    await quiet(held);
   };
   const items = () => page.ev(() => [...document.querySelectorAll(".menu .menu-item")].map((line) => line.textContent));
-  const pick = async (label) => {
+  const pick = async (label, held = 0) => {
     await page.ev((text) => [...document.querySelectorAll(".menu .menu-item")].find((line) => line.textContent === text).click(), label);
-    await quiet();
+    await quiet(held);
   };
   const press = async (selector, label) => {
     await page.ev(([to, text]) => [...document.querySelectorAll(to)].find((node) => node.textContent === text).click(), [selector, label]);
@@ -205,6 +205,20 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   mock.arrive("c1");
   await quiet();
   check("a second mark that fails keeps the first", count(mock.take(), "POST /api/chats/c1/read") === 0);
+  await openChat("c2");
+  await openChat("c1");
+  mock.take();
+  const late = hold();
+  answers[`POST ${AT}/m118/unread`] = late.held;
+  await openMenu("m118");
+  await pick("Mark as unread", 1);
+  await openMenu(ANNS, 1);
+  await pick("Mark as unread", 1);
+  late.release({ status: 502, body: { error: "teams" } });
+  mock.arrive("c1");
+  await quiet();
+  check("a first mark that fails late keeps a second that worked", count(mock.take(), "POST /api/chats/c1/read") === 0);
+  delete answers[`POST ${AT}/m118/unread`];
 
   // Typing: shown from live updates, sent only for real keys, at most every 5 seconds.
   const typing = () => page.ev(() => {
