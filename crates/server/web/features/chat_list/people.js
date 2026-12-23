@@ -154,7 +154,8 @@ export function newChat(people = []) {
     if (topic) body.topic = topic;
     const made = await sender.post("/api/chats", body);
     if (!made) return false;
-    location.hash = chatHref(made.id);
+    if (sender.note.closest("dialog[open]")) location.hash = chatHref(made.id);
+    else app.refreshList();
   }
 
   // Under "To:", above what the search found.

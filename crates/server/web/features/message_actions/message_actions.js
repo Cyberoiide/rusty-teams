@@ -204,7 +204,10 @@ async function markUnread(message, ctx) {
   const before = here && app.conversation.keepUnread();
   let mark = unreadMarks.get(chatId);
   if (!mark) unreadMarks.set(chatId, (mark = { running: 0, worked: false, before, here }));
-  mark.here ||= here;
+  if (here && !mark.here) {
+    mark.before = before;
+    mark.here = true;
+  }
   mark.running += 1;
   try {
     await api("POST", path(ctx, message, "/unread"));

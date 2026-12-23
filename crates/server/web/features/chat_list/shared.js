@@ -65,7 +65,9 @@ export function postOnce(unsure, later) {
     note,
     busy: false,
     async post(path, body) {
-      const key = JSON.stringify([path, body]);
+      // The same group can be picked in another order. Keep the original order in the request.
+      const people = body.people?.map((person) => person.id ?? person).sort();
+      const key = JSON.stringify([path, people ? { ...body, people } : body]);
       let run = running.get(key);
       if (run) id = run.id;
       else {

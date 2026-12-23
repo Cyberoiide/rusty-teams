@@ -30,11 +30,11 @@
 }
 
 @media not (pointer: coarse) {
-  .chat-list-row:hover .chat-list-more {
+  .chat-list-row:is(:hover, :focus-within) .chat-list-more {
     display: flex;
   }
 
-  .chat-list-row:hover .chat-time {
+  .chat-list-row:is(:hover, :focus-within) .chat-time {
     visibility: hidden;
   }
 }

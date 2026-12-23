@@ -162,6 +162,13 @@ export default async function ({ mock, page, check, quiet: settle, hold, start, 
   check("the rail counts unread chats that are not muted", (await ev(() => document.querySelector(".rail .rail-badge")?.textContent)) === "4");
 
   // "More options" is beside the link of its row, not in it: it opens the menu, not the chat.
+  check("a focused chat link offers the keyboard its menu button", await ev((selector) => {
+    const link = document.querySelector(selector);
+    link.focus();
+    const button = link.parentElement.querySelector(".chat-list-more");
+    button.focus();
+    return document.activeElement === button;
+  }, rowOf("c1")));
   const nested = await ev(() => document.querySelectorAll(".chat-list a button").length);
   const was = await hash();
   mock.take();
@@ -360,6 +367,29 @@ export default async function ({ mock, page, check, quiet: settle, hold, start, 
   await quiet();
   check("a failure does", await pressable());
   back();
+  await closeAll();
+
+  // Picking the same group in reverse order must join the pending request, not create a second group.
+  const group = hold();
+  const unholdGroup = mock.route("POST", "/api/chats", () => group.held);
+  mock.take();
+  for (const [first, second] of [["pat", "quinn"], ["quinn", "pat"]]) {
+    await openNewChat(first);
+    await pickPerson(second);
+    await ev(() => document.querySelector("dialog[open] .dialog-button.primary").click());
+    holding = 2;
+    await quiet();
+    if (first === "pat") await closeAll();
+  }
+  group.release({ status: 504, body: { error: "maybe sent" } });
+  holding = 0;
+  await quiet();
+  const groupPosts = sent("POST /api/chats");
+  check("the same group in reverse order is created once, in the original order", groupPosts.length === 1 && groupPosts[0].body.people.join() === "p1,p2");
+  check("only the open dialog shows the warning", await ev(() =>
+    document.querySelector("dialog[open]").textContent.includes("may have been created") && !document.querySelector(".toast:popover-open")?.textContent.includes("may have been created"),
+  ));
+  unholdGroup();
   await closeAll();
 
   // Closed before the answer: the warning still shows, above the participants too.
