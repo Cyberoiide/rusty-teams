@@ -39,6 +39,7 @@ async fn codes_of_the_pack_become_the_markup_teams_lite_reads() {
     add_art(&state, "party_parrot", &png(64, 64, 100));
     insert_alias(&state.db(), "pp", "party_parrot", "upload", 1).unwrap();
     let html = r#"<p title=":party_parrot:">é:party_parrot::pp: <b>:nope:</b> &amp; <a href="https://x.invalid/:pp:">:pp:</a></p><pre>:pp:</pre><blockquote><p><code>x</code>:pp:</p></blockquote><!-- :pp: --><code>:pp:</code>"#;
+    assert_eq!(has_codes(&state, html), Ok(true));
     let (out, ids) = outgoing_html(&state, CHAT, html.to_owned()).await.unwrap();
     assert_eq!(ids, ["0-ams"]);
     assert_eq!(
@@ -54,6 +55,8 @@ async fn codes_of_the_pack_become_the_markup_teams_lite_reads() {
     );
     // Nothing of the pack: the HTML is left alone, no Teams needed.
     let plain = "<p>é :nope: 10:30 :: :Party:</p><b>ü</b>".to_owned();
+    assert_eq!(has_codes(&state, &plain), Ok(false));
+    assert_eq!(has_codes(&state, "<code>:pp:</code>"), Ok(false));
     let (out, ids) = outgoing_html(&state_on(state.store.clone()), CHAT, plain.clone())
         .await
         .unwrap();

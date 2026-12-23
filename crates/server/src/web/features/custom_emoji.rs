@@ -207,6 +207,18 @@ pub async fn outgoing_html(
     with_art(&*teams, conversation, &html, &found).await
 }
 
+/// Whether `outgoing_html` would put a picture into `html`: for a write that cannot carry one, and
+/// must not post a bare `:name:` in its place.
+pub fn has_codes(state: &WebState, html: &str) -> std::result::Result<bool, Failure> {
+    match art_in(state, html) {
+        Ok(found) => Ok(!found.is_empty()),
+        Err(problem) => {
+            log::error!("web custom emoji: {problem}");
+            Err(Failure::Teams)
+        }
+    }
+}
+
 /// Each `:name:` of the text of `html` the pack holds, by the name typed, in order.
 fn art_in(state: &WebState, html: &str) -> rusqlite::Result<Vec<(String, PackArt)>> {
     let mut typed: Vec<String> = Vec::new();
