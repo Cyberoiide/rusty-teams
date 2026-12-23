@@ -1,1 +1,685 @@
-/* Every rule starts with a class of this feature. */
+/* Every rule starts with a class of this feature. Sizes from the desktop: attachment_tray.rs (chips
+   220 x 52, pictures 120 high, radius 10), fun_picker.rs (360 x 380, GIFs in 3 columns, stickers
+   in 4, gap 6), slash.rs (list 380 wide, rows 32), format_toolbar.rs (buttons 32, icons 18),
+   composer/table.rs (7 x 5 squares of 16, gap 3). */
+
+/* The lists over the box hang from it. */
+.composer-box {
+  position: relative;
+}
+
+.composer-dropping .composer-box {
+  border-color: var(--accent);
+  background: var(--drop-background);
+}
+
+/* Chips: files, pictures, GIFs and stickers waiting for the send. */
+.composer-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 8px 0;
+}
+
+.composer-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 10px;
+  background: var(--popup);
+  border: 1px solid var(--border);
+}
+
+.composer-chip-file {
+  width: 220px;
+  height: 52px;
+  padding: 0 6px 0 10px;
+}
+
+.composer-chip-badge {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--accent-text);
+}
+
+.composer-chip-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.composer-chip-name,
+.composer-chip-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-chip-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.composer-chip-detail {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.composer-chip.composer-chip-failed {
+  border-color: var(--red-soft);
+}
+
+.composer-chip.composer-chip-failed .composer-chip-detail,
+.composer-chip.composer-chip-failed .composer-chip-status {
+  color: var(--red-soft);
+}
+
+.composer-chip-picture {
+  height: 120px;
+  overflow: hidden;
+}
+
+.composer-chip-thumb {
+  height: 100%;
+  max-width: 240px;
+  min-width: 60px;
+  object-fit: cover;
+}
+
+.composer-chip-picture.composer-chip-uploading .composer-chip-thumb {
+  opacity: 0.5;
+}
+
+.composer-chip-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  background: var(--popup);
+}
+
+.composer-chip-tools {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 4px;
+}
+
+.composer-chip-remove,
+.composer-chip-retry {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--text-soft);
+}
+
+.composer-chip-tools .composer-chip-remove,
+.composer-chip-tools .composer-chip-retry {
+  background: var(--popup);
+}
+
+.composer-chip-remove:hover,
+.composer-chip-retry:hover {
+  background: var(--popup-hover);
+}
+
+.composer-chip-remove:disabled {
+  opacity: 0.4;
+}
+
+/* @mentions and slash commands, over the box. */
+.composer-suggest {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 5;
+  width: min(380px, 100%);
+  max-height: calc(8 * 32px + 8px);
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--popup);
+  box-shadow: 0 0 2px #0000003d, 0 8px 16px #00000047;
+}
+
+.composer-suggest-header {
+  height: 28px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.composer-suggest-row {
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.composer-suggest-row:hover,
+.composer-suggest-row.composer-on {
+  background: var(--popup-hover);
+}
+
+.composer-suggest-label {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.composer-slash .composer-suggest-label {
+  width: 128px;
+}
+
+.composer-suggest-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-suggest-empty {
+  padding: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Formatting row. */
+.composer-format-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 6px 6px 0;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+}
+
+.composer-format-button {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  color: var(--text-soft);
+}
+
+.composer-format-button:hover {
+  background: var(--popup-hover);
+}
+
+.composer-format-letter {
+  font-size: 15px;
+}
+
+.composer-format-bold .composer-format-letter {
+  font-weight: 700;
+}
+
+.composer-format-italic .composer-format-letter {
+  font-style: italic;
+}
+
+.composer-format-strike .composer-format-letter {
+  text-decoration: line-through;
+}
+
+.composer-format-on {
+  color: var(--accent-soft);
+  background: var(--popup-hover);
+}
+
+.composer-table-picker {
+  padding: 10px;
+}
+
+.composer-table-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 16px);
+  gap: 3px;
+}
+
+.composer-table-cell {
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+}
+
+.composer-table-cell.composer-on {
+  border-color: var(--accent);
+  background: var(--drop-background);
+}
+
+.composer-table-label {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-link {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Inputs of the dialogs and the picker. */
+.composer-link-text,
+.composer-link-url,
+.composer-fun-search,
+.composer-schedule-date,
+.composer-schedule-time,
+.composer-rewrite-prompt {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+}
+
+.composer-link-text:focus,
+.composer-link-url:focus,
+.composer-fun-search:focus,
+.composer-schedule-date:focus,
+.composer-schedule-time:focus,
+.composer-rewrite-prompt:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.composer-rewrite-prompt {
+  resize: vertical;
+}
+
+.composer-link-problem,
+.composer-schedule-problem {
+  margin: 0;
+  font-size: 12px;
+  color: var(--red-soft);
+}
+
+/* Fun picker. */
+.composer-fun {
+  width: 360px;
+  height: 380px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+}
+
+.composer-fun-tabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.composer-fun-tab {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.composer-fun-tab:hover {
+  background: var(--popup-hover);
+}
+
+.composer-fun-tab.composer-on {
+  color: var(--foreground);
+  font-weight: 600;
+  background: var(--popup-hover);
+}
+
+.composer-fun-body,
+.composer-fun-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.composer-fun-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-fun-note:empty {
+  display: none;
+}
+
+.composer-fun-gifs {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  columns: 3;
+  column-gap: 6px;
+}
+
+.composer-fun-gif {
+  width: 100%;
+  margin-bottom: 6px;
+  display: block;
+  break-inside: avoid;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+
+.composer-fun-stickers {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  align-content: start;
+}
+
+.composer-fun-sticker {
+  aspect-ratio: 1;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.composer-fun-gif:hover,
+.composer-fun-sticker:hover {
+  outline: 2px solid var(--accent);
+}
+
+.composer-fun-image {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.composer-fun-sticker .composer-fun-image {
+  object-fit: contain;
+}
+
+.composer-fun-categories {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.composer-fun-category {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  font-size: 12px;
+  color: var(--text-soft);
+  background: var(--surface-raised);
+}
+
+.composer-fun-category.composer-on {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+.composer-fun-footer {
+  flex: none;
+  font-size: 11px;
+  text-align: right;
+  color: var(--text-faint);
+}
+
+/* Scheduled send. */
+.composer-schedule {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.composer-schedule-presets {
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-schedule-preset {
+  min-height: 36px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  text-align: left;
+}
+
+.composer-schedule-preset:hover {
+  background: var(--popup-hover);
+}
+
+.composer-schedule-preset-time {
+  color: var(--text-muted);
+}
+
+.composer-schedule-fields {
+  display: flex;
+  gap: 8px;
+}
+
+.composer-schedule-words {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.composer-scheduled-line {
+  flex: none;
+  align-self: center;
+  width: 100%;
+  max-width: 1060px;
+  min-height: 28px;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-scheduled-line:hover {
+  color: var(--foreground);
+}
+
+.composer-scheduled-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.composer-scheduled-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.composer-scheduled-time {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-scheduled-text {
+  margin: 4px 0 8px;
+  font-size: 13.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.composer-scheduled-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.composer-scheduled-edit,
+.composer-scheduled-delete {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  background: var(--popup-hover);
+}
+
+.composer-scheduled-delete {
+  color: var(--red-soft);
+}
+
+/* Copilot. */
+.composer-rewrite-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.composer-rewrite-note {
+  margin: 12px 0 0;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+
+.composer-menu-heading {
+  padding: 6px 10px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+/* Keyboard shortcuts. */
+.composer-shortcuts {
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-shortcut {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.composer-shortcut-keys {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 12px;
+  background: var(--surface-raised);
+}
+
+/* iOS zooms into a text field under 16 px. */
+@media (pointer: coarse), (max-width: 699px) {
+  .composer-link-text,
+  .composer-link-url,
+  .composer-fun-search,
+  .composer-schedule-date,
+  .composer-schedule-time,
+  .composer-rewrite-prompt {
+    min-height: 40px;
+    font-size: 16px;
+  }
+}
+
+/* Phone: the row keeps the text, "+" and send. Tap targets of 40 and more. */
+@media (max-width: 699px) {
+  .composer-folds .composer-button:not([data-button="plus"]) {
+    display: none;
+  }
+
+  .composer-format-button,
+  .composer-chip-remove,
+  .composer-chip-retry {
+    width: 40px;
+    height: 40px;
+  }
+
+  .composer-chip-file {
+    width: calc(50% - 4px);
+    min-width: 160px;
+  }
+
+  .composer-chip-picture {
+    height: 88px;
+  }
+
+  .composer-suggest {
+    width: 100%;
+  }
+
+  .composer-suggest-row,
+  .composer-schedule-preset {
+    min-height: 44px;
+  }
+
+  .composer-fun {
+    width: 100%;
+    height: 60vh;
+  }
+
+  .composer-fun-tab,
+  .composer-fun-category,
+  .composer-scheduled-edit,
+  .composer-scheduled-delete,
+  .composer-scheduled-line {
+    min-height: 40px;
+  }
+
+  .composer-scheduled-line {
+    padding: 0 12px;
+  }
+
+  .composer-table-grid {
+    grid-template-columns: repeat(7, 36px);
+    gap: 4px;
+  }
+
+  .composer-table-cell {
+    width: 36px;
+    height: 36px;
+  }
+}

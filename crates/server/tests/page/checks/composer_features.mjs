@@ -1,0 +1,293 @@
+// The composer feature (web/features/composer): attachments, mentions, GIFs, formatting, scheduled
+// send, slash commands, Copilot rewrite and the phone's "+" menu.
+
+const SEND = "POST /api/chats/c1/messages";
+const UPLOADS = "/api/chats/c1/uploads";
+const GIF = {
+  url: "https://media0.giphy.com/media/demo1/giphy.gif",
+  preview: "https://media0.giphy.com/media/demo1/200w.gif",
+  title: "Demo wave",
+  width: 200,
+  height: 150,
+  preview_width: 200,
+  preview_height: 150,
+};
+const TILE = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>';
+
+// Calls every file's page makes once a chat is open.
+export function routes(mock) {
+  mock.route("GET", /^\/api\/chats\/([^/]+)\/scheduled$/, () => ({ body: [] }));
+}
+
+export default async function ({ mock, page, check, quiet, start, openChat }) {
+  const type = (typed) =>
+    page.ev((value) => {
+      const input = document.querySelector(".composer-input");
+      input.focus();
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, typed);
+  const key = (init) =>
+    page.ev((given) => {
+      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...given });
+      document.querySelector(".composer-input").dispatchEvent(event);
+    }, init);
+  const enter = () => key({ key: "Enter" });
+  const box = () => page.ev(() => document.querySelector(".composer-input").value);
+  const click = (selector) => page.ev((to) => document.querySelector(to).click(), selector);
+  const clickText = (selector, text) =>
+    page.ev(([to, words]) => [...document.querySelectorAll(to)].find((node) => node.textContent.includes(words)).click(), [selector, text]);
+  const seen = (selector) =>
+    page.ev((to) => [...document.querySelectorAll(to)].some((node) => node.getClientRects().length > 0), selector);
+  const chips = () => page.ev(() => document.querySelectorAll(".composer-chip").length);
+  const calls = (line) => mock.take().filter((call) => call.line.startsWith(line));
+  const sends = (taken) => taken.filter((call) => call.line === SEND);
+  const files = (name, content, mime) =>
+    page.ev(([fileName, body, kind]) => {
+      window.composerFiles = new DataTransfer();
+      composerFiles.items.add(new File([body], fileName, { type: kind }));
+    }, [name, content, mime]);
+  const paste = async (name, content, mime) => {
+    await files(name, content, mime);
+    await page.ev(() => {
+      const event = new ClipboardEvent("paste", { clipboardData: composerFiles, bubbles: true, cancelable: true });
+      document.querySelector(".composer-input").dispatchEvent(event);
+    });
+  };
+
+  let uploaded = 0;
+  let uploadAnswer = () => ({ status: 201, body: { id: `up${++uploaded}` } });
+  mock.route("POST", UPLOADS, (call) => uploadAnswer(call));
+  mock.route("DELETE", /^\/api\/chats\/c1\/uploads\/([^/]+)$/, () => ({ status: 204 }));
+
+  await start();
+  await openChat("c1");
+  mock.take();
+
+  // Attachments.
+  await paste("notes.txt", "hello file", "text/plain");
+  await quiet();
+  let taken = mock.take();
+  const upload = taken.find((call) => call.line === `POST ${UPLOADS}`);
+  check("a pasted file makes a chip and sends nothing", (await chips()) === 1 && sends(taken).length === 0, taken.map((call) => call.line));
+  const body = upload?.body || {};
+  const base64 = Buffer.from("hello file").toString("base64");
+  check(
+    "the chip uploads as base64 JSON",
+    body.kind === "file" && body.name === "notes.txt" && body.data === base64 && /^[0-9a-f]{32}$/.test(body.id),
+    body,
+  );
+  await enter();
+  await quiet();
+  const onlyChip = sends(mock.take())[0]?.body || {};
+  check(
+    "send with only a chip names the upload, with no text",
+    onlyChip.text === "" && JSON.stringify(onlyChip.uploads) === '["up1"]' && (await chips()) === 0,
+    onlyChip,
+  );
+
+  await paste("photo.png", "not really a png", "image/png");
+  await quiet();
+  const picture = await page.ev(() => document.querySelector(".composer-chip-thumb")?.src || "");
+  taken = mock.take();
+  check("a picture uploads as a picture with a thumbnail", picture.startsWith("blob:") && taken.at(-1)?.body?.kind === "picture", picture);
+  await click(".composer-chip-remove");
+  await quiet();
+  taken = mock.take();
+  check("the remove cross forgets the upload", (await chips()) === 0 && taken.some((call) => call.line === `DELETE ${UPLOADS}/up2`), taken.map((call) => call.line));
+
+  uploadAnswer = () => ({ status: 502, body: { error: "not sent" } });
+  await paste("plan.txt", "plan", "text/plain");
+  await quiet();
+  await type("with a file");
+  await enter();
+  await quiet();
+  check("a failed upload holds the send back", sends(mock.take()).length === 0 && (await seen(".composer-chip-failed .composer-chip-retry")));
+  uploadAnswer = () => ({ status: 201, body: { id: `up${++uploaded}` } });
+  await click(".composer-chip-retry");
+  await quiet();
+  mock.take();
+  let undo = mock.route("POST", "/api/chats/c1/messages", () => ({ status: 502, body: { error: "not sent" } }));
+  await enter();
+  await quiet();
+  undo();
+  taken = mock.take();
+  const problem = await page.ev(() => document.querySelector(".composer-problem").textContent);
+  check(
+    "a not-sent answer removes the chips and says so",
+    (await chips()) === 0 && (await box()) === "with a file" && problem === "Not sent. Try again." && (await seen(".toast")),
+    [problem, taken.map((call) => call.line)],
+  );
+  await type("");
+
+  await files("dropped.txt", "dropped", "text/plain");
+  await page.ev(() => {
+    const event = new DragEvent("drop", { dataTransfer: composerFiles, bubbles: true, cancelable: true });
+    document.querySelector(".timeline").dispatchEvent(event);
+    window.dropKept = event.defaultPrevented;
+  });
+  await quiet();
+  check("a file dropped on the messages makes a chip", (await chips()) === 1 && (await page.ev(() => dropKept)) && sends(mock.take()).length === 0);
+  await click(".composer-chip-remove");
+  await quiet();
+  mock.take();
+
+  // Mentions.
+  let asked = [];
+  mock.route("GET", "/api/chats/c1/mentions", ({ url }) => {
+    asked.push(url.searchParams.get("q"));
+    return { body: [{ kind: "user", id: "u9", name: "Zoe Example", detail: "Designer" }] };
+  });
+  await type("hi @zo");
+  await page.until(() => document.querySelector(".composer-mentions .composer-suggest-row") !== null);
+  await enter();
+  await quiet();
+  check("Enter in the mention list picks and does not send", (await box()) === "hi @Zoe Example " && sends(mock.take()).length === 0 && asked.at(-1) === "zo", [await box(), asked]);
+  await enter();
+  await quiet();
+  const mentioned = sends(mock.take())[0]?.body || {};
+  check(
+    "a picked mention goes out",
+    JSON.stringify(mentioned.mentions) === JSON.stringify([{ kind: "user", id: "u9", text: "Zoe Example" }]),
+    mentioned,
+  );
+  await type("mail me@example.com");
+  await enter();
+  await quiet();
+  check("an @ inside a word is no mention", sends(mock.take())[0]?.body.mentions === undefined);
+
+  // GIFs.
+  mock.route("GET", "/api/gifs", ({ url }) => {
+    asked.push(`gif:${url.searchParams.get("q")}`);
+    return { body: [GIF] };
+  });
+  mock.route("GET", "/api/fun-image", () => ({ headers: { "content-type": "image/svg+xml" }, body: TILE }));
+  await click('.composer-button[data-button="fun"]');
+  await page.until(() => document.querySelector(".composer-fun-gif") !== null);
+  await click(".composer-fun-gif");
+  await quiet();
+  check("a GIF becomes a chip and sends nothing", (await chips()) === 1 && sends(mock.take()).length === 0 && !(await seen(".composer-fun")));
+  await enter();
+  await quiet();
+  const gif = sends(mock.take())[0]?.body || {};
+  check("the send carries the GIF", gif.objects?.[0]?.kind === "gif" && gif.objects[0].url === GIF.url && gif.text === "", gif);
+
+  // Formatting.
+  await click('.composer-button[data-button="format"]');
+  check("the toggle shows the formatting row", await seen(".composer-format-row"));
+  await type("make bold");
+  await page.ev(() => document.querySelector(".composer-input").setSelectionRange(5, 9));
+  await click(".composer-format-bold");
+  check("Bold wraps the selection", (await box()) === "make **bold**", await box());
+  await type("");
+  await click(".composer-format-table");
+  await click('.composer-table-cell[data-columns="3"][data-rows="2"]');
+  const table = "|   |   |   |\n| --- | --- | --- |\n|   |   |   |";
+  check("the table picker writes a Markdown table", (await box()) === table, await box());
+  await type("");
+
+  // Scheduled send.
+  await page.send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Kolkata" });
+  const zones = [await page.ev(async () => (await import("/features/composer/schedule.js")).localRfc3339(new Date(2026, 11, 24, 9, 0)))];
+  await page.send("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
+  zones.push(await page.ev(async () => (await import("/features/composer/schedule.js")).localRfc3339(new Date(2026, 6, 4, 18, 30, 5))));
+  await page.send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Kolkata" });
+  check("the local time goes out with its offset", zones.join() === "2026-12-24T09:00:00+05:30,2026-07-04T18:30:05-04:00", zones);
+
+  const scheduled = [];
+  mock.route("GET", "/api/chats/c1/scheduled", () => ({ body: scheduled }));
+  mock.route("POST", "/api/chats/c1/scheduled", ({ body }) => {
+    scheduled.push({ id: "s1", at: body.at, text: body.text });
+    return { status: 201, body: { id: "s1" } };
+  });
+  mock.route("DELETE", "/api/chats/c1/scheduled/s1", () => {
+    scheduled.splice(0);
+    return { status: 204 };
+  });
+  const rightClick = () =>
+    page.ev(() => document.querySelector(".composer-send").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  await rightClick();
+  const blocked = await page.ev(() => [document.querySelector(".dialog-button.primary").disabled, document.querySelector(".composer-schedule-problem").textContent]);
+  check("an empty box cannot be scheduled, and the dialog says why", blocked.join() === "true,Nothing to schedule yet", blocked);
+  await click(".dialog-close");
+  await type("see you tomorrow");
+  await rightClick();
+  const wanted = await page.ev(() => {
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const day = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, "0")}-${String(tomorrow.getDate()).padStart(2, "0")}`;
+    for (const [selector, value] of [[".composer-schedule-date", day], [".composer-schedule-time", "10:00"]]) {
+      const input = document.querySelector(selector);
+      input.value = value;
+      input.dispatchEvent(new Event("input"));
+    }
+    return `${day}T10:00:00+05:30`;
+  });
+  const words = await page.ev(() => document.querySelector(".composer-schedule-words").textContent);
+  mock.take();
+  await click(".dialog-button.primary");
+  await quiet();
+  const posted = mock.take().find((call) => call.line === "POST /api/chats/c1/scheduled")?.body || {};
+  check(
+    "the dialog says the time in words and posts it with the offset",
+    words.startsWith("Scheduled ") && /10:00/.test(words) && posted.at === wanted && posted.text === "see you tomorrow" && (await box()) === "",
+    [words, posted],
+  );
+  const line = await page.ev(() => document.querySelector(".composer-scheduled-line:not([hidden])")?.textContent);
+  check("the line counts the scheduled messages", line === "1 scheduled message", line);
+  await click(".composer-scheduled-line");
+  await click(".composer-scheduled-delete");
+  await click(".dialog-button.danger");
+  await quiet();
+  check("deleting one asks first, then deletes it", mock.take().some((call) => call.line === "DELETE /api/chats/c1/scheduled/s1") && !(await seen(".composer-scheduled-line")));
+  await page.ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
+
+  // Slash commands.
+  await type("/short");
+  check("a slash at the start lists the commands", (await seen(".composer-slash")) && (await page.ev(() => document.querySelector(".composer-slash .composer-suggest-label").textContent)) === "/shortcuts");
+  await enter();
+  await quiet();
+  check("Enter in the list runs the command and sends nothing", (await seen(".composer-shortcuts, .dialog .dialog-text")) && (await box()) === "" && sends(mock.take()).length === 0);
+  await page.ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
+  await type("/giphy cats");
+  await enter();
+  await quiet();
+  const search = await page.ev(() => document.querySelector(".composer-fun-search")?.value);
+  check("/giphy searches GIFs", search === "cats" && asked.at(-1) === "gif:cats" && sends(mock.take()).length === 0, [search, asked]);
+  await page.ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
+
+  // Copilot.
+  let rewrite = () => ({ body: { text: "Better words." } });
+  mock.route("POST", "/api/chats/c1/rewrite", (call) => rewrite(call));
+  const propose = async () => {
+    await click('.composer-button[data-button="rewrite"]');
+    await clickText(".menu-item", "Rewrite");
+    await page.until(() => document.querySelector(".dialog-button.primary")?.disabled === false);
+  };
+  await type("bad words");
+  await propose();
+  await clickText(".dialog-button", "Cancel");
+  check("Cancel keeps the text", (await box()) === "bad words");
+  await propose();
+  const action = mock.take().find((call) => call.line === "POST /api/chats/c1/rewrite")?.body;
+  await click(".dialog-button.primary");
+  check("Replace puts the proposal in the box", (await box()) === "Better words." && action?.action === "rewrite", [await box(), action]);
+
+  // The phone.
+  await page.size(390, 844, true);
+  const row = await page.ev(() =>
+    [...document.querySelectorAll(".composer-row .composer-button")].filter((node) => node.getClientRects().length > 0).map((node) => node.dataset.button),
+  );
+  await click('.composer-button[data-button="plus"]');
+  const items = await page.ev(() => [...document.querySelectorAll(".menu-item")].map((node) => node.textContent));
+  const wantedItems = ["Show Formatting options (Ctrl+Shift+X)", "Emoji, GIFs and Stickers", "Attach file", "Write with Copilot", "Schedule message"];
+  check("on a phone the row has + only, and + has the rest", row.join() === "plus" && wantedItems.every((item) => items.includes(item)), [row, items]);
+  await page.ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
+  await page.size(1440, 900);
+
+  rewrite = () => ({ status: 403, body: { error: "copilot off" } });
+  await click('.composer-button[data-button="rewrite"]');
+  await clickText(".menu-item", "Rewrite");
+  await quiet();
+  check("no Copilot licence hides the button", !(await seen('.composer-button[data-button="rewrite"]')) && (await seen(".toast")));
+}
