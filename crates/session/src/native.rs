@@ -56,6 +56,9 @@ pub(crate) struct NativeHttp {
     /// it share the failure instead of each running a full lookup in turn.
     failed: Mutex<HashMap<TokenKey, (Instant, bool)>>,
     max_bytes: u64,
+    /// Answers the next requests instead of the network.
+    #[cfg(test)]
+    pub(crate) scripted: Mutex<std::collections::VecDeque<ApiResponse>>,
 }
 
 impl NativeHttp {
@@ -75,6 +78,8 @@ impl NativeHttp {
             lookups: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             max_bytes,
+            #[cfg(test)]
+            scripted: Mutex::default(),
         })
     }
 
@@ -226,7 +231,11 @@ impl NativeHttp {
             }
             answers.extend(join_all(pending).await);
         }
-        if answers.iter().any(|answer| answer.status == 401) {
+        let token_refused = requests
+            .iter()
+            .zip(&answers)
+            .any(|(request, answer)| answer.status == 401 && !request.public_only);
+        if token_refused {
             self.forget(scope);
         }
         Some(answers)
@@ -271,6 +280,10 @@ impl NativeHttp {
     }
 
     async fn execute(&self, request: &Request, credential: Option<&(App, String)>) -> ApiResponse {
+        #[cfg(test)]
+        if let Some(answer) = self.scripted.lock().unwrap().pop_front() {
+            return answer;
+        }
         match self.exchange(request, credential).await {
             Ok(response) => response,
             Err(error) => ApiResponse {

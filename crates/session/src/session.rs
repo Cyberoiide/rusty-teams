@@ -270,8 +270,13 @@ impl Session {
                 trace.finish(&statuses, path == Path::Page);
                 trace.set_phase(Phase::RetryWait);
             }
-            let unauthorized_first_try =
-                attempt == 0 && answers.iter().any(|answer| answer.status == 401);
+            // The host of a `public_only` request is anyone's: its answer reloads, waits and
+            // retries nothing.
+            let unauthorized_first_try = attempt == 0
+                && pending
+                    .iter()
+                    .zip(&answers)
+                    .any(|(&index, answer)| answer.status == 401 && !requests[index].public_only);
             if unauthorized_first_try {
                 // A CAE-revoked token stays unexpired in the app cache, so only a refresh-token grant replaces it.
                 forced.arm();
@@ -288,6 +293,10 @@ impl Session {
             let mut retry = Vec::new();
             let mut throttled_any = false;
             for (&index, answer) in pending.iter().zip(answers) {
+                if requests[index].public_only {
+                    results[index] = Some(answer);
+                    continue;
+                }
                 throttled_any |= answer.status == 429;
                 let throttled = answer.status == 429 || (attempt == 0 && answer.status == 401);
                 results[index] = Some(answer);
@@ -375,10 +384,13 @@ impl Session {
         scope: &Scope,
     ) -> Result<(Vec<ApiResponse>, Path)> {
         let results = self.find_token_and_run(requests, scope).await?;
-        self.no_token_until
-            .lock()
-            .unwrap()
-            .remove(&scope.to_string());
+        // An anonymous answer says nothing about the token.
+        if requests.iter().any(|request| !request.anonymous) {
+            self.no_token_until
+                .lock()
+                .unwrap()
+                .remove(&scope.to_string());
+        }
         Ok(results)
     }
 
@@ -1154,6 +1166,102 @@ mod tests {
         let expressions = tab.expressions();
         assert!(forced_in(&expressions[1]));
         assert!(!forced_in(&expressions[2]));
+    }
+
+    fn answer(status: u16, retry_after: Option<&str>) -> ApiResponse {
+        ApiResponse {
+            status,
+            body: Value::Null,
+            retry_after: retry_after.map(str::to_owned),
+        }
+    }
+
+    /// What the next native requests of `session` are answered, in order.
+    fn script(session: &Session, answers: Vec<ApiResponse>) {
+        let native = session.native.as_ref().unwrap();
+        *native.scripted.lock().unwrap() = answers.into();
+    }
+
+    fn unused_answers(session: &Session) -> usize {
+        let native = session.native.as_ref().unwrap();
+        native.scripted.lock().unwrap().len()
+    }
+
+    fn picture() -> Request {
+        Request {
+            public_only: true,
+            ..Request::anonymous_binary_get("https://evil.example/a.png", Vec::new())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_public_only_401_or_429_is_answered_as_it_is() {
+        let token = token_expiring_in(3600);
+        let tab = ScriptedTab::answering(vec![json!(token)]);
+        let session = native_session(tab.clone()).await;
+        let scope = Scope::graph("User.ReadBasic.All");
+        session
+            .access_token(App::Teams, &scope, false)
+            .await
+            .unwrap();
+        for (status, retry_after) in [(401, None), (429, Some("30"))] {
+            script(
+                &session,
+                vec![answer(status, retry_after), answer(200, None)],
+            );
+            let (trace, lines) = crate::trace::collecting("GET picture");
+            let started = Instant::now();
+            let answers = session
+                .batch_traced(&[picture()], &scope, &trace)
+                .await
+                .unwrap();
+            assert_eq!(answers[0].status, status);
+            assert_eq!(unused_answers(&session), 1, "one request");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            // A reload or a wait would be a line of its own.
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+        }
+        assert_eq!(session.force_refresh.load(Ordering::SeqCst), 0);
+        let held = session
+            .access_token(App::Teams, &scope, false)
+            .await
+            .unwrap();
+        assert_eq!(held, token);
+        assert_eq!(tab.expressions().len(), 1, "the token is still held");
+    }
+
+    /// A file transfer is anonymous too, but its host is Microsoft's.
+    #[tokio::test(start_paused = true)]
+    async fn an_anonymous_transfer_still_retries_a_401() {
+        let session = native_session(ScriptedTab::answering(Vec::new())).await;
+        script(&session, vec![answer(401, None), answer(200, None)]);
+        let request = Request::anonymous_binary_get("https://files.example/a", Vec::new());
+        let started = Instant::now();
+        let answers = session.batch(&[request], &Scope::graph("x")).await.unwrap();
+        assert_eq!(answers[0].status, 200);
+        assert!(started.elapsed() >= session.config.unauthorized_reload_wait);
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_to_a_tokened_request_ends_the_cooldown() {
+        let tab = ScriptedTab::answering(vec![json!(token_expiring_in(3600))]);
+        let session = native_session(tab).await;
+        let scope = Scope::graph("User.Read");
+        let cooling = || {
+            let until = session.no_token_until.lock().unwrap();
+            until.contains_key(&scope.to_string())
+        };
+        session.no_token_until.lock().unwrap().insert(
+            scope.to_string(),
+            Instant::now() + session.config.token_cooldown,
+        );
+        script(&session, vec![answer(200, None), answer(200, None)]);
+        session.batch(&[picture()], &scope).await.unwrap();
+        assert!(cooling());
+        let me = Request::get("https://graph.microsoft.com/v1.0/me");
+        session.batch(&[me], &scope).await.unwrap();
+        assert!(!cooling());
     }
 
     #[tokio::test(start_paused = true)]
