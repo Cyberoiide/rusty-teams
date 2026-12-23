@@ -88,8 +88,9 @@ function sharedFiles(data) {
   const files = (data.files || []).slice(0, FILES_SHOWN);
   if (files.length === 0) return null;
   const all = seeAll("See all shared files", () => {
-    leaveOnPhone();
+    // The tab first: closing the phone panel reads the chat only when it shows.
     app.conversation.showTab("chat-side-shared");
+    leaveOnPhone();
   });
   return section("Shared", ...files.map((file) => el("div", "chat-side-item", fileCard(file))), all);
 }
@@ -151,7 +152,7 @@ export function openDetails(chat, mark) {
   });
   loadPins();
   loadInto(sharedPart, {
-    load: () => api("GET", chatPath(chat.id, "/shared?limit=3")),
+    load: () => api("GET", chatPath(chat.id, "/shared?kind=files&limit=3")),
     draw: (data) => sharedFiles(data || {}),
     failed: "Could not load the shared files.",
     alive: () => alive,

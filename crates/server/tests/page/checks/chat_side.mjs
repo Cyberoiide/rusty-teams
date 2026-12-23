@@ -251,6 +251,23 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   calls = mock.take().filter(({ line }) => line === "POST /api/chats/c1/copilot");
   const unclear = await textOf(".chat-side-copilot-problem");
   check("a 502 without our code is unclear, not failed", calls.length === 1 && unclear === "Copilot could not answer:No answer from the server. Try again.", [calls, unclear]);
+  const enterInBox = (more) =>
+    page.ev((extra) => {
+      const input = document.querySelector(".chat-side-copilot-input");
+      input.value = "Not yet";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...extra }));
+    }, more);
+  mock.take();
+  await enterInBox({ isComposing: true });
+  await enterInBox({ keyCode: 229 });
+  await quiet();
+  check("the Enter of an IME asks Copilot nothing", count(mock.take(), "POST /api/chats/c1/copilot") === 0);
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  const coarse = await page.ev(() => matchMedia("(pointer: coarse)").matches);
+  await enterInBox({});
+  await quiet();
+  check("on a touch screen Return asks nothing", coarse && count(mock.take(), "POST /api/chats/c1/copilot") === 0, coarse);
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: false });
   answer = () => ({ status: 403, body: { error: "copilot off" } });
   await page.ev(() => {
     const input = document.querySelector(".chat-side-copilot-input");
@@ -281,6 +298,30 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   check("the back arrow closes them", !(await seen(".chat-side-details")) && (await seen(".conversation")));
   await quiet();
   check("and then the chat is read once", reads() === 1);
+  // Marked unread, a phone panel open, then another chat: that one is read, the first stays unread.
+  mock.route("POST", /^\/api\/chats\/c1\/messages\/[^/]+\/unread$/, () => ({ status: 200, body: {} }));
+  await page.size(1440, 900);
+  await quiet();
+  await page.ev(() => {
+    const rows = [...document.querySelectorAll(".msg-row")].filter((row) => row.querySelector(".others"));
+    rows[rows.length - 1].querySelector(".message-tools button:last-child").click();
+  });
+  await quiet();
+  await page.ev(() => [...document.querySelectorAll(".menu .menu-item")].find((line) => line.textContent === "Mark as unread").click());
+  await quiet();
+  await page.size(390, 844, true);
+  await quiet();
+  await click('.header-action[aria-label="Open chat details"]');
+  mock.take();
+  await openChat("c2");
+  await quiet();
+  const after = mock.take();
+  check(
+    "a chat opened from under a phone panel is read, the one marked unread stays so",
+    !(await seen(".chat-side-panel")) && count(after, "POST /api/chats/c2/read") === 1 && count(after, "POST /api/chats/c1/read") === 0,
+    after,
+  );
+  await openChat("c1");
   await page.size(1440, 900);
   await quiet();
 

@@ -97,22 +97,35 @@ const OCCURRENCES_FRESH: Duration = Duration::from_secs(5 * 60);
 #[derive(Default)]
 struct Occurrences(Mutex<HashMap<String, (Instant, Vec<Occurrence>)>>);
 
+/// `fresh`: listed again even when a list is kept.
 async fn occurrences(
     state: &WebState,
     recap: &Recap<'_>,
     chat_id: &str,
+    fresh: bool,
 ) -> std::result::Result<Vec<Occurrence>, TranscriptError> {
-    let kept = state.ext::<Occurrences>();
-    if let Some((at, found)) = lock(&kept.0).get(chat_id)
-        && at.elapsed() < OCCURRENCES_FRESH
-    {
-        return Ok(found.clone());
+    if let Some(found) = kept(state, chat_id).filter(|_| !fresh) {
+        return Ok(found);
     }
     let found = recap.occurrences(chat_id).await?;
+    keep(state, chat_id, &found, Instant::now());
+    Ok(found)
+}
+
+/// The list of `chat_id` when it is younger than `OCCURRENCES_FRESH`.
+fn kept(state: &WebState, chat_id: &str) -> Option<Vec<Occurrence>> {
+    let kept = state.ext::<Occurrences>();
+    let kept = lock(&kept.0);
+    let (at, found) = kept.get(chat_id)?;
+    (at.elapsed() < OCCURRENCES_FRESH).then(|| found.clone())
+}
+
+/// Keeps the list of `chat_id`, listed `at`, and lets go of the old ones.
+fn keep(state: &WebState, chat_id: &str, found: &[Occurrence], at: Instant) {
+    let kept = state.ext::<Occurrences>();
     let mut kept = lock(&kept.0);
     kept.retain(|_, (at, _)| at.elapsed() < OCCURRENCES_FRESH);
-    kept.insert(chat_id.to_owned(), (Instant::now(), found.clone()));
-    Ok(found)
+    kept.insert(chat_id.to_owned(), (at, found.to_vec()));
 }
 
 /// `GET /api/chats/{id}/recaps`: the recordings of a meeting chat, newest first.
@@ -126,7 +139,7 @@ pub(super) async fn list(
         let Some(session) = state.session.get() else {
             return refused(Failure::NotSignedIn);
         };
-        occurrences(&state, &Recap::new(session), &chat_id).await
+        occurrences(&state, &Recap::new(session), &chat_id, false).await
     };
     match occurrences {
         Ok(occurrences) => {
@@ -177,15 +190,20 @@ async fn live_one(
     chat_id: &str,
     message_id: &str,
 ) -> Response {
-    let occurrences = match occurrences(state, recap, chat_id).await {
-        Ok(occurrences) => occurrences,
-        Err(TranscriptError::NoRecording) => return not_found(),
-        Err(problem) => return recap_failed("recaps", &problem),
-    };
-    let Some(occurrence) = occurrences
-        .iter()
-        .find(|found| found.message_id == message_id)
-    else {
+    // A recording newer than the kept list: listed once more.
+    let mut found = None;
+    for fresh in [false, true] {
+        let listed = match occurrences(state, recap, chat_id, fresh).await {
+            Ok(listed) => listed,
+            Err(TranscriptError::NoRecording) => return not_found(),
+            Err(problem) => return recap_failed("recaps", &problem),
+        };
+        found = listed.into_iter().find(|one| one.message_id == message_id);
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(occurrence) = &found else {
         return not_found();
     };
     let details = match recap.details(occurrence).await {
@@ -206,4 +224,36 @@ async fn live_one(
         },
     };
     json(details_json(occurrence, &details, transcript))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::testing::state_on;
+
+    fn occurrence(id: &str) -> Occurrence {
+        Occurrence {
+            message_id: id.to_owned(),
+            started_at: None,
+            recording_url: format!("https://recordings.example.com/{id}.mp4"),
+            recording_name: None,
+            duration_seconds: None,
+            organizer_id: None,
+            audio_only: false,
+        }
+    }
+
+    #[test]
+    fn a_recording_list_is_kept_five_minutes_for_its_own_chat() {
+        let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+        keep(&state, "a", &[occurrence("r1")], Instant::now());
+        assert_eq!(kept(&state, "a"), Some(vec![occurrence("r1")]));
+        assert_eq!(kept(&state, "b"), None);
+        let old = Instant::now()
+            .checked_sub(OCCURRENCES_FRESH + Duration::from_secs(1))
+            .unwrap();
+        keep(&state, "b", &[occurrence("r2")], old);
+        assert_eq!(kept(&state, "b"), None);
+        assert_eq!(kept(&state, "a"), Some(vec![occurrence("r1")]));
+    }
 }

@@ -128,9 +128,10 @@ async fn no_store(mut answer: Response) -> Response {
     answer
 }
 
-/// `GET /api/chats/{id}/shared?limit=<1..=50>`: the files, links and pictures of the stored
+/// `GET /api/chats/{id}/shared?limit=<1..=50>&kind=files`: the files, links and pictures of the stored
 /// messages, newest first, as `shared_items` of crates/app-base/src/channel_files.rs finds them.
-/// With `limit`, each list holds at most that many and the scan stops once all three are full.
+/// With `limit`, each list holds at most that many and the scan stops once all three are full;
+/// with `kind=files` only the files are given and counted.
 async fn shared(
     State(state): State<Arc<WebState>>,
     Path(chat_id): Path<String>,
@@ -140,6 +141,11 @@ async fn shared(
         None => usize::MAX,
         Some(Ok(limit @ 1..=MAX_SHARED_LIMIT)) => limit,
         Some(_) => return error(StatusCode::BAD_REQUEST, "limit"),
+    };
+    let files_only = match query(&uri, "kind").as_deref() {
+        None => false,
+        Some("files") => true,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "kind"),
     };
     match state.store.chat(&chat_id) {
         Ok(Some(_)) => {}
@@ -156,7 +162,7 @@ async fn shared(
     let (mut files, mut links, mut pictures) = (Vec::new(), Vec::new(), Vec::new());
     let (mut before, mut scanned) = (None, 0);
     while scanned < SHARED_SCAN_LIMIT
-        && (files.len() < limit || links.len() < limit || pictures.len() < limit)
+        && (files.len() < limit || !files_only && (links.len() < limit || pictures.len() < limit))
     {
         let mut records = match state.store.messages(&chat_id, before, page) {
             Ok(records) => records,
@@ -176,6 +182,10 @@ async fn shared(
     }
     for list in [&mut files, &mut links, &mut pictures] {
         list.truncate(limit);
+    }
+    if files_only {
+        links.clear();
+        pictures.clear();
     }
     json(json!({ "files": files, "links": links, "pictures": pictures }))
 }
@@ -480,10 +490,33 @@ mod tests {
         assert_eq!(shared["files"][0]["name"], "Standup agenda.pptx");
         assert_eq!(shared["links"].as_array().unwrap().len(), 1);
         assert_eq!(shared["pictures"].as_array().unwrap().len(), 1);
-        for bad in ["0", "51", "x"] {
-            let path = format!("{}?limit={bad}", chat_path("shared"));
+        let files = format!("{}?kind=files&limit=3", chat_path("shared"));
+        let files = get_json(addr, &files, &cookie).await;
+        assert_eq!(files["files"][0]["name"], "Standup agenda.pptx");
+        assert_eq!(
+            (&files["links"], &files["pictures"]),
+            (&json!([]), &json!([]))
+        );
+        for bad in ["limit=0", "limit=51", "limit=x", "kind=links"] {
+            let path = format!("{}?{bad}", chat_path("shared"));
             let answer = status(addr, &path, &cookie).await;
             assert!(answer.starts_with("http/1.1 400"), "{bad}: {answer}");
+        }
+    }
+
+    /// What a chat holds and a person's card stay out of caches too, refusals included.
+    #[tokio::test]
+    async fn chat_side_answers_are_not_stored() {
+        let (addr, cookie) = start_demo().await;
+        let paths = [
+            chat_path("shared"),
+            chat_path("pins"),
+            "/api/people/demo-priya/profile".to_owned(),
+            format!("{}?limit=0", chat_path("shared")),
+        ];
+        for path in paths {
+            let (_, head, _) = get(addr, &path, &cookie).await;
+            assert!(head.contains("cache-control: no-store"), "{path}: {head}");
         }
     }
 

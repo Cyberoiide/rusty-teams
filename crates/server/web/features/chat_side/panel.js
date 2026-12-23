@@ -15,12 +15,16 @@ export function closePanel() {
   const was = open;
   open = null;
   was.element.remove();
-  if (was.kept !== null) app.conversation.keepUnread(was.kept);
+  // Only for its own chat: another one opened meanwhile has its own state.
+  if (was.kept !== null && app.conversation.current() === was.chatId) app.conversation.keepUnread(was.kept, false);
   if (was.onClose) guard(was.onClose);
 }
 
 // `title`: nodes or text of the header. `onClose` runs once it is gone, however it closed.
 export function openPanel({ kind, chatId, title, label, closeLabel, body, className, onClose }) {
+  // A panel in place of another of the same chat takes its state on, still unread.
+  let kept = null;
+  if (open && open.chatId === chatId) [kept, open.kept] = [open.kept, null];
   closePanel();
   const element = el(
     "aside",
@@ -37,7 +41,7 @@ export function openPanel({ kind, chatId, title, label, closeLabel, body, classN
   element.setAttribute("aria-label", label);
   app.islands.append(element);
   // On a phone the panel covers the chat: what arrives meanwhile is not seen, so not read.
-  const kept = PHONE.matches ? app.conversation.keepUnread(true) : null;
+  if (kept === null && PHONE.matches) kept = app.conversation.keepUnread(true, false);
   open = { kind, chatId, element, onClose, kept };
   return element;
 }
