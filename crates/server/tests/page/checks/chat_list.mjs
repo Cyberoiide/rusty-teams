@@ -162,12 +162,13 @@ export default async function ({ mock, page, check, quiet: settle, hold, start, 
   check("the rail counts unread chats that are not muted", (await ev(() => document.querySelector(".rail .rail-badge")?.textContent)) === "4");
 
   // "More options" is beside the link of its row, not in it: it opens the menu, not the chat.
-  check("a focused chat link offers the keyboard its menu button", await ev((selector) => {
-    const link = document.querySelector(selector);
-    link.focus();
-    const button = link.parentElement.querySelector(".chat-list-more");
-    button.focus();
-    return document.activeElement === button;
+  await ev((selector) => document.querySelector(selector).focus(), rowOf("c1"));
+  for (const type of ["keyDown", "keyUp"]) {
+    await page.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  }
+  check("Tab from a chat link focuses its visible menu button", await ev((selector) => {
+    const button = document.querySelector(selector).parentElement.querySelector(".chat-list-more");
+    return document.activeElement === button && button.getClientRects().length > 0 && getComputedStyle(button).opacity === "1";
   }, rowOf("c1")));
   const nested = await ev(() => document.querySelectorAll(".chat-list a button").length);
   const was = await hash();

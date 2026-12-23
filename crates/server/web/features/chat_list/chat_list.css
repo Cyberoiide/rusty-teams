@@ -30,8 +30,15 @@
 }
 
 @media not (pointer: coarse) {
-  .chat-list-row:is(:hover, :has(> :focus-visible)) .chat-list-more {
+  .chat-list-more {
     display: flex;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .chat-list-row:is(:hover, :has(> :focus-visible)) .chat-list-more {
+    opacity: 1;
+    pointer-events: auto;
   }
 
   .chat-list-row:is(:hover, :has(> :focus-visible)) .chat-time {
