@@ -16,6 +16,8 @@ use crate::{Engine, loggable};
 const SIDEBAR_EVERY: Duration = Duration::from_secs(120);
 /// `REFRESH_SETTLE` of the app: messages that arrive together share one read of the chat list.
 const SIDEBAR_SETTLE: Duration = Duration::from_secs(2);
+/// A failed read is tried once more after this, while what came meanwhile is still news.
+const SIDEBAR_RETRY: Duration = Duration::from_secs(10);
 /// `LIVE_REFRESH_INTERVAL` of the app.
 const FOLDERS_EVERY: Duration = Duration::from_secs(10 * 60);
 const PHOTOS_EVERY: Duration = Duration::from_secs(60);
@@ -38,8 +40,8 @@ const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
 pub async fn run(engine: Arc<Engine>, session: Session, web: Arc<WebState>, hub: Arc<AgentHub>) {
     // One waiting nudge is enough: it stands for everything that arrived before the read.
     let (nudge, nudges) = mpsc::channel(1);
-    let (listed, folders_after) = watch::channel(());
-    let photos_after = listed.subscribe();
+    let listed = web.ext::<SidebarRead>();
+    let (folders_after, photos_after) = (listed.subscribe(), listed.subscribe());
     tokio::spawn(msal_key_loop(session));
     tokio::spawn(forward_events(engine.subscribe(), web.clone()));
     tokio::spawn(folder_loop(engine.clone(), folders_after));
@@ -53,23 +55,50 @@ pub async fn run(engine: Arc<Engine>, session: Session, web: Arc<WebState>, hub:
     live_loop(engine, web, nudge, hub).await;
 }
 
+/// When the newest good read of the chat list started. What waits for a read after something
+/// happened waits for one that started after it: a page's or a folder's `Change::List` is none.
+pub struct SidebarRead(watch::Sender<Option<Instant>>);
+
+impl Default for SidebarRead {
+    fn default() -> Self {
+        SidebarRead(watch::channel(None).0)
+    }
+}
+
+impl SidebarRead {
+    pub fn subscribe(&self) -> watch::Receiver<Option<Instant>> {
+        self.0.subscribe()
+    }
+
+    pub fn read(&self, started: Instant) {
+        self.0.send_replace(Some(started));
+    }
+}
+
 async fn sidebar_loop(
     engine: Arc<Engine>,
     changes: broadcast::Sender<Change>,
     mut nudges: mpsc::Receiver<()>,
-    listed: watch::Sender<()>,
+    listed: Arc<SidebarRead>,
 ) {
     let mut interval = tokio::time::interval(SIDEBAR_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut retry = false;
     loop {
-        let level = tokio::select! {
+        let level = if retry {
+            tokio::time::sleep(SIDEBAR_RETRY).await;
+            log::Level::Info
+        } else {
+            tokio::select! {
             _ = interval.tick() => log::Level::Info,
             Some(()) = nudges.recv() => {
                 tokio::time::sleep(SIDEBAR_SETTLE).await;
                 let _ = nudges.try_recv();
                 log::Level::Debug
             }
+            }
         };
+        let started = Instant::now();
         match engine.refresh_sidebar().await {
             Ok(summary) => {
                 log::log!(
@@ -81,9 +110,14 @@ async fn sidebar_loop(
                 );
                 // No receiver is the normal case when no page is open.
                 let _ = changes.send(Change::List);
-                listed.send_replace(());
+                listed.read(started);
+                retry = false;
             }
-            Err(error) => log::warn!("chat list refresh failed: {}", loggable(&error)),
+            Err(error) => {
+                log::warn!("chat list refresh failed: {}", loggable(&error));
+                // Once: a retry that fails waits for the timer or the next nudge.
+                retry = !retry;
+            }
         }
     }
 }
@@ -156,7 +190,7 @@ impl Extra {
 
 /// Favorites, the user's own sections and the section settings. Apart from the chat list, as a
 /// folder read can wait a minute for a token.
-async fn folder_loop(engine: Arc<Engine>, mut listed: watch::Receiver<()>) {
+async fn folder_loop(engine: Arc<Engine>, mut listed: watch::Receiver<Option<Instant>>) {
     let mut folders = Extra::new("chat folders", FOLDERS_EVERY);
     while listed.changed().await.is_ok() {
         if !folders.due(Instant::now()) {
@@ -170,7 +204,7 @@ async fn folder_loop(engine: Arc<Engine>, mut listed: watch::Receiver<()>) {
 }
 
 /// Photos of the listed people and groups. The engine skips those it has or is fetching.
-async fn photo_loop(engine: Arc<Engine>, mut listed: watch::Receiver<()>) {
+async fn photo_loop(engine: Arc<Engine>, mut listed: watch::Receiver<Option<Instant>>) {
     let mut photos = Extra::new("photos", PHOTOS_EVERY);
     while listed.changed().await.is_ok() {
         if !photos.due(Instant::now()) {

@@ -492,6 +492,37 @@ async function settingsChecks({ mock, page, check, quiet, start }) {
   await page.until(() => document.querySelector(".chat-row") !== null);
   await quiet();
   is("and no other address", await page.ev(() => location.pathname + location.search + location.hash), "/");
+  const reloadAt = async () => {
+    await page.ev(() => history.replaceState(null, "", "/"));
+    await page.send("Page.reload");
+    await page.until(() => document.querySelector(".chat-row") !== null);
+    await quiet();
+    return page.ev(() => location.hash);
+  };
+  // Gone to another chat meanwhile: a login later does not go back.
+  await tell({ type: "open", href: "#/chat/c1" });
+  await quiet();
+  await page.ev(() => void (location.hash = "#/chat/c2"));
+  await quiet();
+  is("not after going elsewhere", await reloadAt(), "");
+  // A resync can come before the server is reached (the page back from the background, a login
+  // proxy about to send it through its login): the address is kept for that login.
+  await tell({ type: "open", href: "#/chat/c1" });
+  await quiet();
+  mock.tell({ type: "resync" });
+  await quiet();
+  is("kept after a resync, for a login that follows", await reloadAt(), "#/chat/c1");
+  await page.ev(() => void (location.hash = "#/"));
+  await quiet();
+  // A new window while the login is gone: the proxy's login brings it back without its address.
+  await page.ev(() => sessionStorage.removeItem("rt.login-reload"));
+  mock.proxy = { status: 401, body: "log in" };
+  await page.send("Page.navigate", { url: `${mock.url}/?open=%23%2Fchat%2Fc2` });
+  await quiet();
+  mock.proxy = null;
+  is("a new window opens its chat after a login", await reloadAt(), "#/chat/c2");
+  is("and once it got through, not again", await reloadAt(), "");
+  await page.ev(() => sessionStorage.removeItem("rt.login-reload"));
 }
 
 async function workerChecks({ mock, page, check, quiet }) {
