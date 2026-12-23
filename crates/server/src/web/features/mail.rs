@@ -335,9 +335,10 @@ const STRIPPED_ATTRIBUTES: [&str; 3] = ["srcset", "imagesrcset", "ping"];
 /// [`inert_once`] until its output stops changing; `None` when it still changes after
 /// [`INERT_ROUNDS`], as a serialisation that parses into something else would.
 fn inert(html: &str) -> Option<String> {
-    let mut out = inert_once(html)?;
+    let deadline = std::time::Instant::now() + PARSE_BUDGET;
+    let mut out = inert_once(html, deadline)?;
     for _ in 0..INERT_ROUNDS {
-        let next = inert_once(&out)?;
+        let next = inert_once(&out, deadline)?;
         if next == out {
             return Some(out);
         }
@@ -347,8 +348,8 @@ fn inert(html: &str) -> Option<String> {
 }
 
 /// The mail's HTML without [`STRIPPED`] elements and attributes, parsed as a browser would.
-fn inert_once(html: &str) -> Option<String> {
-    let mut document = parse_bounded(html)?;
+fn inert_once(html: &str, deadline: std::time::Instant) -> Option<String> {
+    let mut document = parse_bounded(html, deadline)?;
     let ids: Vec<_> = document.tree.nodes().map(|node| node.id()).collect();
     for id in ids {
         let Some(mut node) = document.tree.get_mut(id) else {
@@ -376,10 +377,11 @@ fn inert_once(html: &str) -> Option<String> {
 /// html5ever is quadratic on some shapes (deep nesting, many unclosed `<b>` reopened for each
 /// line): past these the mail is shown as text instead.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_NODES: usize = 25_000;
+const MAX_NODES: usize = 100_000;
 const MAX_FORMATTING_TAGS: usize = 2_000;
 const MAX_GROWTH: usize = 4;
-const PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// For every pass of [`inert`] together.
+const PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// Small enough that one chunk cannot grow the tree far past `MAX_NODES`.
 const PARSE_CHUNK: usize = 1024;
 /// The elements html5ever opens again for each new text: they bound what one chunk can add.
@@ -406,12 +408,11 @@ fn formatting_tags(html: &str) -> usize {
 }
 
 /// The parsed document, or `None` past one of the limits above.
-fn parse_bounded(html: &str) -> Option<scraper::Html> {
+fn parse_bounded(html: &str, deadline: std::time::Instant) -> Option<scraper::Html> {
     use html5ever::tendril::{StrTendril, TendrilSink};
     if html.len() > MAX_BODY_BYTES || formatting_tags(html) > MAX_FORMATTING_TAGS {
         return None;
     }
-    let started = std::time::Instant::now();
     let sink = scraper::HtmlTreeSink::new(scraper::Html::new_document());
     let mut parser = html5ever::driver::parse_document(sink, Default::default());
     let mut rest = html;
@@ -423,8 +424,9 @@ fn parse_bounded(html: &str) -> Option<scraper::Html> {
         let (chunk, tail) = rest.split_at(end);
         parser.process(StrTendril::from_slice(chunk));
         rest = tail;
-        let nodes = parser.tokenizer.sink.sink.0.borrow().tree.nodes().count();
-        if nodes > MAX_NODES || started.elapsed() > PARSE_BUDGET {
+        // `nodes()` knows its length: every node made so far, at no cost.
+        let nodes = parser.tokenizer.sink.sink.0.borrow().tree.nodes().len();
+        if nodes > MAX_NODES || std::time::Instant::now() > deadline {
             return None;
         }
     }
@@ -918,6 +920,21 @@ mod tests {
                 "served as text"
             );
         }
+    }
+
+    #[test]
+    fn a_large_ordinary_mail_is_still_html() {
+        let rows: String = (0..300)
+            .map(|i| {
+                format!(
+                    "<tr><td><b>Item {i}</b></td><td>{i}.00</td>\
+                     <td><a href=\"https://example.com/{i}\">Details</a></td></tr>"
+                )
+            })
+            .collect();
+        let served = body_document(&text_mail(&format!("<table>{rows}</table>")));
+        assert!(served.contains("<b>Item 299</b>"), "served as text");
+        assert!(served.contains("<a href=\"https://example.com/0\">Details</a>"));
     }
 
     #[test]
