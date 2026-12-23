@@ -72,7 +72,10 @@ pub async fn broker_sso(
     let broker = match Broker::on_session_bus().await {
         Ok(broker) => broker,
         Err(error) => {
-            log::debug!("no session bus for the identity broker: {error}");
+            log::log!(
+                failure_level(true, bus_named()),
+                "no session bus for the identity broker: {error}"
+            );
             return;
         }
     };
@@ -103,6 +106,7 @@ where
     let mut broker_retry = BROKER_RETRY;
     let mut refused_retry = REFUSED_RETRY;
     let mut announced = false;
+    let mut broker_failing = false;
     let mut failing = false;
     loop {
         let Some(channel) = channel().await else {
@@ -112,10 +116,12 @@ where
             continue;
         };
         if let Err(error) = sso.broker.accounts().await {
-            log::debug!("{error}");
+            let first = !std::mem::replace(&mut broker_failing, true);
+            log::log!(failure_level(first, bus_named()), "{error}");
             tokio::time::sleep(broker_retry.next()).await;
             continue;
         }
+        broker_failing = false;
         broker_retry.reset();
         if !std::mem::replace(&mut announced, true) {
             log::info!("identity broker found: sign-ins of an account it holds get its SSO cookie");
@@ -143,6 +149,20 @@ where
         if wait_or_launch(delay, &mut launches).await {
             browser_retry.reset();
         }
+    }
+}
+
+fn bus_named() -> bool {
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+}
+
+/// On a named bus a missing broker can be why a sign-in is refused, so its first failure shows
+/// in a normal log. The retries after it do not.
+fn failure_level(first: bool, bus_named: bool) -> log::Level {
+    if first && bus_named {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
     }
 }
 
@@ -1069,6 +1089,13 @@ mod tests {
             json!({ "postData": "login=bob", "postDataEntries": [{ "bytes": "bG9naW49YWRh" }] });
         assert_eq!(post_data(&both).as_deref(), Some("login=bob"));
         assert_eq!(post_data(&json!({})), None);
+    }
+
+    #[test]
+    fn only_the_first_broker_failure_on_a_named_bus_is_a_warning() {
+        assert_eq!(failure_level(true, true), log::Level::Warn);
+        assert_eq!(failure_level(false, true), log::Level::Debug);
+        assert_eq!(failure_level(true, false), log::Level::Debug);
     }
 
     #[tokio::test]

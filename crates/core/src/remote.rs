@@ -137,6 +137,7 @@ pub trait Remote {
         html: &str,
         display_name: &str,
         properties: &serde_json::Value,
+        ams_references: &[String],
     ) -> Result<String>;
     /// Readable by the members of `conversation_id`; returns the object id and its full size url.
     async fn upload_ams_image(
@@ -865,9 +866,16 @@ impl Remote for Graph {
         html: &str,
         display_name: &str,
         properties: &serde_json::Value,
+        ams_references: &[String],
     ) -> Result<String> {
         Ok(Messages::new(self.session())
-            .post_message(conversation, html, display_name, properties)
+            .post_message_with_references(
+                conversation,
+                html,
+                display_name,
+                properties,
+                ams_references,
+            )
             .await?)
     }
 

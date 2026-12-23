@@ -15,6 +15,7 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 unicode-bidi = "0.3.18"
 
 [dependencies]
+agent-source.workspace = true
 app-base.workspace = true
 futures-util.workspace = true
 directories.workspace = true

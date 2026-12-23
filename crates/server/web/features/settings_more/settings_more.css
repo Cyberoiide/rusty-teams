@@ -1,0 +1,149 @@
+/* Every rule starts with a class of this feature. Rows as settings/rows.rs control_row. */
+.settings-more-section,
+.settings-more-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-more-row {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 4px 0;
+}
+
+.settings-more-label {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.settings-more-hint,
+.settings-more-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.settings-more-problem {
+  margin: 0;
+  font-size: 12px;
+  color: var(--red-soft);
+}
+
+.settings-more-problem:empty {
+  display: none;
+}
+
+.settings-more-value {
+  font-size: 13px;
+  color: var(--text-soft);
+}
+
+/* SELECT_WIDTH of settings/regional.rs. */
+.settings-more-select {
+  width: 240px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+}
+
+.settings-more-select:disabled,
+.settings-more-switch:disabled {
+  opacity: 0.5;
+}
+
+.settings-more-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background: var(--border-strong);
+  cursor: pointer;
+}
+
+.settings-more-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--foreground);
+  transition: transform 0.15s;
+}
+
+.settings-more-switch:checked {
+  background: var(--accent);
+}
+
+.settings-more-switch:checked::before {
+  background: var(--on-accent);
+  transform: translateX(16px);
+}
+
+.settings-more-link {
+  font-size: 13px;
+  color: var(--accent-text);
+}
+
+/* The list of keyboard shortcuts (views/shortcuts.rs). */
+.settings-more-shortcuts {
+  display: flex;
+  flex-direction: column;
+  min-width: min(420px, 100%);
+}
+
+.settings-more-shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 36px;
+  font-size: 13px;
+}
+
+.settings-more-keys {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.settings-more-key {
+  min-width: 24px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-raised);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (max-width: 699px) {
+  .settings-more-select {
+    width: 100%;
+    min-height: 40px;
+    /* 16px keeps iOS from zooming into the box. */
+    font-size: 16px;
+  }
+}

@@ -47,6 +47,11 @@ fn full_size_url_on(base: &str, object_id: &str) -> String {
     format!("{base}v1/objects/{object_id}{FULL_SIZE_VIEW}")
 }
 
+/// The view an inline picture of a message points at, as teams-lite writes a custom emoji.
+pub fn image_view_url(object_id: &str) -> String {
+    format!("{AMS_BASE}v1/objects/{object_id}/views/imgo")
+}
+
 /// The view a group chat's `picture` thread property points at.
 pub fn group_picture_url(object_id: &str) -> String {
     group_picture_url_on(AMS_BASE, object_id)

@@ -4,6 +4,7 @@ mod content;
 mod error;
 mod files;
 mod library;
+mod mail;
 mod mailbox;
 mod models;
 mod outgoing;
@@ -25,6 +26,10 @@ pub use files::{
     next_expected_start, percent_done, share_id,
 };
 pub use library::DriveEntry;
+pub use mail::{
+    MAX_ATTACHMENT_BYTES, MAX_MAIL_PAGE, MailAddress, MailAttachment, MailFolder, MailMessage,
+    MailSummary, WELL_KNOWN_FOLDERS,
+};
 pub use mailbox::{
     MailboxWorkingHours, OutlookCategory, parse_master_categories, parse_working_hours,
     working_hours_body,

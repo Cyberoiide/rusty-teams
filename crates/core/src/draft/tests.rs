@@ -79,6 +79,16 @@ fn custom_emoji_edits_recover_the_hosted_ams_object_but_never_guess_an_id() {
 }
 
 #[test]
+fn a_teams_lite_emoji_edits_back_as_its_name() {
+    let html = Draft::from_spans(&html_to_spans(
+        r#"<img itemtype="http://schema.skype.com/Emoji" itemid="party" alt=":party:" src="https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-abc/views/imgo" width="20" height="20">"#,
+    ))
+    .to_html();
+    assert!(html.contains(":party:"), "{html}");
+    assert!(!html.contains("CustomEmoji"), "{html}");
+}
+
+#[test]
 fn custom_emoji_in_inline_code_are_escaped_shortcodes() {
     let mut draft = Draft::plain("type ");
     let end = draft.replace_with_custom_emoji(5..5, "a&b;demo-code");

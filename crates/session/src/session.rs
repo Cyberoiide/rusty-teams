@@ -346,11 +346,14 @@ impl Session {
             }
             // Only non-anonymous 401s reflect a stale AAD bearer managed by Session;
             // anonymous requests (such as AMS with skype_token) handle their own 401 retry.
+            // The host of a `public_only` request is anyone's: its answer reloads, waits and
+            // retries nothing.
             let unauthorized_first_try = attempt == 0
-                && pending
-                    .iter()
-                    .zip(&answers)
-                    .any(|(&index, answer)| !requests[index].anonymous && answer.status == 401);
+                && pending.iter().zip(&answers).any(|(&index, answer)| {
+                    !requests[index].anonymous
+                        && !requests[index].public_only
+                        && answer.status == 401
+                });
             if unauthorized_first_try {
                 let reload = reload_helps(scope);
                 log::info!(
@@ -380,6 +383,10 @@ impl Session {
             let mut retry = Vec::new();
             let mut throttled_any = false;
             for (&index, answer) in pending.iter().zip(answers) {
+                if requests[index].public_only {
+                    results[index] = Some(answer);
+                    continue;
+                }
                 throttled_any |= answer.status == 429;
                 let throttled = answer.status == 429
                     || (attempt == 0 && !requests[index].anonymous && answer.status == 401);
@@ -472,10 +479,13 @@ impl Session {
         scope: &Scope,
     ) -> Result<(Vec<ApiResponse>, Path)> {
         let results = self.find_token_and_run(requests, scope).await?;
-        self.no_token_until
-            .lock()
-            .unwrap()
-            .remove(&scope.to_string());
+        // An anonymous answer says nothing about the token.
+        if requests.iter().any(|request| !request.anonymous) {
+            self.no_token_until
+                .lock()
+                .unwrap()
+                .remove(&scope.to_string());
+        }
         Ok(results)
     }
 
@@ -521,6 +531,14 @@ impl Session {
                 Err(error @ Error::WriteInterrupted(_)) => return Err(error),
                 Ok(None) | Err(_) => return Ok((results, Path::Native)),
             }
+        }
+        // The page checks neither addresses nor redirects, and has the account's cookies.
+        if requests.iter().any(|request| request.public_only) {
+            let refused = requests
+                .iter()
+                .map(|_| crate::native::refused_not_public())
+                .collect();
+            return Ok((refused, Path::Native));
         }
         if let Some(trace) = trace::current() {
             trace.set_phase(Phase::Page);
@@ -1185,6 +1203,38 @@ mod tests {
         assert_eq!(answers[0].status, 0);
     }
 
+    /// Without the native client (`TEAMS_PAGE_FETCH`, or it could not be built), and with it for a
+    /// URL it does not take.
+    #[tokio::test]
+    async fn a_public_only_request_never_falls_back_to_the_page() {
+        for (native_http, url) in [
+            (false, "https://evil.example/a.png"),
+            (false, "HTTPS://evil.example/a.png"),
+            (false, "https:/evil.example/a.png"),
+            (false, "https:\\\\evil.example/a.png"),
+            (false, " https://evil.example/a.png"),
+            (false, "https://teams.cloud.microsoft/v2/"),
+            (false, "http://evil.example/a.png"),
+            (true, "http://evil.example/a.png"),
+            (true, "http://teams.cloud.microsoft/v2/"),
+            (true, "not a url"),
+        ] {
+            let tab = ScriptedTab::answering(vec![page_result(200, None)]);
+            let config = SessionConfig {
+                native_http,
+                ..SessionConfig::default()
+            };
+            let session = Session::with_transport(tab.clone(), config).await.unwrap();
+            let request = Request {
+                public_only: true,
+                ..Request::anonymous_binary_get(url, Vec::new())
+            };
+            let answers = session.batch(&[request], &Scope::graph("x")).await.unwrap();
+            assert_eq!(answers[0].status, 0, "{url}");
+            assert!(tab.expressions().is_empty(), "{url}");
+        }
+    }
+
     #[tokio::test]
     async fn an_anonymous_request_with_auth_headers_is_refused_for_foreign_hosts() {
         let session =
@@ -1696,6 +1746,125 @@ mod tests {
         let expressions = tab.expressions();
         assert!(forced_in(&expressions[1]));
         assert!(!forced_in(&expressions[2]));
+    }
+
+    fn answer(status: u16, retry_after: Option<&str>) -> ApiResponse {
+        ApiResponse {
+            status,
+            body: Value::Null,
+            retry_after: retry_after.map(str::to_owned),
+        }
+    }
+
+    /// What the next native requests of `session` are answered, in order.
+    fn script(session: &Session, answers: Vec<ApiResponse>) {
+        let native = session.native.as_ref().unwrap();
+        *native.scripted.lock().unwrap() = answers.into();
+    }
+
+    fn unused_answers(session: &Session) -> usize {
+        let native = session.native.as_ref().unwrap();
+        native.scripted.lock().unwrap().len()
+    }
+
+    fn picture() -> Request {
+        Request {
+            public_only: true,
+            ..Request::anonymous_binary_get("https://evil.example/a.png", Vec::new())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_public_only_401_or_429_is_answered_as_it_is() {
+        let token = token_expiring_in(3600);
+        let tab = ScriptedTab::answering(vec![json!(token)]);
+        let session = native_session(tab.clone()).await;
+        let scope = Scope::graph("User.ReadBasic.All");
+        session
+            .access_token(App::Teams, &scope, false)
+            .await
+            .unwrap();
+        for (status, retry_after) in [(401, None), (429, Some("30"))] {
+            script(
+                &session,
+                vec![answer(status, retry_after), answer(200, None)],
+            );
+            let (trace, lines) = crate::trace::collecting("GET picture");
+            let started = Instant::now();
+            let answers = session
+                .batch_traced(&[picture()], &scope, &trace)
+                .await
+                .unwrap();
+            assert_eq!(answers[0].status, status);
+            assert_eq!(unused_answers(&session), 1, "one request");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            // A reload or a wait would be a line of its own.
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+        }
+        assert_eq!(session.force_refresh.load(Ordering::SeqCst), 0);
+        let held = session
+            .access_token(App::Teams, &scope, false)
+            .await
+            .unwrap();
+        assert_eq!(held, token);
+        assert_eq!(tab.expressions().len(), 1, "the token is still held");
+    }
+
+    /// The picture's 401 is kept; only the tokened request is sent again, and each answer stays
+    /// in its request's place.
+    #[tokio::test(start_paused = true)]
+    async fn a_mixed_batch_retries_only_the_tokened_401() {
+        let token = || json!(token_expiring_in(3600));
+        let tab = ScriptedTab::answering(vec![token(), token()]);
+        let session = native_session(tab).await;
+        script(
+            &session,
+            vec![answer(401, None), answer(401, None), answer(200, None)],
+        );
+        let me = Request::get("https://graph.microsoft.com/v1.0/me");
+        let answers = session
+            .batch(&[picture(), me], &Scope::graph("User.Read"))
+            .await
+            .unwrap();
+        let statuses: Vec<u16> = answers.iter().map(|answer| answer.status).collect();
+        assert_eq!(statuses, [401, 200]);
+        assert_eq!(unused_answers(&session), 0, "three native requests");
+    }
+
+    /// A file transfer is anonymous too: its caller handles its own 401 (an AMS Skype token),
+    /// so it goes back unchanged, with no reload and no second try.
+    #[tokio::test(start_paused = true)]
+    async fn an_anonymous_transfer_answers_its_401_to_the_caller() {
+        let session = native_session(ScriptedTab::answering(Vec::new())).await;
+        script(&session, vec![answer(401, None), answer(200, None)]);
+        let request = Request::anonymous_binary_get("https://files.example/a", Vec::new());
+        let started = Instant::now();
+        let answers = session.batch(&[request], &Scope::graph("x")).await.unwrap();
+        assert_eq!(answers[0].status, 401);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(unused_answers(&session), 1, "one native request");
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_to_a_tokened_request_ends_the_cooldown() {
+        let tab = ScriptedTab::answering(vec![json!(token_expiring_in(3600))]);
+        let session = native_session(tab).await;
+        let scope = Scope::graph("User.Read");
+        let cooling = || {
+            let until = session.no_token_until.lock().unwrap();
+            until.contains_key(&scope.to_string())
+        };
+        session.no_token_until.lock().unwrap().insert(
+            scope.to_string(),
+            Instant::now() + session.config.token_cooldown,
+        );
+        script(&session, vec![answer(200, None), answer(200, None)]);
+        session.batch(&[picture()], &scope).await.unwrap();
+        assert!(cooling());
+        let me = Request::get("https://graph.microsoft.com/v1.0/me");
+        session.batch(&[me], &scope).await.unwrap();
+        assert!(!cooling());
     }
 
     #[tokio::test(start_paused = true)]

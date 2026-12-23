@@ -34,6 +34,35 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
     ("core/src/links.rs", "link classification"),
     ("core/src/meeting_join.rs", "meeting join link parsing"),
     ("core/src/message_link.rs", "message link parsing"),
+    (
+        "server/web/features/message_actions/message_actions.js",
+        "message link the page copies",
+    ),
+    (
+        "server/web/features/message_content/card.js",
+        "host check of the message link the page opens",
+    ),
+    (
+        "server/src/web/features/message_content/demo.rs",
+        "demo data",
+    ),
+    (
+        "server/src/web/features/composer/fun.rs",
+        "GIF host check, demo data",
+    ),
+    (
+        "server/web/features/calendar/event.js",
+        "host check of the meeting link the page opens",
+    ),
+    ("server/src/web/features/calendar/demo.rs", "demo join link"),
+    (
+        "server/src/web/features/calls.rs",
+        "host check and Teams call and join links the page opens",
+    ),
+    (
+        "server/src/web/features/settings_more.rs",
+        "Open in Teams link of an organization",
+    ),
     ("core/src/call_event.rs", "recording link host check"),
     ("core/src/external_image.rs", "GIF host check"),
     ("ui/call-model/src/agenda.rs", "demo join link"),

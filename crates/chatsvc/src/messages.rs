@@ -290,12 +290,25 @@ impl<T: MessageTransport> Messages<T> {
         display_name: &str,
         properties: &Value,
     ) -> Result<String> {
+        self.post_message_with_references(conversation, html, display_name, properties, &[])
+            .await
+    }
+
+    /// `post_message` whose body shows the AMS objects `ams_references`, such as custom emoji.
+    pub async fn post_message_with_references(
+        &self,
+        conversation: &ConversationRef,
+        html: &str,
+        display_name: &str,
+        properties: &Value,
+        ams_references: &[String],
+    ) -> Result<String> {
         let url = format!(
             "{}/{}/messages",
             self.base_url,
             encode(&conversation.conversation_id())
         );
-        let body = rich_text_body(html, display_name, properties);
+        let body = rich_text_body(html, display_name, properties, ams_references);
         let answer = self
             .transport
             .send(Request::with_body(Method::Post, &url, body))
@@ -364,14 +377,19 @@ fn edit_body(message_id: &str, html: &str) -> Value {
     })
 }
 
-fn rich_text_body(html: &str, display_name: &str, properties: &Value) -> Value {
+fn rich_text_body(
+    html: &str,
+    display_name: &str,
+    properties: &Value,
+    ams_references: &[String],
+) -> Value {
     json!({
         "clientmessageid": new_client_message_id(),
         "content": html,
         "messagetype": "RichText/Html",
         "contenttype": "text",
         "imdisplayname": display_name,
-        "amsreferences": [],
+        "amsreferences": ams_references,
         "properties": properties,
     })
 }

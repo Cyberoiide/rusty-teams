@@ -519,6 +519,51 @@ pub fn palettes() -> impl Iterator<Item = (&'static ColorScheme, &'static Palett
     })
 }
 
+/// The palette as CSS custom properties, one line per color in struct order, for the web app.
+/// Colors the app reads as `0xRRGGBBAA` (translucent fills) come out as `#rrggbbaa`, the rest as `#rrggbb`.
+pub fn palette_css(palette: &Palette) -> String {
+    let mut css = String::new();
+    let mut line = |name: &str, value: u32, alpha: bool| {
+        let name = name.replace('_', "-");
+        if alpha {
+            css.push_str(&format!("--{name}: #{value:08x};\n"));
+        } else {
+            css.push_str(&format!("--{name}: #{value:06x};\n"));
+        }
+    };
+    macro_rules! colors {
+        ($($field:ident $kind:ident,)*) => {
+            $( line(stringify!($field), palette.$field, stringify!($kind) == "alpha"); )*
+        };
+    }
+    macro_rules! avatars {
+        () => {
+            for (index, value) in palette.avatar_palette.into_iter().enumerate() {
+                line(&format!("avatar-{index}"), value, false);
+            }
+        };
+    }
+    colors! {
+        background solid, surface solid, surface_raised solid, row_hover solid, popup solid,
+        popup_hover solid, popup_nested solid, popup_nested_hover solid, reply_surface solid,
+        border solid, border_strong solid, foreground solid, text_strong solid, text_soft solid,
+        text_muted solid, text_faint solid, accent solid, accent_text solid, accent_soft solid,
+        accent_strong solid, on_accent solid, bubble_own solid, bubble_other solid,
+        reaction_on_own solid, mention_background solid, mention_background_own solid,
+        own_meta solid, own_read solid, drop_background alpha, selection alpha, rule_own solid,
+        badge_muted solid, toast_mention solid, green solid, red solid, red_soft solid,
+        red_tint solid, amber solid, out_of_office solid, close_button_hover solid,
+        close_button_pressed solid, meeting_avatar solid, bot_avatar solid,
+    }
+    avatars!();
+    colors! {
+        code_surface alpha, code_header_border alpha, inline_code_fill alpha,
+        inline_code_fill_own alpha, quote_fill alpha, inline_code_border alpha,
+        code_frame alpha, table_header alpha,
+    }
+    css
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -689,5 +734,56 @@ mod tests {
         assert_eq!(active_scheme().id, "rusty-teams");
         set_thread_scheme(None);
         set_thread_shade(None);
+    }
+
+    #[test]
+    fn web_theme_matches_the_palette() {
+        // A Windows checkout with core.autocrlf has CRLF line ends.
+        let css = include_str!("../../../../server/web/theme.css").replace("\r\n", "\n");
+        let (dark, light) = css
+            .split_once("@media (prefers-color-scheme: light)")
+            .expect("theme.css has a light media block");
+        let block = |palette: &Palette| format!(":root {{\n{}}}", palette_css(palette));
+        assert!(dark.contains(&block(&RUSTY_TEAMS.dark)));
+        assert!(light.contains(&block(&RUSTY_TEAMS.light)));
+        assert!(
+            css.ends_with(&chosen_theme_css()),
+            "the page's own choice comes last"
+        );
+    }
+
+    /// The page's own choice (`<html data-theme="dark">`), over the system's.
+    fn chosen_theme_css() -> String {
+        let block = |shade: &str, palette: &Palette| {
+            format!(
+                ":root[data-theme=\"{shade}\"] {{\ncolor-scheme: {shade};\n{}}}\n",
+                palette_css(palette)
+            )
+        };
+        block("dark", &RUSTY_TEAMS.dark) + &block("light", &RUSTY_TEAMS.light)
+    }
+
+    #[test]
+    fn palette_css_marks_translucent_colors_and_names_avatars() {
+        let css = palette_css(&RUSTY_TEAMS.dark);
+        assert!(css.starts_with("--background: #0f0f10;\n--surface: #161617;\n"));
+        assert!(css.contains("--selection: #ce6a3b66;\n"));
+        assert!(css.contains("--avatar-0: #9a4a22;\n"));
+        assert!(css.contains("--avatar-5: #2f6b63;\n"));
+        assert!(css.ends_with("--table-header: #ffffff0d;\n"));
+    }
+
+    /// Regenerates `crates/server/web/theme.css`: `cargo test -p app-ui-kit write_web_theme -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_web_theme() {
+        let css = format!(
+            "/* Generated from app_ui_kit::theme::RUSTY_TEAMS by the write_web_theme test. Do not edit. */\n:root {{\n{}}}\n@media (prefers-color-scheme: light) {{\n:root {{\n{}}}\n}}\n{}",
+            palette_css(&RUSTY_TEAMS.dark),
+            palette_css(&RUSTY_TEAMS.light),
+            chosen_theme_css()
+        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../server/web/theme.css");
+        std::fs::write(path, css).unwrap();
     }
 }

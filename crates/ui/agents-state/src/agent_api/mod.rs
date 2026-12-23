@@ -1,11 +1,12 @@
 pub mod body;
 pub mod bridge;
 mod demo;
-pub mod extras;
-pub mod image_scale;
 pub mod meetings;
 pub mod pending;
-pub mod source;
+pub mod source {
+    pub use agent_source::AppSource;
+}
+pub use agent_source::{extras, image_scale};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;

@@ -1,0 +1,269 @@
+/* Mail tab (features/mail/mail.js): folders beside the rail, then a folder's mail (rows sized like
+   the chat list's) and the reading pane. A phone shows one of the three at a time. */
+.mail-folders {
+  width: 240px;
+}
+
+.mail-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.mail-folder,
+.mail-row {
+  margin: 0 6px;
+  padding: 0 10px;
+  display: flex;
+  border-radius: 8px;
+  color: var(--text-muted);
+}
+
+.mail-folder.mail-subfolder {
+  padding-left: 32px;
+}
+
+.mail-folder {
+  height: 36px;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+}
+
+.mail-folder:hover,
+.mail-row:hover,
+a.mail-attachment:hover {
+  background: var(--row-hover);
+}
+
+.mail-folder.mail-selected,
+.mail-row.mail-selected {
+  background: var(--surface-raised);
+}
+
+.mail-folder-name,
+.mail-sender,
+.mail-row-subject,
+.mail-preview,
+.mail-attachment-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-folder.mail-selected,
+.mail-folder.mail-unread {
+  color: var(--foreground);
+}
+
+.mail-folder.mail-unread .mail-folder-name {
+  font-weight: 700;
+}
+
+.mail-folder-count {
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent-text);
+}
+
+.mail-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.mail-list {
+  flex: none;
+  width: min(360px, 45%);
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+}
+
+.mail-row {
+  padding: 8px 10px;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mail-row-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mail-sender {
+  font-size: 14px;
+  color: var(--text-strong);
+}
+
+.mail-unread .mail-sender {
+  font-weight: 700;
+  color: var(--foreground);
+}
+
+.mail-time {
+  flex: none;
+  font-size: 11px;
+}
+
+.mail-unread .mail-time {
+  color: var(--accent-text);
+}
+
+.mail-row-subject {
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+
+.mail-unread .mail-row-subject {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.mail-preview {
+  font-size: 12.5px;
+}
+
+.mail-status {
+  margin: 0;
+  padding: 8px 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mail-more {
+  display: block;
+  margin: 6px 16px 0;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.mail-more:hover {
+  background: var(--border-strong);
+}
+
+.mail-reader {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mail-empty {
+  margin: auto;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.mail-reader-header {
+  height: auto;
+  min-height: 52px;
+  padding-top: 8px;
+  padding-bottom: 4px;
+}
+
+.mail-subject {
+  overflow-wrap: anywhere;
+}
+
+.mail-meta {
+  flex: none;
+  padding: 0 16px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.mail-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.mail-from {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.mail-attachments {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 16px 10px;
+}
+
+.mail-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.mail-attachment-size {
+  flex: none;
+  color: var(--text-muted);
+}
+
+/* Mail is written for a light page: the frame's own canvas, whatever the app's theme. */
+.mail-frame {
+  flex: 1;
+  min-height: 0;
+  margin: 0 16px 16px;
+  border: 0;
+  border-radius: 6px;
+  color-scheme: light;
+  background: Canvas;
+}
+
+@media (max-width: 699px) {
+  .mail-folders,
+  .mail-list {
+    width: 100%;
+  }
+
+  .mail-list {
+    border-right: 0;
+  }
+
+  .mail-main.mail-reading .mail-list,
+  .mail-main:not(.mail-reading) .mail-reader {
+    display: none;
+  }
+
+  .mail-folder {
+    height: 44px;
+  }
+
+  .mail-more,
+  .mail-attachment {
+    height: 44px;
+  }
+
+  .mail-frame {
+    margin: 0;
+    border-radius: 0;
+  }
+}

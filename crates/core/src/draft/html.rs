@@ -832,10 +832,14 @@ fn custom_emoji_key(name: &str, source: &str) -> Option<String> {
         return None;
     }
     let url = url::Url::parse(source).ok()?;
-    let (id, _) = url
+    let (id, view) = url
         .path()
         .strip_prefix("/v1/objects/")?
         .split_once("/views/")?;
+    // teams-lite's emoji show `imgo` and cannot read a Teams org emoji: those stay `:name:` text.
+    if view == "imgo" {
+        return None;
+    }
     let key = format!("{name};{id}");
     chatsvc::custom_emoji(&key)?;
     Some(key)

@@ -298,7 +298,7 @@ fn event_item_url(event_id: &str) -> String {
 
 // Include `body` — series occurrences often have an empty bodyPreview while the
 // full HTML agenda lives in body.content (body_preview_text already falls back).
-const EVENT_DETAIL_SELECT: &str = "id,subject,body,bodyPreview,location,attendees,type,seriesMasterId,isOnlineMeeting,onlineMeeting,organizer,isAllDay,isCancelled";
+const EVENT_DETAIL_SELECT: &str = "id,subject,body,bodyPreview,location,attendees,type,seriesMasterId,isOnlineMeeting,onlineMeeting,organizer,isAllDay,isCancelled,originalStartTimeZone";
 
 fn event_details_url(event_id: &str) -> String {
     format!(
@@ -368,7 +368,7 @@ fn merge_detail_bodies(mut graph: Value, teams: Value) -> Value {
 
 impl<T: CardTransport> Calendar<T> {
     pub async fn create_event(&self, event: &NewEvent) -> Result<CreatedEvent> {
-        self.create_event_body(event, new_event_body(event)).await
+        self.create_event_body(new_event_body(event)).await
     }
 
     pub async fn create_event_with_join(
@@ -377,7 +377,7 @@ impl<T: CardTransport> Calendar<T> {
         join_url: &str,
     ) -> Result<CreatedEvent> {
         let mut created = self
-            .create_event_body(event, new_event_body_with_join(event, join_url))
+            .create_event_body(new_event_body_with_join(event, join_url))
             .await?;
         if created.join_url.is_none() {
             created.join_url = Some(join_url.to_owned());
@@ -385,8 +385,8 @@ impl<T: CardTransport> Calendar<T> {
         Ok(created)
     }
 
-    async fn create_event_body(&self, event: &NewEvent, body: Value) -> Result<CreatedEvent> {
-        let _ = event;
+    /// For a body the builders above do not make, such as an all-day event.
+    pub async fn create_event_body(&self, body: Value) -> Result<CreatedEvent> {
         let url = events_url();
         let request = Request::with_body(Method::Post, &url, body);
         let answer = self
@@ -1030,6 +1030,7 @@ mod tests {
         assert_eq!(sent[0].0, Method::Get);
         assert!(sent[0].1.contains("/me/events/AAMk%3D?"));
         assert!(sent[0].1.contains("bodyPreview"));
+        assert!(sent[0].1.contains("originalStartTimeZone"));
         assert!(sent[0].1.contains("body"));
     }
 

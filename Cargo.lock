@@ -110,6 +110,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-source"
+version = "0.12.0"
+dependencies = [
+ "chatsvc",
+ "chrono",
+ "graph",
+ "image",
+ "markup5ever 0.14.1",
+ "mcp",
+ "serde_json",
+ "store",
+ "teams-core",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "agents"
 version = "0.12.0"
 dependencies = [
@@ -338,6 +355,7 @@ dependencies = [
 name = "app-agents-state"
 version = "0.12.0"
 dependencies = [
+ "agent-source",
  "agents",
  "app-base",
  "app-state",
@@ -345,7 +363,6 @@ dependencies = [
  "chatsvc",
  "chrono",
  "gpui-kit",
- "image",
  "log",
  "mcp",
  "serde",
@@ -698,6 +715,7 @@ dependencies = [
 name = "app-state"
 version = "0.12.0"
 dependencies = [
+ "agent-source",
  "app-base",
  "app-call-model",
  "app-demo",
@@ -734,6 +752,7 @@ dependencies = [
 name = "app-ui-kit"
 version = "0.12.0"
 dependencies = [
+ "agent-source",
  "anyhow",
  "app-base",
  "chatsvc",
@@ -1217,6 +1236,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http",
@@ -1231,8 +1251,10 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1515,7 +1537,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.28.0",
  "url",
  "uuid",
  "zbus 5.19.0",
@@ -1816,7 +1838,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.28.0",
  "url",
  "uuid",
 ]
@@ -3037,6 +3059,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "env_filter"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
+dependencies = [
+ "log",
+ "regex",
+]
+
+[[package]]
+name = "env_logger"
+version = "0.11.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "env_filter",
+ "jiff",
+ "log",
 ]
 
 [[package]]
@@ -4645,6 +4690,7 @@ version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "log",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -9308,7 +9354,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.28.0",
  "tower-layer",
  "tower-service",
  "url",
@@ -10066,6 +10112,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "teams-server"
+version = "0.12.0"
+dependencies = [
+ "agent-source",
+ "axum",
+ "base64 0.22.1",
+ "browser",
+ "chatsvc",
+ "chrono",
+ "clap",
+ "directories",
+ "env_logger",
+ "futures-util",
+ "graph",
+ "html5ever 0.29.1",
+ "image",
+ "log",
+ "mcp",
+ "percent-encoding",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "ring",
+ "rusqlite",
+ "scraper",
+ "serde",
+ "serde_json",
+ "session",
+ "store",
+ "subtle",
+ "teams-core",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10305,7 +10387,19 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
- "tungstenite",
+ "tungstenite 0.28.0",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite 0.29.0",
 ]
 
 [[package]]
@@ -10818,6 +10912,22 @@ dependencies = [
  "sha1",
  "thiserror 2.0.21",
  "utf-8",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

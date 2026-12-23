@@ -483,6 +483,20 @@ async fn post_message_sends_rich_text_to_the_reply_thread_and_returns_the_arriva
     assert_eq!(body["imdisplayname"], "Daniel");
     assert_eq!(body["properties"], properties);
     assert_eq!(body["amsreferences"], serde_json::json!([]));
+    let ams = ["0-weu-d1-0123".to_owned()];
+    Messages::with_transport(&mock, "emea")
+        .post_message_with_references(
+            &ConversationRef::chat("19:c@thread.v2"),
+            "<p>hi</p>",
+            "Daniel",
+            &properties,
+            &ams,
+        )
+        .await
+        .unwrap();
+    let requests = mock.requests.lock().unwrap().clone();
+    let body = requests[1].body.as_ref().unwrap();
+    assert_eq!(body["amsreferences"], serde_json::json!(["0-weu-d1-0123"]));
     let client_message_id = body["clientmessageid"].as_str().unwrap();
     assert!((2..=19).contains(&client_message_id.len()));
     assert!(

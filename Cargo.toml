@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/agent-source",
     "crates/agents",
     "crates/app",
     "crates/browser",
@@ -9,6 +10,7 @@ members = [
     "crates/core",
     "crates/graph",
     "crates/mcp",
+    "crates/server",
     "crates/session",
     "crates/store",
     "crates/webview",
@@ -42,6 +44,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 url = "2"
 uuid = { version = "1", default-features = false, features = ["v4"] }
 
+agent-source = { path = "crates/agent-source" }
 app-base = { path = "crates/ui/base" }
 app-agents-state = { path = "crates/ui/agents-state" }
 app-calendar-state = { path = "crates/ui/calendar-state" }

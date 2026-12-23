@@ -71,6 +71,9 @@ pub struct Request {
     pub body: Option<Value>,
     pub binary: bool,
     pub anonymous: bool,
+    /// The URL came from someone else (a message, a card): only a public host may answer, and the
+    /// page never sends it, nor any request batched with it.
+    pub public_only: bool,
     pub body_base64: Option<String>,
     pub body_tokens: Vec<BodyToken>,
     pub signalr: Option<SignalrExchange>,
@@ -108,6 +111,7 @@ impl Request {
             body: None,
             binary: false,
             anonymous: false,
+            public_only: false,
             body_base64: None,
             body_tokens: Vec::new(),
             signalr: None,
@@ -199,6 +203,7 @@ impl Request {
             body: Some(body),
             binary: false,
             anonymous: false,
+            public_only: false,
             body_base64: None,
             body_tokens: Vec::new(),
             signalr: None,

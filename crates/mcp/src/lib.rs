@@ -19,14 +19,15 @@ pub use hub::{
 pub use outcomes::{LISTEN_WINDOW, UnseenOutcome};
 pub use policy::{Access, AgentPolicy, ConversationKind, DEFAULT_PORT};
 pub use remote::{ListedTool, ToolSession};
-pub use server::{ServerError, ServerHandle, start};
+pub use server::{ServerError, ServerHandle, ServerOptions, start, start_with};
 pub use settings::{
     load as load_policy, load_or_create_token, regenerate_token, save as save_policy,
 };
 pub use source::{
     BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo, ImageInfo, ImageKind,
-    LinkInfo, Meeting, MeetingDraft, MentionInfo, MessageExtras, PersonAvailability, QuoteInfo,
-    ReactionInfo, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
+    LinkInfo, MailAttachmentInfo, MailContent, MailItem, Meeting, MeetingDraft, MentionInfo,
+    MessageExtras, PersonAvailability, QuoteInfo, ReactionInfo, SourceError, SourceFuture,
+    TeamsSource, Transcript, TranscriptTurn,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

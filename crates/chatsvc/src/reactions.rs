@@ -12,6 +12,8 @@ const MAX_TONE: u8 = 5;
 const CUSTOM_EMOJI_SEPARATOR: char = ';';
 const AMS_OBJECTS_BASE: &str = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/";
 const CUSTOM_EMOJI_VIEW: &str = "/views/imgt2_anim";
+const TEAMS_LITE_PREFIX: &str = "tlcustom-";
+const MAX_TEAMS_LITE_KEY_BYTES: usize = 512;
 
 type Index = HashMap<&'static str, Vec<&'static str>>;
 
@@ -53,6 +55,16 @@ fn split_tone(glyph: &str) -> (String, Option<u32>) {
     (base, tone)
 }
 
+/// teams-lite's emoji: `tlcustom-` and the address of its picture, sent back as it is.
+fn is_teams_lite_key(key: &str) -> bool {
+    key.strip_prefix(TEAMS_LITE_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+        && key.len() <= MAX_TEAMS_LITE_KEY_BYTES
+        && !key
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
 /// Teams sends a toned reaction as `{diverse id}-tone{n}`, so 👍🏼 is `yes-tone2`, not `like`.
 /// Whether Teams offers skin tones for the emoji `key`: a person, drawn as that glyph, never a
 /// picture that only borrows it.
@@ -61,7 +73,7 @@ pub fn is_diverse_emoji(key: &str) -> bool {
 }
 
 pub fn reaction_key(glyph: &str) -> Option<String> {
-    if custom_emoji(glyph).is_some() {
+    if custom_emoji(glyph).is_some() || is_teams_lite_key(glyph) {
         return Some(glyph.to_owned());
     }
     let (base, tone) = split_tone(glyph);
@@ -78,7 +90,7 @@ pub fn reaction_key(glyph: &str) -> Option<String> {
 
 /// Graph reads a toned reaction back without its tone, so removing one also clears the plain keys.
 pub fn reaction_keys(glyph: &str) -> Vec<String> {
-    if custom_emoji(glyph).is_some() {
+    if custom_emoji(glyph).is_some() || is_teams_lite_key(glyph) {
         return vec![glyph.to_owned()];
     }
     let (base, tone) = split_tone(glyph);
@@ -202,6 +214,23 @@ mod tests {
         let key = "turtle_baloon;0-nde-d2-eb18d74d0e7acd4b26c5c3ce164eb92a";
         assert_eq!(reaction_key(key).as_deref(), Some(key));
         assert_eq!(reaction_keys(key), [key]);
+    }
+
+    #[test]
+    fn teams_lite_emoji_react_with_their_own_key() {
+        let key = "tlcustom-https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-ab/views/imgo#party";
+        assert_eq!(reaction_key(key).as_deref(), Some(key));
+        assert_eq!(reaction_keys(key), [key]);
+        let long = format!("tlcustom-{}", "a".repeat(512));
+        for refused in [
+            "tlcustom-",
+            "tlcustom-a b",
+            "tlcustom-a\u{7}",
+            long.as_str(),
+        ] {
+            assert_eq!(reaction_key(refused), None, "{refused}");
+            assert!(reaction_keys(refused).is_empty(), "{refused}");
+        }
     }
 
     #[test]

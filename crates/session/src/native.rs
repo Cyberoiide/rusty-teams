@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::app::{App, is_on_origin};
+use crate::public_host::{PublicResolver, is_public_target, public_client};
 use crate::request::{ApiResponse, Method, Request};
 use crate::scope::Scope;
 use crate::session::Session;
@@ -81,6 +82,8 @@ impl SharedFailure {
 /// Sends requests from Rust; the app tab is asked only for an access token, which stays in memory until shortly before it expires.
 pub(crate) struct NativeHttp {
     client: reqwest::Client,
+    /// For `public_only` requests: public addresses and checked redirects.
+    public: reqwest::Client,
     tokens: Mutex<HashMap<TokenKey, HeldToken>>,
     /// One lookup per scope at a time: callers that miss together share its answer.
     lookups: Mutex<HashMap<TokenKey, Arc<tokio::sync::Mutex<()>>>>,
@@ -91,12 +94,15 @@ pub(crate) struct NativeHttp {
     timeout: Duration,
     /// Hosts a direct request did not reach: the page sends to them until then.
     down_until: Mutex<HashMap<String, Instant>>,
+    /// Answers the next requests instead of the network.
+    #[cfg(test)]
+    pub(crate) scripted: Mutex<std::collections::VecDeque<ApiResponse>>,
 }
 
 /// How long the page path sends alone after a direct request could not connect.
 const DIRECT_DOWN_FOR: Duration = Duration::from_secs(180);
 /// A TLS handshake that stalls must not hold a request for the whole timeout.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BAD_BASE64: &str = "request body is no valid base64";
 /// Start of the reason when there was no connection at all, so nothing was sent.
 const NOT_CONNECTED: &str = "not connected";
@@ -104,8 +110,9 @@ const NOT_CONNECTED: &str = "not connected";
 /// True when the page may send this request again: the direct one never reached the server,
 /// or it is a GET that is safe to repeat. A write that timed out or lost its connection may
 /// have arrived, sending it again could post a message twice.
+/// A `public_only` request never goes to the page.
 pub(crate) fn page_may_retry(request: &Request, answer: &ApiResponse) -> bool {
-    if answer.status != 0 {
+    if answer.status != 0 || request.public_only {
         return false;
     }
     let Some(reason) = answer.body.as_str() else {
@@ -137,14 +144,18 @@ impl NativeHttp {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
+        let public = public_client(timeout, PublicResolver).ok()?;
         Some(NativeHttp {
             client,
+            public,
             tokens: Mutex::new(HashMap::new()),
             lookups: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             max_bytes,
             timeout,
             down_until: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            scripted: Mutex::default(),
         })
     }
 
@@ -346,11 +357,9 @@ impl NativeHttp {
             }
             answers.extend(join_all(pending).await);
         }
-        if requests
-            .iter()
-            .zip(&answers)
-            .any(|(request, answer)| !request.anonymous && answer.status == 401)
-        {
+        if requests.iter().zip(&answers).any(|(request, answer)| {
+            answer.status == 401 && !request.anonymous && !request.public_only
+        }) {
             self.forget(scope);
         }
         Some(answers)
@@ -408,6 +417,10 @@ impl NativeHttp {
     }
 
     async fn execute(&self, request: &Request, credential: Option<&(App, String)>) -> ApiResponse {
+        #[cfg(test)]
+        if let Some(answer) = self.scripted.lock().unwrap().pop_front() {
+            return answer;
+        }
         // a body that is no base64 went out empty before, and a 200 then looked like success
         if let Some(encoded) = &request.body_base64
             && STANDARD.decode(encoded).is_err()
@@ -435,7 +448,8 @@ impl NativeHttp {
                 // only no connection says the direct route is down, a slow host or a
                 // big upload that times out does not
                 let never_sent = error.is_connect() && !answered;
-                if never_sent {
+                // a host anyone names says nothing about the route to Teams
+                if never_sent && !request.public_only {
                     self.mark_down(&request.url);
                 }
                 // the source chain says what failed (reset, timeout, tls), the top line only "error sending request"
@@ -468,6 +482,11 @@ impl NativeHttp {
         credential: Option<&(App, String)>,
         answered: &mut bool,
     ) -> reqwest::Result<ApiResponse> {
+        if request.public_only
+            && !reqwest::Url::parse(&request.url).is_ok_and(|url| is_public_target(&url))
+        {
+            return Ok(refused_not_public());
+        }
         let timeout = self.timeout + upload_timeout(request);
         let mut url = request.url.clone();
         let mut verb = request.method;
@@ -495,7 +514,9 @@ impl NativeHttp {
                 .await?;
             *answered = true;
             let status = response.status().as_u16();
-            if is_redirect(status)
+            // The public client follows its redirects itself, checking each target.
+            if !request.public_only
+                && is_redirect(status)
                 && redirects < MAX_REDIRECTS
                 && let Some(next) = redirect_url(&url, &response)
             {
@@ -529,16 +550,21 @@ impl NativeHttp {
             .get("Retry-After")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let cap = if request.public_only {
+            self.max_bytes.min(MAX_PUBLIC_BYTES)
+        } else {
+            self.max_bytes
+        };
         if request.binary && response.status().is_success() {
             let content_type = response
                 .headers()
                 .get("Content-Type")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let bytes = match read_bounded(&mut response, self.max_bytes).await? {
+            let bytes = match read_bounded(&mut response, cap).await? {
                 Ok(bytes) => bytes,
                 Err(size) => {
-                    return Ok(too_large(size, self.max_bytes));
+                    return Ok(too_large(size, cap));
                 }
             };
             let body = json!({"base64": STANDARD.encode(&bytes), "contentType": content_type});
@@ -553,10 +579,10 @@ impl NativeHttp {
             .get("Location")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let bytes = match read_bounded(&mut response, self.max_bytes).await? {
+        let bytes = match read_bounded(&mut response, cap).await? {
             Ok(bytes) => bytes,
             Err(size) => {
-                return Ok(too_large(size, self.max_bytes));
+                return Ok(too_large(size, cap));
             }
         };
         let text = String::from_utf8(bytes)
@@ -587,8 +613,12 @@ impl NativeHttp {
         request: &Request,
         send: SendOnce<'_>,
     ) -> reqwest::Result<reqwest::Response> {
-        let mut builder = self
-            .client
+        let client = if request.public_only {
+            &self.public
+        } else {
+            &self.client
+        };
+        let mut builder = client
             .request(reqwest_method(send.verb), send.url)
             .timeout(send.timeout);
         let mut has_content_type = false;
@@ -761,6 +791,9 @@ fn too_large(size: u64, max_bytes: u64) -> ApiResponse {
     }
 }
 
+/// The download cap of a `public_only` request: its host is anyone a message names.
+const MAX_PUBLIC_BYTES: u64 = 10 * 1024 * 1024;
+
 fn trace_token(line: &str) {
     if let Some(trace) = current() {
         trace.token(line.to_owned());
@@ -776,13 +809,26 @@ pub fn ensure_crypto_provider() {
     }
 }
 
+/// The answer to a `public_only` request that may not be sent.
+pub(crate) fn refused_not_public() -> ApiResponse {
+    ApiResponse {
+        status: 0,
+        body: Value::String("refused: only a public https host may answer this".to_owned()),
+        retry_after: None,
+    }
+}
+
 /// Page-only: websocket exchanges, tokens spliced into bodies, and app-origin calls that may rely on its cookies.
+/// An anonymous request needs no cookies, and its URL may be spelled in any way a parser accepts.
 fn eligible(request: &Request) -> bool {
     request.signalr.is_none()
         && request.augloop.is_none()
         && request.body_tokens.is_empty()
-        && request.url.starts_with("https://")
-        && !needs_page_cookies(&request.url)
+        && if request.anonymous {
+            reqwest::Url::parse(&request.url).is_ok_and(|url| url.scheme() == "https")
+        } else {
+            request.url.starts_with("https://") && !needs_page_cookies(&request.url)
+        }
 }
 
 fn needs_page_cookies(url: &str) -> bool {
@@ -966,6 +1012,110 @@ mod tests {
             .unwrap();
         assert_eq!(answer.status, 200);
         assert!(server.await.unwrap().contains("content-length: 0"));
+    }
+
+    #[tokio::test]
+    async fn an_endless_download_is_refused_without_reading_it_all() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![0; 4096];
+            socket.read(&mut head).await.unwrap();
+            let start = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(start).await.unwrap();
+            let chunk = [b"1000\r\n".as_slice(), &[b'x'; 0x1000], b"\r\n"].concat();
+            let mut sent = 0;
+            // Writes until the client hangs up.
+            while socket.write_all(&chunk).await.is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let request = Request::anonymous_binary_get(&url, Vec::new());
+        let answer = http.execute(&request, None).await;
+        assert_eq!(answer.status, 413, "{:?}", answer.body);
+        assert!(server.await.unwrap() < 64 << 20);
+    }
+
+    /// Names nothing, so no test request leaves this machine.
+    struct NoAddress;
+
+    impl reqwest::dns::Resolve for NoAddress {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async { Err("no address".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_spelling_of_a_public_only_url_reaches_the_page() {
+        let tab = crate::test_tab::ScriptedTab::answering(Vec::new());
+        let config = crate::session::SessionConfig::default();
+        let session = Session::with_transport(tab.clone(), config).await.unwrap();
+        let mut http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        http.public = public_client(Duration::from_secs(5), NoAddress).unwrap();
+        for url in [
+            "HTTPS://evil.example/a.png",
+            "https:/evil.example/a.png",
+            "https:\\\\evil.example/a.png",
+            " https://evil.example/a.png",
+            "https://teams.cloud.microsoft/v2/",
+        ] {
+            let request = public_only(url);
+            let answers = http
+                .run(&session, &[&request], &Scope::graph("x"), false)
+                .await;
+            assert_eq!(answers.expect(url)[0].status, 0, "{url}");
+        }
+        assert!(tab.expressions().is_empty());
+    }
+
+    fn public_only(url: &str) -> Request {
+        Request {
+            public_only: true,
+            ..Request::anonymous_binary_get(url, Vec::new())
+        }
+    }
+
+    /// File transfers may go through a proxy or a network with private addresses.
+    #[tokio::test]
+    async fn a_file_transfer_uses_the_normal_client_without_a_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = vec![0; 4096];
+                let read = socket.read(&mut head).await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                heads.push(String::from_utf8_lossy(&head[..read]).to_lowercase());
+            }
+            heads
+        });
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let credential = (App::Teams, "secret".to_owned());
+        // The strict client refuses this address.
+        let refused = http.execute(&public_only(&url), None).await;
+        assert_eq!(refused.status, 0);
+        for request in [
+            Request::anonymous_binary_get(&url, Vec::new()),
+            Request::anonymous_bytes(Method::Put, &url, Vec::new(), "b2s=".to_owned()),
+        ] {
+            let answer = http.execute(&request, Some(&credential)).await;
+            assert_eq!(answer.status, 200, "{:?}", answer.body);
+        }
+        for head in server.await.unwrap() {
+            assert!(!head.contains("authorization"), "{head}");
+        }
     }
 
     /// A port that refuses connections while the socket lives. A port that was only given back can

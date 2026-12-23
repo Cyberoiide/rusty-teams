@@ -5,29 +5,14 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use teams_core::EmoticonTag;
-
+pub use agent_source::emoticons::{Emoticon, send_tag};
+use agent_source::emoticons::{SKIN_TONES, base_glyph, catalog, lookup};
 pub use presentation::{emoji_presentation, jumbo_presentation, shows_as_emoji};
 pub use strip::{StripImages, StripLoader, StripSource, split_strip};
 
-const CATALOG: &str = include_str!("../../../../app/assets/emoticons.tsv");
 const ASSET_BASE: &str = chatsvc::teams_cdn::EMOTICON_BASE_URL;
 const ASSET_SIZE: u32 = 100;
 const FRAMES_PER_SECOND: u64 = 24;
-const VARIATION_SELECTOR: char = '\u{fe0f}';
-const SKIN_TONES: std::ops::RangeInclusive<char> = '\u{1f3fb}'..='\u{1f3ff}';
-const TONE_NAMES: [&str; 5] = ["light", "medium light", "medium", "medium dark", "dark"];
-const TONE_ID_MARKER: &str = "-tone";
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Emoticon {
-    pub id: &'static str,
-    pub unicode: &'static str,
-    etag: &'static str,
-    frames: u32,
-    diverse: bool,
-    description: &'static str,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedEmoticon {
@@ -54,33 +39,6 @@ impl ResolvedEmoticon {
     pub fn loop_duration(&self) -> Duration {
         Duration::from_millis(u64::from(self.emoticon.frames) * 1000 / FRAMES_PER_SECOND)
     }
-}
-
-fn catalog() -> &'static [Emoticon] {
-    static PARSED: OnceLock<Vec<Emoticon>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        CATALOG
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split('\t');
-                Some(Emoticon {
-                    id: fields.next()?,
-                    unicode: fields.next()?,
-                    etag: fields.next()?,
-                    frames: fields.next()?.parse().ok()?,
-                    diverse: fields.next()? == "1",
-                    description: fields.next()?,
-                })
-            })
-            .collect()
-    })
-}
-
-fn skin_tone(glyph: &str) -> Option<u32> {
-    glyph
-        .chars()
-        .find(|character| SKIN_TONES.contains(character))
-        .map(|tone| tone as u32 - *SKIN_TONES.start() as u32 + 1)
 }
 
 pub const SKIN_TONE_COUNT: u8 = 5;
@@ -115,31 +73,9 @@ pub fn with_tone(glyph: &str, tone: u8) -> String {
     chatsvc::insert_skin_tone(&base, tone)
 }
 
-fn base_glyph(glyph: &str) -> String {
-    glyph
-        .chars()
-        .filter(|character| *character != VARIATION_SELECTOR && !SKIN_TONES.contains(character))
-        .collect()
-}
-
 pub fn resolve(id: Option<&str>, glyph: &str) -> Option<ResolvedEmoticon> {
-    let base = base_glyph(glyph);
-    let id = id.map(|id| id.split_once(TONE_ID_MARKER).map_or(id, |(base, _)| base));
-    let by_id = id.and_then(|id| catalog().iter().find(|emoticon| emoticon.id == id));
-    let by_unicode = || {
-        let mut matches = catalog().iter().filter(|emoticon| emoticon.unicode == base);
-        let first = matches.next()?;
-        Some(
-            std::iter::once(first)
-                .chain(matches)
-                .find(|emoticon| emoticon.diverse)
-                .unwrap_or(first),
-        )
-    };
-    Some(ResolvedEmoticon {
-        emoticon: by_id.or_else(by_unicode)?,
-        tone: skin_tone(glyph),
-    })
+    let (emoticon, tone) = lookup(id, glyph)?;
+    Some(ResolvedEmoticon { emoticon, tone })
 }
 
 /// Size of the still images drawn over emoji in message text; reactions use the same files.
@@ -173,35 +109,6 @@ fn first_characters() -> &'static HashSet<char> {
 fn known_glyphs() -> &'static HashSet<&'static str> {
     static PARSED: OnceLock<HashSet<&'static str>> = OnceLock::new();
     PARSED.get_or_init(|| catalog().iter().map(|emoticon| emoticon.unicode).collect())
-}
-
-pub fn send_tag(glyph: &str) -> Option<EmoticonTag> {
-    let resolved = resolve(None, glyph)?;
-    let emoticon = resolved.emoticon;
-    let (id, title, suffix) = match resolved.tone.filter(|_| emoticon.diverse) {
-        Some(tone) => (
-            format!("{}{TONE_ID_MARKER}{tone}", emoticon.id),
-            format!(
-                "{} with {} skin tone",
-                emoticon.description,
-                TONE_NAMES[tone as usize - 1]
-            ),
-            format!("_s{}", tone + 1),
-        ),
-        None => (
-            emoticon.id.to_owned(),
-            emoticon.description.to_owned(),
-            String::new(),
-        ),
-    };
-    Some(EmoticonTag {
-        id,
-        title,
-        image_url: format!(
-            "{ASSET_BASE}/{}/default/{{size}}_f{suffix}.png",
-            emoticon.id
-        ),
-    })
 }
 
 #[cfg(test)]
@@ -241,22 +148,6 @@ mod tests {
         assert_eq!(resolve(Some("unknown"), "❤️").unwrap().emoticon.id, "heart");
         assert_eq!(resolve(None, "👍").unwrap().emoticon.id, "yes");
         assert!(resolve(None, "x").is_none());
-    }
-
-    #[test]
-    fn send_tags_carry_the_tone_id_and_toned_image() {
-        let heart = send_tag("❤️").unwrap();
-        assert_eq!(
-            (heart.id.as_str(), heart.title.as_str()),
-            ("heart", "Heart")
-        );
-        assert!(heart.image_url.ends_with("/heart/default/{size}_f.png"));
-        let thumb = send_tag("👍🏼").unwrap();
-        assert_eq!(thumb.id, "yes-tone2");
-        assert_eq!(thumb.title, "Yes with medium light skin tone");
-        assert!(thumb.image_url.ends_with("/yes/default/{size}_f_s3.png"));
-        assert_eq!(send_tag("👍").unwrap().id, "yes");
-        assert_eq!(resolve(Some("yes-tone2"), "👍🏼").unwrap().emoticon.id, "yes");
     }
 
     #[test]
