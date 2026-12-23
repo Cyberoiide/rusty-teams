@@ -179,6 +179,10 @@
   background: var(--row-hover);
 }
 
+.channels-row-link > .icon {
+  flex: none;
+}
+
 .channels-body {
   position: relative;
   flex: 1;
@@ -194,7 +198,9 @@
   flex-direction: column;
 }
 
+/* drawPosts keeps the place itself, also in Safari, which has no scroll anchoring. */
 .channels-scroll {
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -229,6 +235,11 @@
   font-size: 14px;
   font-weight: 700;
   color: var(--foreground);
+}
+
+/* The card has the subject over the author, as post_card.rs. */
+.channels-card .message-content-subject {
+  display: none;
 }
 
 .channels-card .msg-row {

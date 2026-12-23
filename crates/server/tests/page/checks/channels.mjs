@@ -20,7 +20,7 @@ export function routes(mock) {
 
 function post(id, minutes, { subject = null, replies = [], hidden = [], last = minutes } = {}) {
   return {
-    root: message(0, { id, at: at(minutes), spans: text(`post ${id}`), ...person("Mara Lindqvist", "u-mara") }),
+    root: message(0, { id, subject, at: at(minutes), spans: text(`post ${id}`), ...person("Mara Lindqvist", "u-mara") }),
     subject,
     replies,
     reply_count: replies.length + hidden.length,
@@ -44,7 +44,7 @@ function data() {
         channels: [
           channel(GENERAL, "General", false, 0),
           channel(DESIGN, "Design", true, 2),
-          channel(RANDOM, "Random", true, 0),
+          { ...channel(RANDOM, "Random", true, 0), private: true },
           channel(PAGED, "Paged", false, 0),
         ],
       },
@@ -58,7 +58,7 @@ function data() {
       [RANDOM]: [],
     },
     // The thread of p1: root first, then the replies, oldest first.
-    thread: () => [post("p1", 10).root, reply("r1", 11, "Lea Brandt"), ...replies],
+    thread: () => [post("p1", 10, { subject: "Launch week plan" }).root, reply("r1", 11, "Lea Brandt"), ...replies],
     files: [
       { name: "Checklist.docx", url: "https://example.com/checklist", size: 2048, modified_at: at(1), modified_by: "Mara Lindqvist", folder: false },
       { name: "Assets", url: "https://example.com/assets", size: 0, modified_at: null, modified_by: null, folder: true },
@@ -109,9 +109,10 @@ function serve(mock, state) {
   mock.route("GET", /^\/api\/channels\/([^/]+)\/tabs$/, known(() => ({ body: { tabs: state.tabs } })));
 }
 
-export default async function ({ mock, page, check, quiet, start, count }) {
+export default async function ({ mock, page, check, quiet, hold, start, count }) {
   const state = data();
   serve(mock, state);
+  mock.route("GET", "/api/custom-emoji", () => ({ body: { emoji: [{ name: "grouse", alias_of: "", content_type: "image/png", width: 8, height: 8, source: "upload", added_ms: 1 }] } }));
   const go = async (hash) => {
     await page.ev((to) => void (location.hash = to), hash);
     await quiet();
@@ -156,6 +157,8 @@ export default async function ({ mock, page, check, quiet, start, count }) {
       JSON.stringify(rows) === JSON.stringify([["General", false, ""], ["Design", true, "2"], ["Random", true, ""], ["Paged", false, ""]]),
     rows,
   );
+  const locks = await page.ev(() => [...document.querySelectorAll(".channels-row")].map((row) => Boolean(row.querySelector('[aria-label="Private"]'))));
+  check("a private channel has a lock", locks.join() === "false,false,true,false", locks);
   const bold = await page.ev(() => getComputedStyle(document.querySelectorAll(".channels-name")[1]).fontWeight);
   check("an unread name is bold", Number(bold) >= 700, bold);
 
@@ -175,6 +178,15 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   check("post cards, newest activity first", cards.map(({ root }) => root).join() === "post p2,post p1", cards);
   const p1 = cards[1] || {};
   check("a card shows its subject and its shown replies", p1.subject === "Launch week plan" && p1.replies === 3, p1);
+  const subjectsIn = (selector) =>
+    page.ev(
+      (to) =>
+        [...document.querySelectorAll(`${to} *`)].filter(
+          (node) => node.childElementCount === 0 && node.textContent === "Launch week plan" && node.getClientRects().length > 0,
+        ).length,
+      selector,
+    );
+  check("a card shows its subject once", (await subjectsIn(".channels-main")) === 1);
   check("the hidden replies are a link to the thread", p1.link === "1 reply from Lea" && p1.href === `#/teams/${enc(GENERAL)}/post/p1`, p1);
   const tabs = await page.ev(() =>
     [...document.querySelectorAll(".channels-main .tabs .tab")].map((tab) => [tab.textContent, tab.getAttribute("href"), tab.target, tab.rel]),
@@ -252,6 +264,7 @@ export default async function ({ mock, page, check, quiet, start, count }) {
     document.querySelectorAll(".channels-runway .bubble").length,
   ]);
   check("it shows the root and every reply, with a way back", thread.join() === `#/teams/${enc(GENERAL)},Back to channel,5`, thread);
+  check("a thread shows its subject once", (await subjectsIn(".channels-main")) === 1);
   check("the reply box starts empty", (await valueOf(REPLY_BOX)) === "");
   await typeIn(REPLY_BOX, "a reply");
   await go(`#/teams/${enc(GENERAL)}`);
@@ -310,7 +323,12 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   check("a level is PUT, then the list fetched again", put.length === 1 && put[0].body.level === "off" && put[0].body.include_replies === false && count(taken, "GET /api/teams") >= 1, taken);
   undo = mock.route("PUT", api(GENERAL, "/notifications"), () => ({ status: 503, body: { error: "teams not signed in" } }));
   await page.ev(() => document.querySelector(".channels-row .channels-row-more").click());
-  await page.ev(() => [...document.querySelectorAll(".menu .menu-item")].find((line) => line.textContent === "Include thread replies").click());
+  const whileOff = await page.ev(() => {
+    const line = [...document.querySelectorAll(".menu .menu-item")].at(-1);
+    return [line.textContent, line.disabled, line.getAttribute("aria-checked")];
+  });
+  check("Off has no thread replies to include", whileOff.join() === "Include thread replies,true,false", whileOff);
+  await page.ev(() => [...document.querySelectorAll(".menu .menu-item")].find((line) => line.textContent === "Activity only").click());
   await quiet();
   undo();
   check("a change that failed says so", (await page.ev(() => document.querySelector(".toast")?.textContent)) === "Couldn't change notifications");
@@ -395,6 +413,191 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   await quiet();
   const top = await page.ev(() => document.querySelector(".channels-main .timeline").scrollTop);
   check("a thread opens at its end, and a change leaves the reader where they are", end && top === 100, [end, top]);
+
+  state.thread = thread0;
+
+  // A send without a clear answer: Teams is asked what became of it.
+  const lost = () => ({ status: 502, body: {} });
+  await go(`#/teams/${enc(GENERAL)}`);
+  for (const [name, hash, path, boxOf, button] of [
+    ["post", "", "/posts", POST_BOX, ".channels-box .composer-send"],
+    ["reply", "/post/p1", "/posts/p1/replies", REPLY_BOX, ".channels-main .timeline ~ .composer .composer-send"],
+  ]) {
+    await go(`#/teams/${enc(GENERAL)}${hash}`);
+    if (name === "post" && (await seen(".channels-start"))) await click(".channels-start");
+    await typeIn(boxOf, `lost ${name}`);
+    undo = mock.route("POST", api(GENERAL, path), lost);
+    mock.take();
+    await click(button);
+    await quiet();
+    undo();
+    taken = lines();
+    const sent = taken.indexOf(`POST ${api(GENERAL, path)}`);
+    check(`an unclear ${name} is followed by a sync`, sent >= 0 && taken.indexOf(`POST ${api(GENERAL, "/sync")}`) > sent && times(taken, `POST ${api(GENERAL, path)}`) === 1, taken);
+  }
+
+  // A post that never came, then an own one: the channel is not read.
+  await go(`#/teams/${enc(DESIGN)}`);
+  Object.assign(design, { unread: true, at: at(300) });
+  const undoSync = mock.route("POST", api(DESIGN, "/sync"), () => ({ status: 502, body: { error: "teams" } }));
+  undo = mock.route("POST", api(DESIGN, "/posts"), () => {
+    state.posts[DESIGN].push(post("own", 301));
+    design.at = at(301);
+    return { status: 201, body: { id: "own" } };
+  });
+  mock.take();
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  await click(".channels-start");
+  await typeIn(POST_BOX, "mine");
+  await click(".channels-box .composer-send");
+  await quiet();
+  undo();
+  mock.tell({ type: "changed", chat: DESIGN });
+  await quiet();
+  const firstPost = () => page.ev(() => document.querySelector(".channels-card .channels-root .body").firstChild.data);
+  taken = lines();
+  check("an own post after a failed sync does not mark the channel read", (await firstPost()) === "post own" && times(taken, `POST ${api(DESIGN, "/read")}`) === 0, taken);
+  undoSync();
+  await page.ev(() => document.querySelector(".channels-main .chat-notice .notice-action").click());
+  await quiet();
+  check("a sync that works does", count(mock.take(), `POST ${api(DESIGN, "/read")}`) === 1);
+  // Someone answers later than the own post: read again, by the time of the list.
+  Object.assign(design, { unread: true, at: at(302) });
+  state.posts[DESIGN].push(post("late", 302));
+  mock.tell({ type: "changed", chat: DESIGN });
+  await quiet();
+  check("and the next message is read too", count(mock.take(), `POST ${api(DESIGN, "/read")}`) === 1);
+
+  // Cards keep their place and their nodes while others move.
+  const many = Array.from({ length: 30 }, (_, i) => post(`x${i}`, 400 - i));
+  state.posts[RANDOM] = many;
+  await go(`#/teams/${enc(RANDOM)}`);
+  const place = (mark) =>
+    page.ev((set) => {
+      const scroll = document.querySelector(".channels-scroll");
+      if (set) scroll.scrollTop = 700;
+      const edge = scroll.getBoundingClientRect().top;
+      const cards = [...document.querySelectorAll(".channels-card")];
+      const card = set ? cards.find((node) => node.getBoundingClientRect().bottom > edge) : cards.find((node) => node.dataset.mark);
+      if (set) card.dataset.mark = "yes";
+      return [card?.querySelector(".body").firstChild.data, Math.round(card?.getBoundingClientRect().top)];
+    }, mark);
+  const placed = await place(true);
+  await page.ev(() => void (window.kept = document.querySelector(".channels-main .tab")));
+  Object.assign(many[20], { replies: [reply("rx", 500, "Lea Brandt")], reply_count: 1, last_at: at(500) });
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  const still = await place(false);
+  check("a card that moves to the top leaves the others in place", (await firstPost()) === "post x20" && placed.join() === still.join(), [placed, still]);
+  check("the header keeps its nodes over a refresh", await page.ev(() => window.kept.isConnected));
+
+  // An own reaction: its thread is read again, however far back. An emoji of the pack has its own route.
+  const KEY = "tlcustom-https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-test-9/views/imgo#wave";
+  many[0].root.reactions = [
+    { emoji: "👍", label: null, count: 1, mine: false, supported: true },
+    { emoji: KEY, label: "wave", custom: true, count: 1, mine: false, supported: false },
+  ];
+  await go("#/teams");
+  await go(`#/teams/${enc(RANDOM)}`);
+  const target = `/api/chats/${enc(RANDOM)}/messages/x0`;
+  mock.route("PUT", `${target}/reactions/${enc("👍")}`, () => ({ status: 204 }));
+  mock.route("PUT", `${target}/custom-reactions`, () => ({ status: 204 }));
+  const reacted = { ...many[0].root, reactions: [{ emoji: "👍", label: null, count: 2, mine: true, supported: true }, many[0].root.reactions[1]] };
+  mock.route("GET", api(RANDOM, "/posts/x0"), () => ({ body: { subject: null, messages: [reacted] } }));
+  const pill = (index) =>
+    page.ev((at) => {
+      const card = [...document.querySelectorAll(".channels-card")].find((node) => node.querySelector(".body").firstChild.data === "post x0");
+      const node = card.querySelectorAll(".reaction")[at];
+      node.click();
+    }, index);
+  mock.take();
+  await pill(0);
+  await quiet();
+  const count0 = await page.ev(() => document.querySelector(".channels-card .reaction.mine .reaction-count")?.textContent);
+  taken = lines();
+  check("after an own reaction its thread is read again and shows it", times(taken, `GET ${api(RANDOM, "/posts/x0")}`) === 1 && count0 === "2", [taken, count0]);
+  await pill(1);
+  await quiet();
+  const custom = mock.take().filter(({ line }) => line === `PUT ${target}/custom-reactions`);
+  check("a pack emoji on a post goes through its own route", custom.length === 1 && custom[0].body.key === KEY, custom);
+
+  // A list change without a channel, and how much is asked for once older pages are there.
+  mock.take();
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  taken = lines();
+  check("a change that names no channel refreshes the open one", taken.some((line) => line.startsWith(`GET ${api(RANDOM, "/posts")}`)), taken);
+  await go(`#/teams/${enc(PAGED)}`);
+  const asked = [];
+  undo = mock.route("GET", api(PAGED, "/posts"), ({ url }) => void asked.push([url.searchParams.get("limit"), url.searchParams.get("before")]));
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  undo();
+  check("with older pages loaded the newest 100 are asked for", asked.length > 0 && asked[0].join() === "100,", asked);
+
+  // An older page that comes after the channel started over leaves no hole.
+  await go("#/teams");
+  const slow = hold();
+  let newest = { posts: [post("p12", 40)], more: true, oldest: at(40), newest: at(40) };
+  undo = mock.route("GET", api(PAGED, "/posts"), ({ url }) => {
+    const before = url.searchParams.get("before");
+    if (!before) return { body: newest };
+    if (before === at(40)) return slow.held;
+    return before === at(200) ? { body: { posts: [post("p13", 150), post("p12", 40)], more: false, oldest: at(40), newest: at(150) } } : undefined;
+  });
+  await page.ev((to) => void (location.hash = to), `#/teams/${enc(PAGED)}`);
+  await quiet(1);
+  newest = { posts: [post("p14", 200)], more: true, oldest: at(200), newest: at(200) };
+  mock.tell({ type: "changed", chat: PAGED });
+  await quiet(1);
+  slow.release({ body: { posts: [post("p7", 21)], more: false, oldest: at(21), newest: at(21) } });
+  await quiet();
+  undo();
+  const whole = await page.ev(() => [...document.querySelectorAll(".channels-card .channels-root .body")].map((node) => node.firstChild.data));
+  check("a late older page after starting over is dropped", whole.join() === "post p14,post p13,post p12", whole);
+
+  // Before the server was signed in to Teams, and while it is asked.
+  await go("#/teams");
+  state.posts[RANDOM] = [];
+  const answer = hold();
+  undo = mock.route("POST", api(RANDOM, "/sync"), () => answer.held);
+  await page.ev((to) => void (location.hash = to), `#/teams/${enc(RANDOM)}`);
+  await quiet(1);
+  const note = () => page.ev(() => document.querySelector(".channels-feed .channels-note:not([hidden])")?.textContent);
+  const loading = await note();
+  answer.release({ body: { synced: false } });
+  await quiet();
+  undo();
+  check("an empty channel says Loading until Teams was asked", loading === "Loading ..." && (await note()) === "No posts in this channel yet", [loading, await note()]);
+  mock.take();
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  check("a channel opened before the sign-in is synced once the list comes", count(mock.take(), `POST ${api(RANDOM, "/sync")}`) === 1);
+
+  // Emoji of the pack are for chats: here `:name:` would stay text.
+  await click(".channels-start");
+  await page.ev((to) => document.querySelector(to).focus(), POST_BOX);
+  await page.send("Input.insertText", { text: "hi :gr" });
+  await quiet();
+  const offered = await page.ev(() => [...document.querySelectorAll(".custom-emoji-typeahead .custom-emoji-row-code")].map((row) => row.textContent));
+  check("the emoji list of a channel box has no pack emoji", offered.length > 0 && !offered.includes(":grouse:"), offered);
+
+  // The subject is kept as the draft is, and what is typed during a send stays.
+  await typeIn(".channels-subject-input", "Kept");
+  await start();
+  await go(`#/teams/${enc(RANDOM)}`);
+  const kept2 = [await valueOf(".channels-subject-input"), await valueOf(POST_BOX), await seen(".channels-box")];
+  check("a subject outlives the page, as the draft does", kept2.join() === "Kept,hi :gr,true", kept2);
+  const sending = hold();
+  undo = mock.route("POST", api(RANDOM, "/posts"), () => sending.held);
+  await click(".channels-box .composer-send");
+  await quiet(1);
+  await typeIn(".channels-subject-input", "Next");
+  sending.release({ status: 201, body: { id: "new" } });
+  await quiet();
+  undo();
+  check("a subject typed during a send stays", (await valueOf(".channels-subject-input")) === "Next" && (await seen(".channels-box")));
 
   // The phone.
   await page.size(390, 844, true);

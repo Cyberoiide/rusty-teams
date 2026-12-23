@@ -13,6 +13,7 @@ import { listTime } from "../../time.js";
 import { menu, toast } from "../../ui.js";
 
 const PAGE = 50;
+const MAX_PAGE = 100;
 const CHANGE_MS = 300;
 // Older posts load once the end of the list is this close.
 const OLDER_THRESHOLD = 300;
@@ -23,6 +24,7 @@ const BOTTOM_SLACK = 8;
 const MAX_SUBJECT = 250;
 const TEAM_AVATAR_SIZE = 20;
 const COLLAPSED_KEY = "rt.channels.collapsed-teams";
+const SUBJECTS_KEY = "rt.channels.subjects";
 const LEVELS = [
   ["banner", "Banner and activity"],
   ["feed", "Activity only"],
@@ -103,11 +105,19 @@ export function repliesLabel(count, repliers) {
   return count === 1 ? `${count} reply from ${people}` : `${count} replies from ${people}`;
 }
 
-function loadCollapsed() {
+function loadKept(key) {
   try {
-    return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]"));
+    return JSON.parse(localStorage.getItem(key) || "[]");
   } catch {
-    return new Set();
+    return [];
+  }
+}
+
+function keep(key, entries) {
+  try {
+    localStorage.setItem(key, JSON.stringify([...entries]));
+  } catch {
+    // Private mode: it lives as long as the page.
   }
 }
 
@@ -146,19 +156,27 @@ function notificationsMenu(channel, anchor) {
     ...LEVELS.map(([level, label]) => ({
       label,
       checked: now.level === level,
-      run: set({ level, include_replies: Boolean(now.include_replies) }),
+      run: set({ level, include_replies: level !== "off" && Boolean(now.include_replies) }),
     })),
     null,
     {
       label: "Include thread replies",
-      checked: Boolean(now.include_replies),
+      checked: now.level !== "off" && Boolean(now.include_replies),
+      disabled: now.level === "off",
       run: set({ level: now.level, include_replies: !now.include_replies }),
     },
   ]);
 }
 
+function privateIcon() {
+  const node = icon("lock", 14);
+  node.setAttribute("role", "img");
+  node.setAttribute("aria-label", "Private");
+  return node;
+}
+
 function createList() {
-  const collapsed = loadCollapsed();
+  const collapsed = new Set(loadKept(COLLAPSED_KEY));
   const body = el("div", "channels-teams");
   const items = keyedChildren(body);
   const element = el(
@@ -171,11 +189,7 @@ function createList() {
   function toggle(id) {
     if (collapsed.has(id)) collapsed.delete(id);
     else collapsed.add(id);
-    try {
-      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
-    } catch {
-      // Private mode: the teams still fold for this visit.
-    }
+    keep(COLLAPSED_KEY, collapsed);
     draw(selectedId);
   }
 
@@ -202,6 +216,7 @@ function createList() {
       "a",
       "channels-row-link",
       el("span", "channels-name", channel.name || ""),
+      channel.private ? privateIcon() : null,
       LEVEL_ICONS[level] ? icon(LEVEL_ICONS[level], 14) : null,
       channel.mentions > 0 ? el("span", "count-badge", String(channel.mentions)) : null,
     );
@@ -253,7 +268,9 @@ function createView() {
   let more = false;
   let oldest = null;
   let seenTo = 0;
+  // The older pages in flight, or `null`. Starting over drops them.
   let loadingOlder = null;
+  let olderLoaded = false;
   let refreshing = false;
   let again = false;
   // The last sync of this channel worked: what the store has is what Teams has.
@@ -264,19 +281,31 @@ function createView() {
   let covered = null;
   // The list time a sync was last asked for, so one unknown time asks once.
   let askedAt = 0;
+  // Syncs and first pages under way, and the number of the latest sync: an older one that ends
+  // later says nothing about what came after it.
+  let syncing = 0;
+  let latestSync = 0;
+  // A sync of this channel was answered: only then is an empty channel empty.
+  let answered = false;
+  // The server had no Teams to ask: ask again when it has news.
+  let offline = false;
   let lastRead = null;
   let tabs = [];
   let thread = null;
   let threadGeneration = 0;
   let changeTimer = null;
   let boxOpen = false;
-  const subjects = new Map();
+  const subjects = new Map(loadKept(SUBJECTS_KEY));
   const composers = new Map();
-  let ctx = null;
+  // Where the messages of the thread are, for message.js and the features. Each card has its own.
+  let threadCtx = null;
 
   const header = el("header", "conv-header channels-header");
+  const headerItems = keyedChildren(header);
   const cardsBox = el("div", "channels-cards");
   const cards = keyedChildren(cardsBox);
+  // The cards on the screen by root id: `{ node, draw(post), forget(messageId) }`.
+  const drawn = new Map();
   const postsNote = el("div", "channels-note");
   postsNote.hidden = true;
   const syncNote = el("div", "chat-notice", "Could not check Teams for new messages. ", tryAgain(() => syncChannel()));
@@ -305,8 +334,7 @@ function createView() {
   subject.setAttribute("aria-label", "Add a subject");
   subject.maxLength = MAX_SUBJECT;
   subject.addEventListener("input", () => {
-    if (subject.value) subjects.set(channelId, subject.value);
-    else subjects.delete(channelId);
+    setSubject(channelId, subject.value);
   });
   const cancel = el("button", "channels-cancel", icon("close", 16));
   cancel.type = "button";
@@ -328,7 +356,7 @@ function createView() {
   const threadScroll = el("div", "timeline", threadRunway);
   const replyComposer = createComposer({
     send: sendReply,
-    onUnsure: () => changedSoon(),
+    onUnsure: catchUp,
     kind: "channel",
     placeholder: "Reply",
     sendLabel: "Reply",
@@ -351,7 +379,7 @@ function createView() {
     if (!found || found.name !== name) {
       const composer = createComposer({
         send: sendPost,
-        onUnsure: () => changedSoon(),
+        onUnsure: catchUp,
         kind: "channel",
         placeholder: "Type a message",
         sendLabel: name ? `Post to ${name}` : "Post",
@@ -380,20 +408,28 @@ function createView() {
     if (boxOpen) composer.refresh();
   }
 
+  function setSubject(id, text) {
+    if (text) subjects.set(id, text);
+    else subjects.delete(id);
+    keep(SUBJECTS_KEY, subjects);
+  }
+
   async function sendPost(id, payload) {
-    const said = (subjects.get(id) || "").trim();
+    const said = subjects.get(id) || "";
     try {
-      await api("POST", channelPath(id, "/posts"), { ...payload, subject: said });
+      await api("POST", channelPath(id, "/posts"), { ...payload, subject: said.trim() });
     } catch (error) {
       app.failed(error);
       throw error;
     }
-    subjects.delete(id);
-    if (id === channelId) {
-      boxOpen = false;
-      drawBox();
-      refreshPosts();
-    }
+    // What was typed since is for the next post.
+    if ((subjects.get(id) || "") === said) setSubject(id, "");
+    if (id !== channelId) return;
+    boxOpen = hasDraft(id);
+    drawBox();
+    // The own post comes first.
+    postsScroll.scrollTop = 0;
+    catchUp(id);
   }
 
   async function sendReply(id, payload) {
@@ -405,12 +441,11 @@ function createView() {
       app.failed(error);
       throw error;
     }
-    if (id === channelId) {
-      // Sent, whatever this read says: a failure here must not look like a failed send.
-      if (to === root) loadThread(true).catch((error) => app.failed(error));
-      refreshPosts();
-    }
+    if (to === root) refreshThread(true);
+    catchUp(id);
   }
+
+  const hasDraft = (id) => Boolean(subjects.get(id) || composerFor(id).input.value);
 
   function tabLink(id, label, href) {
     const node = el("a", id === tab ? "tab active" : "tab", label);
@@ -419,48 +454,62 @@ function createView() {
     return node;
   }
 
-  function drawHeader() {
-    if (channelId === null) {
-      header.replaceChildren();
-      return;
-    }
-    const found = channelOf(channelId);
-    const name = found ? found.channel.name : "";
-    if (tab === "thread") {
-      const back = el("a", "channels-back", icon("arrow_back", 16), el("span", null, "Back to channel"));
-      back.href = channelHref(channelId);
-      const title = (thread && thread.subject) || name;
-      header.classList.remove("tabbed");
-      header.replaceChildren(back, el("div", "title-column", el("div", "conv-title", title)));
-      return;
-    }
+  function backLink() {
     const back = el("a", "back-link", icon("arrow_back", 24));
     back.href = "#/teams";
     back.setAttribute("aria-label", "Back to teams");
-    const others = tabs.filter((entry) => external(entry.url)).map((entry) => {
-      const node = el("a", "tab channels-tab-link", entry.name || "", el("span", "channels-arrow", "↗"));
-      node.href = entry.url;
-      node.target = "_blank";
-      node.rel = "noopener noreferrer";
-      return node;
-    });
-    header.classList.add("tabbed");
-    header.replaceChildren(
-      back,
-      el(
-        "div",
-        "title-column",
-        el("div", "conv-title", name),
-        el("div", "channels-team-label", found ? found.team.name : ""),
-      ),
-      el(
-        "nav",
-        "tabs",
-        tabLink("posts", "Posts", channelHref(channelId)),
-        tabLink("files", "Files", channelHref(channelId, "/files")),
-        ...others,
-      ),
-    );
+    return back;
+  }
+
+  function threadBack(id) {
+    const back = el("a", "channels-back", icon("arrow_back", 16), el("span", null, "Back to channel"));
+    back.href = channelHref(id);
+    return back;
+  }
+
+  function otherTab({ name, url }) {
+    const node = el("a", "tab channels-tab-link", name || "", el("span", "channels-arrow", "↗"));
+    node.href = url;
+    node.target = "_blank";
+    node.rel = "noopener noreferrer";
+    return node;
+  }
+
+  // An item that shows the same keeps its node, or a tap during a refresh would be lost.
+  function drawHeader() {
+    const id = channelId;
+    if (id === null) return headerItems.draw([]);
+    header.classList.toggle("tabbed", tab !== "thread");
+    if (tab === "thread") {
+      return headerItems.draw([
+        { id: "thread-back", shown: id, build: () => threadBack(id) },
+        // The subject is in the first message, whole.
+        { id: "thread-title", shown: null, build: () => el("div", "title-column", el("div", "conv-title", "Conversation")) },
+      ]);
+    }
+    const found = channelOf(id);
+    const [name, team] = found ? [found.channel.name, found.team.name] : ["", ""];
+    const others = tabs.filter((entry) => external(entry.url));
+    headerItems.draw([
+      { id: "back", shown: null, build: backLink },
+      {
+        id: "title",
+        shown: [name, team],
+        build: () => el("div", "title-column", el("div", "conv-title", name), el("div", "channels-team-label", team)),
+      },
+      {
+        id: "tabs",
+        shown: [id, tab, others],
+        build: () =>
+          el(
+            "nav",
+            "tabs",
+            tabLink("posts", "Posts", channelHref(id)),
+            tabLink("files", "Files", channelHref(id, "/files")),
+            ...others.map(otherTab),
+          ),
+      },
+    ]);
   }
 
   function showPanes() {
@@ -470,39 +519,74 @@ function createView() {
     threadPane.hidden = tab !== "thread";
   }
 
-  function card(post) {
+  // One post. Its node stays as long as the post is shown, and so does each part that did not change.
+  function createCard(id, rootId) {
+    const ctx = { chatId: id, message: findMessage, refresh: () => refreshCard(rootId), redraw };
     const node = el("article", "channels-card");
-    if (post.subject) node.append(el("div", "channels-subject", post.subject));
+    const parts = keyedChildren(node);
     const rootBox = el("div", "channels-root");
-    keyedChildren(rootBox).draw(messageItems([post.root], ctx));
-    node.append(rootBox);
-    const hidden = (post.reply_count || 0) - post.replies.length;
-    if (hidden > 0) {
-      const link = el("a", "channels-more-replies", repliesLabel(hidden, post.hidden_repliers));
-      link.href = threadHref(channelId, post.root.id);
-      node.append(link);
-    }
-    if (post.replies.length > 0) {
-      const replies = el("div", "channels-replies");
-      keyedChildren(replies).draw(messageItems(post.replies, ctx));
-      node.append(replies);
-    }
-    const reply = el("a", "channels-reply", icon("reply", 16), el("span", null, "Reply"));
-    reply.href = threadHref(channelId, post.root.id);
-    node.append(el("div", "channels-footer", reply));
-    return node;
+    const rootRows = keyedChildren(rootBox);
+    const replies = el("div", "channels-replies");
+    const replyRows = keyedChildren(replies);
+    const link = (className, ...children) => {
+      const made = el("a", className, ...children);
+      made.href = threadHref(id, rootId);
+      return made;
+    };
+    const footer = el("div", "channels-footer", link("channels-reply", icon("reply", 16), el("span", null, "Reply")));
+    return {
+      node,
+      draw(post) {
+        const hidden = (post.reply_count || 0) - post.replies.length;
+        const label = hidden > 0 ? repliesLabel(hidden, post.hidden_repliers) : "";
+        rootRows.draw(messageItems([post.root], ctx));
+        replyRows.draw(messageItems(post.replies, ctx));
+        parts.draw(
+          [
+            post.subject && { id: "subject", shown: post.subject, build: () => el("div", "channels-subject", post.subject) },
+            { id: "root", shown: null, build: () => rootBox },
+            label && { id: "more", shown: label, build: () => link("channels-more-replies", label) },
+            post.replies.length > 0 && { id: "replies", shown: null, build: () => replies },
+            { id: "footer", shown: null, build: () => footer },
+          ].filter(Boolean),
+        );
+      },
+      forget(messageId) {
+        rootRows.forget(messageId);
+        replyRows.forget(messageId);
+      },
+    };
   }
 
+  // Posts above the first one in view come and go without moving what is under the finger.
   function drawPosts() {
-    cards.draw(posts.map((post) => ({ id: post.root.id, shown: post, build: () => card(post) })));
+    const edge = postsScroll.getBoundingClientRect().top;
+    const topOf = (node) => node.getBoundingClientRect().top;
+    const first =
+      postsScroll.scrollTop > 0 && [...cardsBox.children].find((node) => node.getBoundingClientRect().bottom > edge);
+    const before = first ? topOf(first) : 0;
+    const ids = new Set(posts.map((post) => post.root.id));
+    for (const id of drawn.keys()) if (!ids.has(id)) drawn.delete(id);
+    for (const post of posts) {
+      const id = post.root.id;
+      if (!drawn.has(id)) drawn.set(id, createCard(channelId, id));
+      drawn.get(id).draw(post);
+    }
+    cards.draw(posts.map(({ root: { id } }) => ({ id, shown: null, build: () => drawn.get(id).node })));
+    if (first && first.isConnected) {
+      const moved = topOf(first) - before;
+      if (Math.abs(moved) >= 1) postsScroll.scrollTop += moved;
+    }
+    let note = "";
+    if (posts.length === 0 && !answered) note = syncNote.hidden ? "Loading ..." : "";
     // Older pages may still have posts.
-    const empty = posts.length === 0 && !(more && oldest);
-    postsNote.hidden = !empty;
-    if (empty) postsNote.replaceChildren("No posts in this channel yet");
+    else if (posts.length === 0 && !(more && oldest)) note = "No posts in this channel yet";
+    postsNote.hidden = note === "";
+    postsNote.replaceChildren(note);
   }
 
   function drawThread() {
-    threadRows.draw(messageItems(thread ? thread.messages : [], ctx));
+    threadRows.draw(messageItems(thread ? thread.messages : [], threadCtx));
     drawHeader();
   }
 
@@ -513,19 +597,21 @@ function createView() {
     posts = [...byId.values()].sort((a, b) => time(b.last_at) - time(a.last_at));
   }
 
-  const postsPath = (id, before) =>
-    channelPath(id, `/posts?limit=${PAGE}${before ? `&before=${encode(before)}` : ""}`);
+  const postsPath = (id, limit, before) =>
+    channelPath(id, `/posts?limit=${limit}${before ? `&before=${encode(before)}` : ""}`);
 
-  // shortcut: a post deleted further back than the newest page stays until the channel is opened
-  // again; drop roots the server no longer has if that is ever missed.
+  // shortcut: a change by others further back than MAX_PAGE messages shows once the channel is
+  // opened again, fetch that one thread if it is ever missed.
   async function fetchNewest(current) {
-    const page = await api("GET", postsPath(channelId));
+    const page = await api("GET", postsPath(channelId, olderLoaded ? MAX_PAGE : PAGE));
     if (current !== generation) return false;
     // This page does not reach back to the newest message seen, so some between may be missing:
     // start over from it.
     if (seenTo > 0 && page.more && time(page.oldest) > seenTo) {
       posts = [];
       oldest = null;
+      loadingOlder = null;
+      olderLoaded = false;
     }
     seenTo = Math.max(seenTo, time(page.newest));
     merge(page);
@@ -546,9 +632,11 @@ function createView() {
     refreshing = true;
     const current = generation;
     const known = synced ? syncedAt : null;
+    const asked = latestSync;
     try {
       if (await fetchNewest(current)) {
-        covered = known;
+        // A sync asked for meanwhile will say more.
+        covered = asked === latestSync ? known : null;
         markRead();
         fillView();
       }
@@ -559,25 +647,35 @@ function createView() {
       if (again) {
         again = false;
         refreshPosts();
+      } else {
+        syncIfMissed();
       }
     }
   }
 
   function loadOlder() {
     if (!more || !oldest || channelId === null) return Promise.resolve();
-    if (loadingOlder?.generation !== generation) loadingOlder = { generation, done: fetchOlder() };
+    if (!loadingOlder) {
+      const mine = {};
+      loadingOlder = mine;
+      mine.done = fetchOlder(mine);
+    }
     return loadingOlder.done;
   }
 
-  async function fetchOlder() {
-    const current = generation;
+  async function fetchOlder(mine) {
     const count = posts.length;
     try {
       // A page may hold only notices, or only posts already shown: go on a few pages for a new one.
       for (let page = 0; page < MAX_EMPTY_PAGES && more && posts.length === count; page++) {
-        const answer = await api("GET", postsPath(channelId, oldest));
-        if (current !== generation) return;
+        const from = oldest;
+        const answer = await api("GET", postsPath(channelId, PAGE, from));
+        // Another channel, or it started over from the newest page.
+        if (mine !== loadingOlder) return;
+        // A refresh reached further back meanwhile: this page no longer follows it.
+        if (oldest !== from) continue;
         merge(answer);
+        olderLoaded = true;
         more = Boolean(answer.more) && Boolean(answer.oldest);
         if (answer.oldest) oldest = answer.oldest;
       }
@@ -585,7 +683,7 @@ function createView() {
     } catch (error) {
       app.failed(error);
     } finally {
-      if (loadingOlder?.generation === current) loadingOlder = null;
+      if (loadingOlder === mine) loadingOlder = null;
     }
   }
 
@@ -599,14 +697,8 @@ function createView() {
     // what is shown. After a sync that knew that time, it is of something never shown.
     const listed = time(found.channel.at);
     const newest = posts[0] ? time(posts[0].last_at) : 0;
-    if (listed > Math.max(newest + LIST_SLACK_MS, covered)) {
-      if (askedAt !== listed) {
-        askedAt = listed;
-        syncChannel();
-      }
-      return;
-    }
-    const upTo = Math.max(listed, newest);
+    if (listed > Math.max(newest + LIST_SLACK_MS, covered)) return;
+    const upTo = listed || newest;
     if (upTo === lastRead) return;
     lastRead = upTo;
     const id = channelId;
@@ -619,26 +711,59 @@ function createView() {
     }
   }
 
+  // The list knows of a newer message than the posts show: it was missed on the way.
+  function syncIfMissed() {
+    if (channelId === null || syncing > 0 || refreshing) return;
+    const listed = time(channelOf(channelId)?.channel.at);
+    const newest = posts[0] ? time(posts[0].last_at) : 0;
+    if (listed > newest + LIST_SLACK_MS && listed !== askedAt) syncChannel();
+  }
+
   async function syncChannel() {
     if (channelId === null) return;
     const current = generation;
+    const mine = ++latestSync;
     const listed = time(channelOf(channelId)?.channel.at);
+    askedAt = listed;
+    // Until it is answered nothing is known to be complete, so nothing is marked read.
+    synced = false;
+    covered = null;
+    syncing += 1;
     try {
       const answer = await api("POST", channelPath(channelId, "/sync"));
       if (current !== generation) return;
-      synced = Boolean(answer && answer.synced);
-      if (synced) syncedAt = Math.max(syncedAt, listed);
-      syncNote.hidden = true;
+      answered = true;
+      if (mine === latestSync) {
+        synced = Boolean(answer && answer.synced);
+        offline = !synced;
+        if (synced) syncedAt = Math.max(syncedAt, listed);
+        syncNote.hidden = true;
+      }
     } catch (error) {
-      if (current === generation) syncNote.hidden = false;
+      if (current === generation && mine === latestSync) {
+        syncNote.hidden = false;
+        drawPosts();
+      }
       app.failed(error);
       return;
+    } finally {
+      syncing -= 1;
     }
     await refreshPosts();
   }
 
+  // What the store has at once, then what Teams has.
+  async function catchUp(id = channelId) {
+    if (id === null || id !== channelId) return;
+    refreshOpen();
+    await syncChannel();
+    refreshThread();
+  }
+
   async function loadChannel(current) {
-    postsNote.hidden = true;
+    drawPosts();
+    // The first page tells what the list may know more of.
+    syncing += 1;
     try {
       if (!(await fetchNewest(current))) return;
     } catch (error) {
@@ -653,6 +778,8 @@ function createView() {
       );
       app.failed(error);
       return;
+    } finally {
+      syncing -= 1;
     }
     await syncChannel();
     fillView();
@@ -735,9 +862,36 @@ function createView() {
     // Someone reading further up stays there.
     const bottom = threadScroll.scrollHeight - threadScroll.scrollTop - threadScroll.clientHeight < BOTTOM_SLACK;
     const first = thread === null;
-    thread = { subject: page.subject || null, messages: Array.isArray(page.messages) ? page.messages : [] };
+    thread = { messages: Array.isArray(page.messages) ? page.messages : [] };
     drawThread();
+    updateCard(at, thread.messages);
     if (first || bottom || toEnd) threadScroll.scrollTop = threadScroll.scrollHeight;
+  }
+
+  // For a thread shown already: one that is not there yet comes with its sync.
+  function refreshThread(toEnd = false) {
+    if (tab !== "thread" || channelId === null) return;
+    loadThread(toEnd).catch((error) => error.status === 404 || app.failed(error));
+  }
+
+  // One card again from its whole thread, however far back it is.
+  async function refreshCard(rootId) {
+    const current = generation;
+    try {
+      const page = await api("GET", channelPath(channelId, `/posts/${encode(rootId)}`));
+      if (current === generation) updateCard(rootId, page.messages || []);
+    } catch (error) {
+      app.failed(error);
+    }
+  }
+
+  function updateCard(rootId, messages) {
+    const fresh = new Map(messages.map((message) => [message.id, message]));
+    const now = (message) => fresh.get(message.id) || message;
+    posts = posts.map((post) =>
+      post.root.id === rootId ? { ...post, root: now(post.root), replies: post.replies.map(now) } : post,
+    );
+    drawPosts();
   }
 
   async function openThread() {
@@ -769,7 +923,7 @@ function createView() {
   function openChannel(id) {
     channelId = id;
     const current = ++generation;
-    ctx = { chatId: id, message: findMessage, refresh: changedSoon, redraw };
+    threadCtx = { chatId: id, message: findMessage, refresh: refreshThread, redraw };
     posts = [];
     more = false;
     oldest = null;
@@ -778,15 +932,20 @@ function createView() {
     syncedAt = 0;
     covered = null;
     askedAt = 0;
+    answered = false;
+    offline = false;
+    loadingOlder = null;
+    olderLoaded = false;
     lastRead = null;
     tabs = [];
     thread = null;
     threadGeneration += 1;
+    drawn.clear();
     cards.forget();
     cardsBox.replaceChildren();
     syncNote.hidden = true;
     if (id === null) return;
-    boxOpen = Boolean(subjects.get(id) || composerFor(id).input.value);
+    boxOpen = hasDraft(id);
     drawBox();
     loadChannel(current);
     loadTabs(current);
@@ -811,16 +970,12 @@ function createView() {
   }
 
   function findMessage(id) {
-    for (const post of posts) {
-      const found = [post.root, ...post.replies].find((message) => message.id === id);
-      if (found) return found;
-    }
-    return thread ? thread.messages.find((message) => message.id === id) : undefined;
+    const shown = [...(thread ? thread.messages : []), ...posts.flatMap((post) => [post.root, ...post.replies])];
+    return shown.find((message) => message.id === id);
   }
 
   function redraw(id) {
-    const post = posts.find((entry) => [entry.root, ...entry.replies].some((message) => message.id === id));
-    if (post || id === undefined) cards.forget(post && post.root.id);
+    for (const entry of drawn.values()) entry.forget(id);
     threadRows.forget(id);
     drawPosts();
     if (tab === "thread") drawThread();
@@ -835,7 +990,7 @@ function createView() {
   function refreshOpen() {
     if (channelId === null) return;
     refreshPosts();
-    if (tab === "thread") loadThread().catch((error) => error.status === 404 || app.failed(error));
+    refreshThread();
   }
 
   return {
@@ -850,10 +1005,7 @@ function createView() {
     redraw: () => guard(() => channelId !== null && redraw()),
     // Live updates were away: ask Teams again. A live `changed` only fetches, so this cannot loop.
     resync: () =>
-      guard(() => {
-        refreshOpen();
-        syncChannel();
-      }),
+      guard(() => void catchUp()),
     // After a new teams list.
     listed() {
       list.draw(channelId);
@@ -861,6 +1013,11 @@ function createView() {
       drawHeader();
       drawBox();
       markRead();
+      if (offline && syncing === 0) {
+        syncChannel().then(() => !offline && tab === "thread" && openThread());
+      } else {
+        syncIfMissed();
+      }
     },
   };
 }
@@ -890,7 +1047,8 @@ live.push({
   type: "changed",
   handle: ({ chat }) => {
     teamsSoon();
-    if (view && chat && chat === view.channelId()) view.changed();
+    // Without a chat it may be any of them.
+    if (view && (!chat || chat === view.channelId())) view.changed();
   },
 });
 live.push({

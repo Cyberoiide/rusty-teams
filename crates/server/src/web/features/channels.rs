@@ -226,6 +226,10 @@ async fn teams_list(State(state): State<Arc<WebState>>) -> Response {
                         "unread": channel.unread,
                         // Of its newest message, which the store may not have yet.
                         "at": channel.last_message_at.map(time),
+                        "private": channel
+                            .membership_type
+                            .as_deref()
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("private")),
                         "mentions": mentions.personal + mentions.channel + mentions.team,
                         "notifications": {
                             "level": notifications.level.key(),
@@ -528,8 +532,9 @@ async fn notifications(
         return refused(Failure::NotSignedIn);
     };
     let notifications = ChannelNotifications {
+        // Off has no replies to include.
+        include_replies: include_replies && level != "off",
         level: ChannelNotificationLevel::from_key(&level),
-        include_replies,
     };
     match teams.notify(&channel_id, notifications).await {
         Ok(()) => {
@@ -919,7 +924,7 @@ mod tests {
             harbor["channels"][1],
             json!({
                 "id": DESIGN, "name": "Design reviews", "unread": true, "mentions": 1,
-                "at": harbor["channels"][1]["at"],
+                "at": harbor["channels"][1]["at"], "private": false,
                 "notifications": {"level": "feed", "include_replies": false},
             })
         );
@@ -1196,6 +1201,21 @@ mod tests {
             fake.calls()
                 .contains(&format!("channel notifications {LIVE_CHANNEL} banner true"))
         );
+        let off = r#"{"level":"off","include_replies":true}"#;
+        write(addr, "PUT", &path, &cookie, off).await;
+        assert!(
+            fake.calls()
+                .contains(&format!("channel notifications {LIVE_CHANNEL} off false"))
+        );
+        write(addr, "PUT", &path, &cookie, body).await;
+        let listed = get_json(addr, "/api/teams", &cookie).await;
+        let private: Vec<&Value> = listed["teams"][0]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|channel| &channel["private"])
+            .collect();
+        assert_eq!(private, [false, true]);
         let team = store.sidebar().unwrap().teams.remove(0);
         assert_eq!(
             team.channel_notifications(LIVE_CHANNEL).level,
@@ -1213,6 +1233,31 @@ mod tests {
         let path = format!("{GENERAL_PATH}/notifications");
         let (status, _) = write(addr, "PUT", &path, &cookie, body).await;
         assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+    }
+
+    /// Reactions with an emoji of the pack work on a post as on a chat message.
+    #[tokio::test]
+    async fn a_pack_emoji_reacts_to_a_post() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let fake = Arc::new(Fake::default());
+        let (addr, cookie, _) = start_teams(&fake).await;
+        let emoji = json!({"name": "party", "data": PNG, "source": "upload"}).to_string();
+        let (status, answer) = write(addr, "POST", "/api/custom-emoji", &cookie, &emoji).await;
+        assert!(status.starts_with("HTTP/1.1 201"), "{status}: {answer}");
+        let path =
+            format!("/api/chats/19%3Ageneral%40thread.tacv2/messages/{LIVE_ROOT}/custom-reactions");
+        let (status, _) = write(addr, "PUT", &path, &cookie, r#"{"name":"party","id":"r1"}"#).await;
+        assert!(status.starts_with("HTTP/1.1 204"), "{status}");
+        let calls = fake.calls();
+        let sent = |start: &str| calls.iter().any(|call| call.starts_with(start));
+        assert!(
+            sent(&format!("ams upload {LIVE_CHANNEL} party.png")),
+            "{calls:?}"
+        );
+        assert!(
+            sent(&format!("set_reaction channel:-:{LIVE_ROOT} tlcustom-")),
+            "{calls:?}"
+        );
     }
 
     #[tokio::test]
