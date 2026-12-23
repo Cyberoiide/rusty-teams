@@ -1231,6 +1231,27 @@ mod tests {
         assert_eq!(tab.expressions().len(), 1, "the token is still held");
     }
 
+    /// The picture's 401 is kept; only the tokened request is sent again, and each answer stays
+    /// in its request's place.
+    #[tokio::test(start_paused = true)]
+    async fn a_mixed_batch_retries_only_the_tokened_401() {
+        let token = || json!(token_expiring_in(3600));
+        let tab = ScriptedTab::answering(vec![token(), token()]);
+        let session = native_session(tab).await;
+        script(
+            &session,
+            vec![answer(401, None), answer(401, None), answer(200, None)],
+        );
+        let me = Request::get("https://graph.microsoft.com/v1.0/me");
+        let answers = session
+            .batch(&[picture(), me], &Scope::graph("User.Read"))
+            .await
+            .unwrap();
+        let statuses: Vec<u16> = answers.iter().map(|answer| answer.status).collect();
+        assert_eq!(statuses, [401, 200]);
+        assert_eq!(unused_answers(&session), 0, "three native requests");
+    }
+
     /// A file transfer is anonymous too, but its host is Microsoft's.
     #[tokio::test(start_paused = true)]
     async fn an_anonymous_transfer_still_retries_a_401() {
