@@ -8,7 +8,7 @@ import { el, icon } from "../../dom.js";
 import { app, composerHooks, live, messageActions, messageParts, strips } from "../../registry.js";
 import { renderSpans } from "../../spans.js";
 import { confirm, pickChats, toast } from "../../ui.js";
-import { pickEmoji } from "../custom_emoji/picker.js";
+import { pickEmoji, reactWithCustom } from "../custom_emoji/picker.js";
 
 // teams_core::NOTES_CHAT_ID: its link needs the own object id, which the page does not have.
 const NOTES_CHAT = "48:notes";
@@ -87,7 +87,7 @@ async function react(message, ctx, anchor) {
       const mine = (message.reactions || []).some((reaction) => reaction.emoji === picked.glyph && reaction.mine);
       await api(mine ? "DELETE" : "PUT", path(ctx, message, `/reactions/${encode(picked.glyph)}`));
     } else if (picked.custom) {
-      await api("PUT", path(ctx, message, "/custom-reactions"), { name: picked.custom });
+      await reactWithCustom(ctx.chatId, message.id, picked.custom);
     }
     ctx.refresh();
   } catch (error) {
