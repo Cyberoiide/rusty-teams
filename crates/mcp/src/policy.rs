@@ -38,6 +38,8 @@ pub struct AgentPolicy {
     pub calendar: bool,
     pub transcripts: bool,
     pub meetings: bool,
+    /// Read-only Outlook mail. Off by default: the desktop app never turns it on by itself.
+    pub mail: bool,
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
 }
@@ -54,6 +56,7 @@ impl Default for AgentPolicy {
             calendar: false,
             transcripts: false,
             meetings: false,
+            mail: false,
             granted: BTreeSet::new(),
         }
     }
@@ -228,6 +231,7 @@ mod tests {
                 && policy.review
                 && !policy.calendar
                 && !policy.transcripts
+                && !policy.mail
         );
         assert_eq!(policy.chats, Access::None);
         assert_eq!(policy.channels, Access::None);

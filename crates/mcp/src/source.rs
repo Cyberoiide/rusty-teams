@@ -73,6 +73,38 @@ pub struct Transcript {
     pub turns: Vec<TranscriptTurn>,
 }
 
+/// One Outlook mail in a folder list. `from` is "Name <address>".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailItem {
+    pub id: String,
+    pub subject: String,
+    pub from: Option<String>,
+    pub received: Option<DateTime<Utc>>,
+    pub preview: String,
+    pub is_read: bool,
+    pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailAttachmentInfo {
+    pub name: String,
+    pub size: u64,
+    pub content_type: Option<String>,
+}
+
+/// One Outlook mail with its body as plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailContent {
+    pub id: String,
+    pub subject: String,
+    pub from: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub received: Option<DateTime<Utc>>,
+    pub text: String,
+    pub attachments: Vec<MailAttachmentInfo>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageKind {
@@ -210,5 +242,20 @@ pub trait TeamsSource: Send + Sync + 'static {
 
     fn create_meeting(&self, _draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
         Box::pin(async { Err(SourceError::Unsupported("create_meeting")) })
+    }
+
+    /// Newest first. `folder` is a Graph well-known name or a folder id; `before` pages back.
+    fn list_mail(
+        &self,
+        _folder: String,
+        _before: Option<DateTime<Utc>>,
+        _limit: usize,
+    ) -> SourceFuture<'_, Vec<MailItem>> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    /// Reading a mail does not mark it read.
+    fn read_mail(&self, _id: String) -> SourceFuture<'_, MailContent> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }
 }

@@ -89,6 +89,7 @@ pub fn server_policy(read_only: bool) -> AgentPolicy {
         calendar: true,
         transcripts: true,
         meetings: false,
+        mail: true,
         ..AgentPolicy::default()
     }
 }
@@ -489,6 +490,7 @@ mod tests {
         assert!(!policy.review && policy.write && policy.chats == Access::All && !policy.meetings);
         assert!(policy.enabled && policy.channels == Access::All);
         assert!(policy.calendar && policy.transcripts);
+        assert!(policy.mail && server_policy(true).mail);
     }
 
     #[test]
