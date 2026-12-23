@@ -161,7 +161,7 @@ async function send(page, text) {
       observer.observe(document.querySelector(".runway"), { childList: true, subtree: true, characterData: true });
     });
     document.querySelector(".composer-send").click();
-    return Math.round(await shown);
+    return Math.round(await Promise.race([shown, new Promise((resolve) => setTimeout(() => resolve(NaN), 10000))]));
   }, text);
 }
 

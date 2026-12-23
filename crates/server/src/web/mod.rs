@@ -286,19 +286,21 @@ async fn files(method: Method, uri: Uri, headers: HeaderMap) -> Response {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|seen| tag(seen) == tag(asset.etag) || seen.trim() == "*");
+    // Also on a 304, which updates what the browser kept: a new policy reaches unchanged files.
     let kept = [
         (ETAG, asset.etag),
         (CACHE_CONTROL, cache),
         (VARY, "accept-encoding"),
+        (CONTENT_SECURITY_POLICY, CSP),
     ];
     // `no-cache` asks again on each visit; an unchanged file then costs a few header bytes.
     if unchanged {
         return (StatusCode::NOT_MODIFIED, kept).into_response();
     }
-    let page = [(CONTENT_TYPE, asset.kind), (CONTENT_SECURITY_POLICY, CSP)];
+    let kind = [(CONTENT_TYPE, asset.kind)];
     match asset.gzip.filter(|_| accepts_gzip(&headers)) {
-        Some(packed) => (kept, page, [(CONTENT_ENCODING, "gzip")], packed).into_response(),
-        None => (kept, page, asset.body).into_response(),
+        Some(packed) => (kept, kind, [(CONTENT_ENCODING, "gzip")], packed).into_response(),
+        None => (kept, kind, asset.body).into_response(),
     }
 }
 
@@ -403,6 +405,10 @@ mod tests {
             head.contains("cache-control: no-cache") && body.is_empty(),
             "{head}"
         );
+        assert!(head.contains(&format!(
+            "content-security-policy: {}",
+            CSP.to_ascii_lowercase()
+        )));
         let (other, ..) = testing::get(addr, "/app.css", &seen).await;
         assert!(other.starts_with("http/1.1 200"), "{other}");
         for refused in [
