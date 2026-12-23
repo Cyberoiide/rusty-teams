@@ -13,6 +13,7 @@ const MAX_ROWS = 8;
 const TOUCH = window.matchMedia("(pointer: coarse)");
 const KEPT_KEY = "rt.drafts";
 const NOT_SENT = "Not sent. Try again.";
+const BAD_MENTION = "Not sent: a mention could not be placed. Pick it again.";
 const SIGNED_OUT = "Not sent: Teams is not signed in.";
 const MAYBE_SENT = "This may have been sent. Check the chat before sending again. ";
 // The server's error codes that say the message went nowhere (web/api.rs, send_message, and the
@@ -34,26 +35,27 @@ const NOT_SENT_CODES = new Set([
 function loadKept() {
   try {
     const kept = JSON.parse(localStorage.getItem(KEPT_KEY) || "{}");
-    return { drafts: new Map(kept.drafts), unsure: new Map(kept.unsure) };
+    return { drafts: new Map(kept.drafts), unsure: new Map(kept.unsure), picks: new Map(kept.picks), unsurePicks: new Map(kept.unsurePicks) };
   } catch {
-    return { drafts: new Map(), unsure: new Map() };
+    return { drafts: new Map(), unsure: new Map(), picks: new Map(), unsurePicks: new Map() };
   }
 }
 
 // Shared by every composer of this page: signing in again makes a new one. All are per draft key,
 // which is the chat, or the channel and thread. `unsure` is the text of a send without a clear
 // answer. It is filled when a send starts, so a page the phone throws away meanwhile still knows
-// about it. The next send there replaces it.
-const { drafts, unsure } = loadKept();
+// about it. The next send there replaces it. `picks` and `unsurePicks` are the mentions of each
+// (features/composer/mentions.js).
+export const { drafts, unsure, picks, unsurePicks } = loadKept();
 // Why the last message was not sent.
 const problems = new Map();
 // What the box does instead of sending: see `setMode`. An edit keeps its `text` here, the draft of
 // the chat waits.
 const modes = new Map();
 
-function keep() {
+export function keep() {
   try {
-    localStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure] }));
+    localStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure], picks: [...picks], unsurePicks: [...unsurePicks] }));
   } catch {
     // Private mode: the drafts live as long as the page.
   }
@@ -236,6 +238,7 @@ export function createComposer({
     if (input.value !== text) input.value = text;
     drawMode(mode);
     fit();
+    ask("drawn", null, composer);
     const maybe = unsure.has(key) && sendingTo !== key;
     const said = maybe ? MAYBE_SENT : problems.get(key);
     problem.replaceChildren();
@@ -265,6 +268,7 @@ export function createComposer({
       if (hook.payload) payload = { ...payload, ...guard(() => hook.payload(composer, payload), {}) };
     }
     let outcome = "sent";
+    let code = null;
     sendingTo = target;
     problems.delete(target);
     modes.delete(target);
@@ -278,8 +282,9 @@ export function createComposer({
       if (!edits(mode)) unsure.delete(target);
     } catch (error) {
       const never = neverLeft(error);
+      code = error.code ?? null;
       outcome = never ? "not sent" : "maybe sent";
-      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : NOT_SENT);
+      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : code === "mentions" ? BAD_MENTION : NOT_SENT);
       // An edit that is saved twice is the same edit, so it always comes back to be tried again.
       if (edits(mode)) {
         if (!modes.has(target)) modes.set(target, { ...mode, text });
@@ -295,7 +300,7 @@ export function createComposer({
       keep();
       draw();
     }
-    ask("done", null, composer, { outcome, payload, chatId: targetChat, key: target });
+    ask("done", null, composer, { outcome, code, payload, chatId: targetChat, key: target });
   }
 
   input.addEventListener("input", (event) => {

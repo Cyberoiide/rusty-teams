@@ -21,10 +21,15 @@ function selection(composer) {
   return { start: input.selectionStart, end: input.selectionEnd, text: input.value.slice(input.selectionStart, input.selectionEnd) };
 }
 
-// `before` and `after` around the selection, which stays selected.
-export function wrap(composer, before, after = before) {
+// `mark` around the selection, which stays selected. Marks hold within one line and with no space
+// inside them (core/src/draft/shortcuts.rs), so each line gets its own, and a list keeps its markers.
+function wrap(composer, mark) {
   const { start, end, text } = selection(composer);
-  edit(composer, start, end, `${before}${text}${after}`, [before.length, before.length + text.length]);
+  if (text.trim() === "") return edit(composer, end, end, mark + mark, [mark.length, mark.length]);
+  const lines = text.split("\n").map((line) => line.match(/^(\s*(?:(?:[-*>]|#+|\d+\.)\s+)*)(.*?)(\s*)$/).slice(1));
+  const marked = lines.map(([lead, words, tail]) => lead + (words && mark + words + mark) + tail).join("\n");
+  const first = lines[0][0].length + mark.length;
+  edit(composer, start, end, marked, lines.length > 1 ? [0, marked.length] : [first, first + lines[0][1].length]);
 }
 
 // Each line the selection touches gets `prefix(index)` in front.

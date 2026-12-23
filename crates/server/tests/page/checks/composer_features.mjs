@@ -329,6 +329,104 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await click(".composer-problem button");
   const restored = await sendIds();
   check("a text put back after an unclear send has its mentions", JSON.stringify(restored) === JSON.stringify(["u1"]), restored);
+
+  // Bold keeps outer spaces outside its marks, and marks each line on its own: inside, or over two
+  // lines, the server takes the marks as text and finds no mention.
+  const notify = () => page.ev(() => {
+    const said = document.querySelector(".composer-notify");
+    return said.hidden ? "" : said.textContent;
+  });
+  const boldFirst = async (length) => {
+    await page.ev((end) => document.querySelector(".composer-input").setSelectionRange(0, end), length);
+    await key({ key: "b", code: "KeyB", ctrlKey: true });
+  };
+  await type("@an");
+  await pickRow(0);
+  const plainLine = await notify();
+  await boldFirst(11);
+  const spaced = [plainLine, await box(), await notify(), (await sendIds())?.join(), await notify()];
+  check("a mention selected with its space is made bold and goes out", spaced.join("|") === "Will notify: Ann Other|**@Ann Other** |Will notify: Ann Other|u1|", spaced);
+  await type("@sa");
+  await pickRow(0);
+  await boldFirst(5);
+  const samBox = `${await box()}and @sa`;
+  await typeAt(samBox, samBox.length);
+  await pickRow(1);
+  const sams = [await box(), (await sendIds())?.join()];
+  check("a bold mention and one of the same name each keep their person", sams.join("|") === "**@Sam** and @Sam |s1,s2", sams);
+  await type("@an");
+  await pickRow(0);
+  await typeAt(`${await box()}\n@be`, (await box()).length + 4);
+  await pickRow(0);
+  await boldFirst((await box()).length);
+  const lines = [await box(), (await sendIds())?.join()];
+  check("bold over two lines keeps the mention of each", lines.join("|") === "**@Ann Other** \n**@Ben Sample** |u1,u2", lines);
+
+  // The server is the last guard: a refused mention keeps text, picks and chips.
+  await paste("kept.txt", "kept", "text/plain");
+  await quiet();
+  await type("@an");
+  await pickRow(0);
+  mock.take();
+  const undoRefused = mock.route("POST", "/api/chats/c1/messages", () => ({ status: 400, body: { error: "mentions" } }));
+  await enter();
+  await quiet();
+  undoRefused();
+  const refused = [await box(), await chips(), await notify(), await page.ev(() => document.querySelector(".composer-problem").textContent)];
+  const deleted = mock.take().some((call) => call.line.startsWith("DELETE"));
+  await enter();
+  await quiet();
+  const complete = sends(mock.take())[0]?.body;
+  check(
+    "a refused mention keeps text, picks and chips, and says so",
+    refused.join("|") === "@Ann Other |1|Will notify: Ann Other|Not sent: a mention could not be placed. Pick it again." && !deleted && complete?.mentions?.length === 1 && complete.uploads?.length === 1,
+    [refused, deleted, complete],
+  );
+
+  // A reply mentions people too; an edit opens no list.
+  const mode = (initialText) =>
+    page.ev(async (text) => {
+      const { app } = await import("/registry.js");
+      app.composer.setMode({ title: "Mode", initialText: text ?? undefined, submit: async (payload) => void (window.modePayload = payload) });
+    }, initialText);
+  await mode(null);
+  await type("sure @an");
+  await pickRow(0);
+  await enter();
+  await quiet();
+  const replied = await page.ev(() => window.modePayload.mentions?.map((mention) => mention.id).join());
+  check("a reply takes its mentions along", replied === "u1", replied);
+  await mode("old ");
+  await type("old @an");
+  await quiet();
+  check("an edit opens no mention list", !(await seen(".composer-mentions .composer-suggest-row")));
+  await key({ key: "Escape" });
+
+  // The page the phone throws away: the picks come back with the draft, if it still says them.
+  const reopen = async () => {
+    await start();
+    await openChat("c1");
+    mock.take();
+  };
+  await type("@an");
+  await pickRow(0);
+  await reopen();
+  const reloaded = [await box(), await notify(), (await sendIds())?.join()];
+  check("mentions outlive a reload with their draft", reloaded.join("|") === "@Ann Other |Will notify: Ann Other|u1", reloaded);
+  await reopen();
+  check("and go with it", (await page.ev(() => JSON.parse(localStorage.getItem("rt.drafts")).picks.length)) === 0);
+  const plant = (text, count) =>
+    page.ev(([said, many]) => {
+      const list = Array.from({ length: many }, (_, i) => ({ kind: "user", id: `p${i}`, text: "Ann Other", start: i * 11 }));
+      localStorage.setItem("rt.drafts", JSON.stringify({ drafts: [["c1", said]], unsure: [], picks: [["c1", { text: said, list }]] }));
+    }, [text, count]);
+  await plant("Ann Other", 1);
+  await reopen();
+  check("a kept mention its draft no longer says is dropped", (await notify()) === "" && (await sendIds()) === undefined);
+  await plant("@Ann Other ".repeat(21), 21);
+  await reopen();
+  const many = [(await notify()).endsWith("Only 20 mentions can be notified in one message."), (await sendIds())?.length];
+  check("past 20 mentions the box says who is left out", many[0] && many[1] === 20, many);
   undoPeople();
 
   // GIFs.
@@ -394,7 +492,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await click(".dialog-close");
   await type("see you tomorrow");
   await rightClick();
-  const wanted = await page.ev(() => {
+  const setTime = () => page.ev(() => {
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
     const day = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, "0")}-${String(tomorrow.getDate()).padStart(2, "0")}`;
@@ -405,14 +503,28 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
     }
     return `${day}T10:00:00+05:30`;
   });
+  const wanted = await setTime();
   const words = await page.ev(() => document.querySelector(".composer-schedule-words").textContent);
   mock.take();
-  for (let tries = 0; tries < 3; tries++) {
-    await click(".dialog-button.primary");
-    await quiet();
-  }
-  check("a try that surely failed is tried again with a new id", scheduleIds.length === 3 && scheduleIds[0] !== scheduleIds[1], scheduleIds);
-  check("a try that a proxy cut off keeps its id", scheduleIds[1] === scheduleIds[2], scheduleIds);
+  await click(".dialog-button.primary");
+  // The button takes no click until the answer is there.
+  await page.until(() => document.querySelector(".dialog-problem")?.textContent !== "" && !document.querySelector(".dialog-button.primary").disabled);
+  const stayed = await seen(".composer-schedule");
+  mock.take();
+  await click(".dialog-button.primary");
+  await page.until(() => document.querySelector(".toast") !== null);
+  await quiet();
+  check("a try that surely failed is tried again with a new id", stayed && scheduleIds.length === 2 && scheduleIds[0] !== scheduleIds[1], scheduleIds);
+  const cut = [await seen(".composer-schedule"), await box(), await page.ev(() => document.querySelector(".toast")?.textContent)];
+  check(
+    "after an unclear answer the dialog closes, the list is read again and the text stays",
+    cut.join("|") === "false|see you tomorrow|This may already be scheduled. Check the list before trying again." && mock.take().some((call) => call.line === "GET /api/chats/c1/scheduled"),
+    cut,
+  );
+  await rightClick();
+  await setTime();
+  await click(".dialog-button.primary");
+  await quiet();
   const posted = mock.take().filter((call) => call.line === "POST /api/chats/c1/scheduled").at(-1)?.body || {};
   check(
     "the dialog says the time in words and posts it with the offset",

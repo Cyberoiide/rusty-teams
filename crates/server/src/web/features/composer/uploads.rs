@@ -483,6 +483,14 @@ mod tests {
         )
         .await;
         let file = upload_id(&answer);
+        // A refused mention takes no upload: the page keeps the chip.
+        let refused = format!(
+            r#"{{"text":"hi","uploads":["{file}"],"mentions":[{{"kind":"user","id":"u","text":"Ada"}}]}}"#
+        );
+        assert_eq!(
+            post(addr, &cookie, "messages", &refused).await.1,
+            r#"{"error":"mentions"}"#
+        );
         *fake.failing_post.lock().unwrap() = Some(403);
         let send = format!(r#"{{"text":"hi","uploads":["{file}"]}}"#);
         let (status, _) = post(addr, &cookie, "messages", &send).await;

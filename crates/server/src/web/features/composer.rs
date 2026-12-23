@@ -24,7 +24,7 @@ use store::MessageRecord;
 use teams_core::{
     BoxFuture, ComposeAction, ComposeAdjustment, Draft, Gif, MentionCandidate, MentionInput,
     MessageExtras, PersonCandidate, PersonSource, Result, ScheduledDraft, UploadedFile,
-    html_to_spans,
+    apply_mentions, html_to_spans,
 };
 
 use super::{custom_emoji, for_engines};
@@ -215,8 +215,9 @@ struct NewMessage {
     objects: Vec<fun::Object>,
 }
 
+/// A pick of the @ list, as the page sends it.
 #[derive(Deserialize)]
-struct Mention {
+pub(super) struct Mention {
     kind: String,
     id: String,
     text: String,
@@ -248,7 +249,8 @@ async fn send_message(
     let Some(objects) = fun::objects_html(&message.objects) else {
         return error(StatusCode::BAD_REQUEST, "objects");
     };
-    let Some(mentions) = mention_inputs(&chat_id, text, &message.mentions) else {
+    let html = send_html(&(Draft::from_markdown(text).to_html() + &objects));
+    let Some(mentions) = mention_inputs(&chat_id, &html, &message.mentions) else {
         return error(StatusCode::BAD_REQUEST, "mentions");
     };
     if !uploads::belong(&state, &chat_id, &message.uploads) {
@@ -257,7 +259,6 @@ async fn send_message(
     let Some(teams) = teams(&state) else {
         return refused(Failure::NotSignedIn);
     };
-    let html = send_html(&(Draft::from_markdown(text).to_html() + &objects));
     let work = {
         let (state, chat_id, ids) = (state.clone(), chat_id.clone(), message.uploads);
         async move {
@@ -316,20 +317,24 @@ async fn send_with(
     Sent::from(sent.map(|message| message.message_id))
 }
 
-/// `None` when one is not of the @ list or its `@name` is not in the text.
-fn mention_inputs(chat: &str, text: &str, mentions: &[Mention]) -> Option<Vec<MentionInput>> {
+/// `None` when one is not of the @ list or has no `@name` of its own in `html`: without it the
+/// message would go out and tell nobody, or another person of that name.
+pub(super) fn mention_inputs(
+    chat: &str,
+    html: &str,
+    mentions: &[Mention],
+) -> Option<Vec<MentionInput>> {
     if mentions.len() > MAX_MENTIONS {
         return None;
     }
-    mentions
+    let inputs: Vec<MentionInput> = mentions
         .iter()
         .map(|mention| {
             let name = mention.text.as_str();
             let fits = !name.trim().is_empty()
                 && name.chars().count() <= MAX_MENTION_TEXT_CHARS
                 && !mention.id.is_empty()
-                && mention.id.len() <= MAX_MENTION_ID_BYTES
-                && text.contains(&format!("@{name}"));
+                && mention.id.len() <= MAX_MENTION_ID_BYTES;
             if !fits {
                 return None;
             }
@@ -343,7 +348,8 @@ fn mention_inputs(chat: &str, text: &str, mentions: &[Mention]) -> Option<Vec<Me
                 _ => return None,
             })
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    (apply_mentions(html, &inputs).1.len() == inputs.len()).then_some(inputs)
 }
 
 /// `q` of the query, or `None` when it is too long to be typed.
@@ -652,6 +658,9 @@ mod tests {
         for body in [
             mention("hi Ada Example", "user"),
             mention("hi @Ada", "user"),
+            // Not bold for a space before the closing mark: the `@` follows a literal `*`.
+            mention("**@Ada Example **", "user"),
+            mention("`@Ada Example`", "user"),
             mention("hi @Ada Example", "robot"),
         ] {
             assert_eq!(
@@ -668,21 +677,34 @@ mod tests {
             post(addr, &cookie, "messages", &body).await.1,
             r#"{"error":"mentions"}"#
         );
+        // Two people of one name, one place: neither may take the other's.
+        let two = |text: &str| {
+            format!(
+                r#"{{"text":"{text}","mentions":[{{"kind":"user","id":"a1","text":"Ada"}},{{"kind":"user","id":"a2","text":"Ada"}}]}}"#
+            )
+        };
+        assert_eq!(
+            post(addr, &cookie, "messages", &two("**@Ada **and @Ada"))
+                .await
+                .1,
+            r#"{"error":"mentions"}"#
+        );
         assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
-        let (status, _) = post(
-            addr,
-            &cookie,
-            "messages",
-            &mention("hi @Ada Example", "user"),
-        )
-        .await;
-        assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+        // As the page's Bold writes it.
+        for body in [
+            mention("**@Ada Example** ", "user"),
+            two("**@Ada** and @Ada"),
+        ] {
+            let (status, _) = post(addr, &cookie, "messages", &body).await;
+            assert!(status.starts_with("HTTP/1.1 201"), "{body}: {status}");
+        }
         let posts = fake.chatsvc_posts.lock().unwrap();
         assert!(
             posts[0].1.contains("schema.skype.com/Mention"),
             "{}",
             posts[0].1
         );
+        assert_eq!(posts[1].1.matches("schema.skype.com/Mention").count(), 2);
     }
 
     #[tokio::test]

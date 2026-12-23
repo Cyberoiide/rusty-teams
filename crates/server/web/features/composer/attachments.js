@@ -266,7 +266,7 @@ composerHooks.push({
     if (objects.length > 0) extra.objects = objects;
     return extra;
   },
-  done(composer, { outcome, payload, key }) {
+  done(composer, { outcome, code, payload, key }) {
     const ids = new Set(payload.uploads || []);
     const objects = new Set(payload.objects || []);
     if (ids.size === 0 && objects.size === 0) return;
@@ -275,13 +275,14 @@ composerHooks.push({
       const went = uploads(chip) ? ids.has(chip.uploadId) : objects.has(chip.object);
       if (!went) continue;
       chip.sending = false;
-      // The server dropped the uploads of a send that went nowhere; a GIF can go again.
-      if (outcome === "not sent" && !uploads(chip)) continue;
+      // The server dropped the uploads of a send that went nowhere, but not when it refused a
+      // mention, which it checks first. A GIF can always go again.
+      if (outcome === "not sent" && (code === "mentions" || !uploads(chip))) continue;
       tray.splice(tray.indexOf(chip), 1);
       forget(chip);
       if (outcome === "not sent") discard(chip);
     }
-    if (outcome === "not sent" && ids.size > 0) toast(NOT_SENT);
+    if (outcome === "not sent" && code !== "mentions" && ids.size > 0) toast(NOT_SENT);
     redraw(key);
   },
 });

@@ -98,6 +98,9 @@ struct Scheduled {
     text: String,
     at: Option<String>,
     id: Option<String>,
+    /// Refused: Teams' scheduled drafts are made here without any.
+    #[serde(default)]
+    mentions: Vec<Value>,
 }
 
 /// The text as it goes out, or the answer to a body that is not one.
@@ -108,6 +111,9 @@ fn read(body: &Bytes) -> std::result::Result<(String, Option<DateTime<Utc>>, Sch
     let text = scheduled.text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err(error(StatusCode::BAD_REQUEST, "text"));
+    }
+    if !scheduled.mentions.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "mentions"));
     }
     let at = match &scheduled.at {
         Some(at) => match parse_at(at, Utc::now()) {
@@ -303,6 +309,10 @@ mod tests {
             (
                 r#"{"text":" ","at":"2030-01-01T09:00:00Z"}"#.to_owned(),
                 "text",
+            ),
+            (
+                r#"{"text":"@A","at":"2030-01-01T09:00:00Z","mentions":[{"id":"u"}]}"#.to_owned(),
+                "mentions",
             ),
         ] {
             let (status, answer) = post(addr, &cookie, "scheduled", &body).await;

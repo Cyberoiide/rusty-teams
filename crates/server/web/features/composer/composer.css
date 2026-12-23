@@ -141,6 +141,13 @@
   opacity: 0.4;
 }
 
+.composer-notify {
+  padding: 6px 16px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 /* @mentions and slash commands, over the box. */
 .composer-suggest {
   position: absolute;

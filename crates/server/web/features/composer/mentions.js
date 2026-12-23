@@ -2,7 +2,9 @@
 // of the chat, and picking one writes `@Name `. The send names the people whose `@Name` is still in
 // the text.
 import { api } from "../../api.js";
-import { app, composerHooks, composerParts } from "../../registry.js";
+import { drafts, keep, picks, unsurePicks } from "../../composer.js";
+import { el } from "../../dom.js";
+import { app, composerHooks, composerParts, guard } from "../../registry.js";
 import { chatPath, edit, inChat } from "./shared.js";
 import { createSuggest } from "./suggest.js";
 
@@ -14,16 +16,13 @@ const MAX_QUERY_WORDS = 3;
 const MAX_MENTIONS = 20;
 const KIND_LABELS = { channel: "Channel", tag: "Tag", team: "Team" };
 
-// Draft key to `{ text, list }`: the draft's text as last seen, and the mentions picked in it,
-// `{ kind, id, text, start }` with `start` the offset of their `@`.
-const picked = new Map();
-// The same of a send under way, by send id, and of one with no clear answer, by draft key: both
-// come back with their text.
-const sending = new Map();
-const unsure = new Map();
+// `picks`, by draft key: `{ text, list }`, the draft's text and the mentions picked in it,
+// `{ kind, id, text, start }` with `start` the offset of their `@`. `unsurePicks` has those of a
+// send under way or with no clear answer: they come back with its text. Both are kept with the
+// drafts (composer.js).
 const lists = new WeakMap();
 
-const pickedIn = (key) => picked.get(key)?.list || [];
+const pickedIn = (key) => picks.get(key)?.list || [];
 const WORD = /[\p{L}\p{N}]/u;
 // What may stand before an `@` that opens a mention (core/src/mentions.rs `opens_mention`).
 const OPENS = /[\s([{"'<,:;]/;
@@ -58,10 +57,15 @@ function follow(list, old, text, caret) {
   return list.map((pick) => ({ ...pick, start: place(pick) })).filter((pick) => pick.start >= 0 && stands(text, pick));
 }
 
+const edits = (composer) => composer.mode?.initialText !== undefined;
+
 // The picks to send, in the order of the text. The server gives each one the first `@name` it can
 // use after the one before (core/src/mentions.rs), so a pick it would pass over must not go: it
-// would take the place of a later one of that name.
+// would take the place of a later one of that name. The server refuses a send with one it cannot
+// place.
 export function mentionsIn(composer) {
+  // An edit shows another text.
+  if (edits(composer)) return [];
   const text = composer.input.value;
   const unnamed = [...text.matchAll(UNNAMED)].map((match) => [match.index, match.index + match[0].length]);
   return pickedIn(composer.key)
@@ -74,12 +78,37 @@ export function mentionsIn(composer) {
     .sort((a, b) => a.start - b.start);
 }
 
+// Says who the send will notify: a name in the box may be plain text.
+function drawLine(composer) {
+  const line = lists.get(composer)?.line;
+  if (!line) return;
+  const all = mentionsIn(composer);
+  const names = all.slice(0, MAX_MENTIONS).map((pick) => pick.text).join(", ");
+  line.hidden = all.length === 0;
+  line.textContent = all.length > MAX_MENTIONS ? `Will notify: ${names}. Only ${MAX_MENTIONS} mentions can be notified in one message.` : `Will notify: ${names}`;
+}
+
+function put(key, text, list) {
+  if (list.length > 0) picks.set(key, { text, list });
+  else picks.delete(key);
+  keep();
+}
+
 // The text of a send is back in the draft, before what was typed since (composer.js `putBack`).
 function comeBack(key, sent) {
-  const typed = picked.get(key) || { text: "", list: [] };
-  const moved = typed.list.map((pick) => ({ ...pick, start: pick.start + sent.text.length + 1 }));
-  picked.set(key, { text: typed.text ? `${sent.text}\n${typed.text}` : sent.text, list: [...sent.list, ...moved] });
+  const text = drafts.get(key) || "";
+  const typed = picks.get(key) || { text: "", list: [] };
+  const moved = typed.list.map((pick) => ({ ...pick, start: pick.start + text.length - typed.text.length }));
+  put(key, text, [...sent.list, ...moved]);
 }
+
+// What an earlier page kept: only what its draft still says.
+guard(() => {
+  for (const [key, { list }] of [...picks]) {
+    const text = drafts.get(key) || "";
+    put(key, text, list.filter((pick) => stands(text, pick)));
+  }
+});
 
 // The `@query` before the caret, as `{ start, end, query }`, or null. A picked mention, which
 // begins at one of `starts`, is no query.
@@ -102,7 +131,7 @@ function update(composer) {
   if (!list) return;
   const { input } = composer;
   const found =
-    inChat(composer) && !composer.mode && input.selectionStart === input.selectionEnd
+    inChat(composer) && !edits(composer) && input.selectionStart === input.selectionEnd
       ? activeMention(input.value, input.selectionStart, pickedIn(composer.key).map((pick) => pick.start))
       : null;
   clearTimeout(list.timer);
@@ -140,7 +169,9 @@ function update(composer) {
 function choose(composer, found, person) {
   // The input event of the edit moves the other picks.
   edit(composer, found.start, found.end, `@${person.name} `);
-  pickedIn(composer.key).push({ kind: person.kind, id: person.id, text: person.name, start: found.start });
+  const pick = { kind: person.kind, id: person.id, text: person.name, start: found.start };
+  put(composer.key, composer.input.value, [...pickedIn(composer.key), pick]);
+  drawLine(composer);
 }
 
 composerParts.push({
@@ -149,8 +180,13 @@ composerParts.push({
   visible: inChat,
   create(composer) {
     const suggest = createSuggest("composer-mentions", "People");
-    lists.set(composer, { suggest, timer: null, asked: 0, dismissed: null });
-    return suggest.node;
+    const line = el("div", "composer-notify");
+    line.hidden = true;
+    line.setAttribute("aria-live", "polite");
+    lists.set(composer, { suggest, line, timer: null, asked: 0, dismissed: null });
+    const both = new DocumentFragment();
+    both.append(suggest.node, line);
+    return both;
   },
 });
 
@@ -163,13 +199,15 @@ composerHooks.push({
       list.suggest.close();
     }
   },
+  drawn: drawLine,
   input(composer) {
     // An edit of another message shows its own text: the draft and its picks wait.
-    if (composer.key !== null && composer.mode?.initialText === undefined) {
-      const state = picked.get(composer.key) || { text: "", list: [] };
+    const state = edits(composer) ? undefined : picks.get(composer.key);
+    if (state) {
       const text = composer.input.value;
-      picked.set(composer.key, { text, list: follow(state.list, state.text, text, composer.input.selectionEnd) });
+      put(composer.key, text, follow(state.list, state.text, text, composer.input.selectionEnd));
     }
+    drawLine(composer);
     update(composer);
   },
   keydown(composer, event) {
@@ -182,26 +220,25 @@ composerHooks.push({
     return list.suggest.keydown(event);
   },
   payload(composer, { id }) {
-    if (!inChat(composer) || composer.mode?.initialText !== undefined) return {};
+    if (!inChat(composer) || edits(composer)) return {};
     const mentions = mentionsIn(composer).slice(0, MAX_MENTIONS);
     // The box empties: what is typed meanwhile is a new draft.
-    sending.set(id, { text: composer.input.value, list: pickedIn(composer.key) });
-    picked.delete(composer.key);
-    // The route of a reply takes no mentions.
-    if (composer.mode || mentions.length === 0) return {};
-    return { mentions: mentions.map(({ kind, id: target, text }) => ({ kind, id: target, text })) };
+    unsurePicks.set(composer.key, { id, text: composer.input.value, list: pickedIn(composer.key) });
+    picks.delete(composer.key);
+    return mentions.length > 0 ? { mentions: mentions.map(({ kind, id: target, text }) => ({ kind, id: target, text })) } : {};
   },
   done(composer, { outcome, payload, key }) {
-    const sent = sending.get(payload.id);
-    if (!sent) return;
-    sending.delete(payload.id);
-    unsure.delete(key);
+    const sent = unsurePicks.get(key);
+    if (sent?.id !== payload.id || outcome === "maybe sent") return;
+    unsurePicks.delete(key);
     if (outcome === "not sent") comeBack(key, sent);
-    if (outcome === "maybe sent") unsure.set(key, sent);
+    keep();
+    drawLine(composer);
   },
   restored(composer, { key, text }) {
-    const sent = unsure.get(key);
-    unsure.delete(key);
-    comeBack(key, sent && sent.text === text ? sent : { text, list: [] });
+    const sent = unsurePicks.get(key);
+    unsurePicks.delete(key);
+    comeBack(key, sent?.text === text ? sent : { list: [] });
+    drawLine(composer);
   },
 });

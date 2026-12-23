@@ -6,7 +6,7 @@ import { api, sendId } from "../../api.js";
 import { neverLeft } from "../../composer.js";
 import { el, icon } from "../../dom.js";
 import { app, composerParts, strips } from "../../registry.js";
-import { confirm, dialog, onLongPress } from "../../ui.js";
+import { confirm, dialog, onLongPress, toast } from "../../ui.js";
 import { chipsOf } from "./attachments.js";
 import { mentionsIn } from "./mentions.js";
 import { chatPath, fill, inChat, replaceAll, textButton } from "./shared.js";
@@ -32,6 +32,7 @@ const BLOCKED = {
   mentions: "Can't schedule messages with mentions yet",
   replies: "Can't schedule replies yet",
 };
+const MAYBE = "This may already be scheduled. Check the list before trying again.";
 const PAST = "That time has passed.";
 const TOO_FAR = "Teams schedules up to 7 days ahead.";
 const BAD_TIME = "Enter a time like 14:30.";
@@ -148,9 +149,6 @@ export function openSchedule(composer) {
     ),
   );
   say();
-  // One id for the dialog: trying again after an unclear answer schedules once. The server keeps
-  // the first answer of an id, so a try that surely failed gets a new one.
-  let id = sendId();
   const { buttons } = dialog({
     title: TITLE,
     small: true,
@@ -175,11 +173,14 @@ export function openSchedule(composer) {
           const key = composer.key;
           const text = composer.input.value;
           try {
-            await api("POST", chatPath(composer, "/scheduled"), { text, at: localRfc3339(at), id });
+            // A new id each try: the server answers a known id with its first answer.
+            await api("POST", chatPath(composer, "/scheduled"), { text, at: localRfc3339(at), id: sendId() });
           } catch (error) {
-            // Not after an error of the proxy: Teams may have it.
-            if (neverLeft(error)) id = sendId();
-            throw error;
+            if (neverLeft(error)) throw error;
+            // Teams may have it: another try here could schedule it twice. The text stays.
+            app.failed(error);
+            refreshScheduled();
+            return toast(MAYBE);
           }
           if (composer.key === key && composer.input.value === text) replaceAll(composer, "");
           refreshScheduled();
