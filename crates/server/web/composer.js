@@ -57,6 +57,26 @@ const problems = new Map();
 // What the box does instead of sending: see `setMode`. An edit keeps its `text` here, the draft of
 // the chat waits.
 const modes = new Map();
+// Chats Teams keeps under another id than the one they were opened with: old id to new id.
+const aliases = new Map();
+const current = (id) => {
+  for (let hops = 0; aliases.has(id) && hops < 8; hops++) id = aliases.get(id);
+  return id;
+};
+
+// A new 1:1 chat that Teams made under another id (CoreEvent::ChatRekeyed): its draft, the text
+// of an unclear send, the mentions, the mode and the last problem go along, unless the new id
+// already has its own. A send still under way finds its chat through `current`.
+export function rekey(from, to) {
+  if (from === to) return;
+  aliases.set(from, to);
+  for (const map of [drafts, unsure, picks, unsurePicks, modes, problems]) {
+    if (!map.has(from)) continue;
+    if (!map.has(to)) map.set(to, map.get(from));
+    map.delete(from);
+  }
+  keep();
+}
 
 export function keep() {
   try {
@@ -244,7 +264,7 @@ export function createComposer({
     drawMode(mode);
     fit();
     ask("drawn", null, composer);
-    const maybe = unsure.has(key) && sendingTo !== key;
+    const maybe = unsure.has(key) && current(sendingTo) !== key;
     const said = maybe ? MAYBE_SENT : problems.get(key);
     problem.replaceChildren();
     problem.hidden = !said;
@@ -282,30 +302,34 @@ export function createComposer({
       setDraft(target, "");
     }
     draw();
+    // The chat may have moved to another id meanwhile (`rekey`).
+    let now = target;
     try {
       await (mode ? mode.submit(payload) : send(targetChat, payload));
-      if (!edits(mode)) unsure.delete(target);
+      now = current(target);
+      if (!edits(mode)) unsure.delete(now);
     } catch (error) {
+      now = current(target);
       const never = neverLeft(error);
       code = error.code ?? null;
       outcome = never ? "not sent" : "maybe sent";
-      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : SAID[code] || NOT_SENT);
+      if (never || edits(mode)) problems.set(now, error.status === 503 ? SIGNED_OUT : SAID[code] || NOT_SENT);
       // An edit that is saved twice is the same edit, so it always comes back to be tried again.
       if (edits(mode)) {
-        if (!modes.has(target)) modes.set(target, { ...mode, text });
+        if (!modes.has(now)) modes.set(now, { ...mode, text });
       } else if (never) {
-        unsure.delete(target);
-        if (mode && !modes.has(target)) modes.set(target, mode);
-        putBack(target, text);
+        unsure.delete(now);
+        if (mode && !modes.has(now)) modes.set(now, mode);
+        putBack(now, text);
       } else {
-        onUnsure(targetChat);
+        onUnsure(current(targetChat));
       }
     } finally {
       sendingTo = null;
       keep();
       draw();
     }
-    ask("done", null, composer, { outcome, code, payload, chatId: targetChat, key: target });
+    ask("done", null, composer, { outcome, code, payload, chatId: current(targetChat), key: now });
   }
 
   input.addEventListener("input", (event) => {

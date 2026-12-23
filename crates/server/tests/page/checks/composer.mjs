@@ -1,4 +1,5 @@
 // The message box: what a send that works, fails or stays unclear does to the text.
+import { chat } from "../mock.mjs";
 
 const SEND = "/api/chats/c1/messages";
 const MAYBE = "This may have been sent. Check the chat before sending again.";
@@ -84,4 +85,38 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
     await page.ev(() => document.querySelector(".composer-problem button").click());
     check(`${name}: the text can be put back`, (await box()) === "unclear" && (await problem()) === "");
   }
+
+  // A new 1:1 that Teams keeps under another id (`rekeyed`): what the box holds moves with it.
+  const rekeyed = async (from, to, held = 0) => {
+    mock.tell({ type: "rekeyed", data: { from, to } });
+    await page.until((wanted) => location.hash === wanted, `#/chat/${to}`);
+    await quiet(held);
+  };
+  await type("a draft");
+  await rekeyed("c1", "c2");
+  check("a draft moves with the chat Teams gave another id", (await box()) === "a draft", await box());
+  await type("");
+
+  for (const [name, answer, expect] of [
+    ["failed", { status: 502, body: { error: "not sent" } }, (said, text) => text === "lost" && said === "Not sent. Try again."],
+    ["unsure", { status: 504, body: { error: "maybe sent" } }, (said, text) => text === "" && said.startsWith(MAYBE) && said.endsWith("Put the text back")],
+  ]) {
+    const from = name === "failed" ? "c3" : "c4";
+    const to = name === "failed" ? "c5" : "c6";
+    for (const id of [from, to]) mock.chats[id] = chat(id, `Chat ${id}`);
+    await openChat(from);
+    slow = hold();
+    undo = mock.route("POST", `/api/chats/${from}/messages`, () => slow.held);
+    await type("lost");
+    await enter();
+    await rekeyed(from, to, 1);
+    slow.release(answer);
+    await quiet();
+    undo();
+    const said = await problem();
+    const text = await box();
+    check(`a send ${name} after the chat got another id says so there`, expect(said, text), [said, text]);
+  }
+  await page.ev(() => document.querySelector(".composer-problem button").click());
+  check("and its text can be put back there", (await box()) === "lost", await box());
 }
