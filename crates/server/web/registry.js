@@ -27,7 +27,7 @@ export const composerParts = [];
 export const composerHooks = [];
 
 // One function each, `null` until a feature brings it.
-export const handlers = { openSearch: null, signIn: null, clock: null, date: null };
+export const handlers = { openSearch: null, signIn: null, clock: null, date: null, firstDay: null };
 
 // The running page, filled by app.js: README.md lists what it has.
 export const app = {};

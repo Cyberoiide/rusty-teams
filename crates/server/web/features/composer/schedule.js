@@ -6,6 +6,7 @@ import { api, sendId } from "../../api.js";
 import { SAID, neverLeft } from "../../composer.js";
 import { el, icon } from "../../dom.js";
 import { app, composerParts, strips } from "../../registry.js";
+import { clock, dayLabel } from "../../time.js";
 import { confirm, dialog, onLongPress, toast } from "../../ui.js";
 import { chipsOf } from "./attachments.js";
 import { mentionsIn } from "./mentions.js";
@@ -53,11 +54,10 @@ export function localRfc3339(date) {
   return `${day}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}${zone}`;
 }
 
-const clock = (date) => date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-const weekdayClock = (date) => `${date.toLocaleDateString(undefined, { weekday: "short" })} ${clock(date)}`;
-// "Thursday 24 December, 09:00", in the device's language.
-export const inWords = (date) =>
-  date.toLocaleString(undefined, { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const weekdayClock = (date) => `${WEEKDAYS[date.getDay()]} ${clock(date)}`;
+// "Thu, December 24, 2026, 09:00", in the regional format of the settings.
+export const inWords = (date) => `${dayLabel(date)}, ${clock(date)}`;
 
 const morning = (day) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), MORNING_HOUR);
 const valid = (at, now) => at > now && at - now <= MAX_DAYS_AHEAD * DAY_MS;

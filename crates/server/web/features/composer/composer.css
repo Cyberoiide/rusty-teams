@@ -607,29 +607,6 @@
   color: var(--text-muted);
 }
 
-/* Keyboard shortcuts. */
-.composer-shortcuts {
-  display: flex;
-  flex-direction: column;
-}
-
-.composer-shortcut {
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 13px;
-}
-
-.composer-shortcut-keys {
-  padding: 2px 6px;
-  border-radius: 4px;
-  font: inherit;
-  font-size: 12px;
-  background: var(--surface-raised);
-}
-
 /* iOS zooms into a text field under 16 px. */
 @media (pointer: coarse), (max-width: 699px) {
   .composer-link-text,

@@ -59,6 +59,10 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
         "server/src/web/features/calls.rs",
         "host check and Teams call and join links the page opens",
     ),
+    (
+        "server/src/web/features/settings_more.rs",
+        "Open in Teams link of an organization",
+    ),
     ("core/src/call_event.rs", "recording link host check"),
     ("core/src/external_image.rs", "GIF host check"),
     ("app-call-model/src/agenda.rs", "demo join link"),

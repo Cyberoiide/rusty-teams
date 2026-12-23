@@ -228,7 +228,8 @@ async fn run_demo(arguments: Arguments) -> Result<(), String> {
     let source = Arc::new(AppSource::new(store.clone()));
     // Read only: nothing delivers what an agent would write.
     let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
-    let hub = AgentHub::new(store.clone(), server_policy(true), ui_tx);
+    let policy = server_policy(true);
+    let hub = AgentHub::new(store.clone(), policy.clone(), ui_tx);
     let mut state = web::WebState::new(
         store,
         source.clone(),
@@ -237,6 +238,7 @@ async fn run_demo(arguments: Arguments) -> Result<(), String> {
     );
     state.demo = true;
     let state = Arc::new(state);
+    web::features::settings_more::set_agent_policy(&state, policy);
     web::features::demo(&state).map_err(|error| format!("cannot fill the demo data: {error}"))?;
     let handle = mcp::start_with(
         hub,
@@ -332,7 +334,8 @@ async fn run(arguments: Arguments) -> Result<(), String> {
 
     let source = Arc::new(AppSource::new(store.clone()));
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
-    let hub = AgentHub::new(store.clone(), server_policy(arguments.read_only), ui_tx);
+    let policy = server_policy(arguments.read_only);
+    let hub = AgentHub::new(store.clone(), policy.clone(), ui_tx);
     let web_db = web::open_db(&data_dir).map_err(|error| format!("cannot open web.db: {error}"))?;
     let web = web::WebState::new(store.clone(), source.clone(), web_token.clone(), {
         let browser = browser.clone();
@@ -342,6 +345,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         })
     });
     let web = Arc::new(web.with_db(web_db));
+    web::features::settings_more::set_agent_policy(&web, policy);
     let runtime = Arc::new(Runtime {
         browser: browser.clone(),
         web_token,

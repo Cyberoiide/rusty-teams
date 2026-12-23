@@ -619,7 +619,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   check("a slash at the start lists the commands", (await seen(".composer-slash")) && (await page.ev(() => document.querySelector(".composer-slash .composer-suggest-label").textContent)) === "/shortcuts");
   await enter();
   await quiet();
-  check("Enter in the list runs the command and sends nothing", (await seen(".composer-shortcuts, .dialog .dialog-text")) && (await box()) === "" && sends(mock.take()).length === 0);
+  check("Enter in the list runs the command and sends nothing", (await seen(".settings-more-shortcuts")) && (await box()) === "" && sends(mock.take()).length === 0);
   await page.ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
   await type("/giphy cats");
   await enter();

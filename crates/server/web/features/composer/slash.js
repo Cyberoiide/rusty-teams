@@ -1,16 +1,14 @@
 // Slash commands (desktop composer/slash.rs): "/" as the first character lists the commands this
 // page can run. Picking one removes what was typed and runs it. "/giphy cats" and Enter open the
 // GIF search for "cats".
-import { el } from "../../dom.js";
-import { app, chatMenu, composerHooks, composerParts, guard, shortcuts, shown } from "../../registry.js";
-import { dialog } from "../../ui.js";
+import { app, chatMenu, composerHooks, composerParts, guard } from "../../registry.js";
+import { openShortcuts } from "../settings_more/shortcuts.js";
 import { openFun } from "./fun.js";
 import { openSchedule } from "./schedule.js";
 import { edit, inChat, replaceAll } from "./shared.js";
 import { createSuggest } from "./suggest.js";
 
 const GIPHY = /^\/giphy\s+(\S[\s\S]*)$/;
-const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
 const chatEntry = (id, chat) => {
   const entry = chatMenu.find((item) => item.id === id);
@@ -34,7 +32,7 @@ const COMMANDS = [
   },
   { name: "schedulemessage", description: "Schedule a message", run: (c) => openSchedule(c) },
   { name: "settings", description: "Open Settings", run: () => void (location.hash = "#/settings") },
-  { name: "shortcuts", description: "Open keyboard shortcuts", run: () => showShortcuts() },
+  { name: "shortcuts", description: "Open keyboard shortcuts", run: () => openShortcuts() },
   {
     name: "unmute",
     description: "Unmute the chat",
@@ -62,27 +60,6 @@ export function matching(query, chat) {
     (command) => !command.name.includes(query) && command.description.toLowerCase().includes(query),
   );
   return [...starts, ...holds, ...described];
-}
-
-const keyNames = (keys) =>
-  keys
-    .split("+")
-    .map((part) => ({ mod: MAC ? "Cmd" : "Ctrl", alt: MAC ? "Option" : "Alt", shift: "Shift" })[part] || part.toUpperCase())
-    .join("+");
-
-function showShortcuts() {
-  const list = shown(shortcuts);
-  const body =
-    list.length > 0
-      ? el(
-          "div",
-          "composer-shortcuts",
-          ...list.map((entry) =>
-            el("div", "composer-shortcut", el("span", "composer-shortcut-label", entry.label), el("kbd", "composer-shortcut-keys", keyNames(entry.keys))),
-          ),
-        )
-      : el("p", "dialog-text", "No matching shortcuts");
-  dialog({ title: "Keyboard shortcuts", body });
 }
 
 const lists = new WeakMap();
