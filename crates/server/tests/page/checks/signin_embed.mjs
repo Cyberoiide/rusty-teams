@@ -3,7 +3,7 @@
 
 // Every page asks once it is signed out; like `--demo`, there is no sign-in to show by default.
 export function routes(mock) {
-  mock.route("GET", "/api/signin/status", () => ({ body: { signed_in: false, repairing: false, available: false } }));
+  mock.route("GET", "/api/signin/status", () => ({ body: { available: false } }));
 }
 
 // Before the page's own scripts: the sign-in socket is a stand-in the check drives, any other the
@@ -42,13 +42,17 @@ function fakeSockets() {
   }
   Object.assign(Fake, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Fake;
+  // A page loaded in the background, for the check that it opens nothing by itself.
+  if (sessionStorage.getItem("check.hidden")) {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+  }
 }
 
 export default async function ({ mock, page, check, quiet, start }) {
   let signedIn = false;
   let available = true;
   mock.route("GET", "/api/status", () => ({ body: { teams_signed_in: signedIn, me: { id: "me", name: "Dana Demo" } } }));
-  mock.route("GET", "/api/signin/status", () => ({ body: { signed_in: signedIn, repairing: false, available } }));
+  mock.route("GET", "/api/signin/status", () => ({ body: { available } }));
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${fakeSockets})()` });
   await start();
 
@@ -58,6 +62,11 @@ export default async function ({ mock, page, check, quiet, start }) {
   });
   const take = () => page.ev(() => window.signinSockets.at(-1).sent.splice(0));
   const tell = (message) => page.ev((message) => window.signinSockets.at(-1).tell(message), message);
+  const showPage = (state) =>
+    page.ev((state) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
   const statusLine = () => page.ev(() => document.querySelector(".signin-embed-status")?.textContent);
   // A dialog tells it closed a moment later.
   const closePanel = async () => {
@@ -129,6 +138,42 @@ export default async function ({ mock, page, check, quiet, start }) {
   sent = await take();
   check("Enter submits", sent.length === 1 && sent[0].key === "Enter" && sent[0].text === "\r", sent);
 
+  // The caret moved before the placeholder (a phone's space-bar trackpad, Home).
+  const before = await type("a ", "insertText");
+  sent = await take();
+  check("text typed before the placeholder goes without it", before === " " && sent.length === 1 && sent[0].text === "a", [before, sent]);
+  await type("", "deleteContentForward");
+  sent = await take();
+  check("a forward Delete goes as Delete", sent.map((m) => `${m.event} ${m.key}`).join() === "down Delete,up Delete", sent);
+  const key = (init) =>
+    page.ev((init) => {
+      const keys = document.querySelector(".signin-embed-keys");
+      keys.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    }, init);
+  await key({ key: "Home", code: "Home" });
+  await key({ key: "End", code: "End" });
+  sent = await take();
+  check("Home and End go to the login", sent.map((m) => m.key).join() === "Home,End", sent);
+  await key({ key: "Backspace", code: "Backspace", keyCode: 229 });
+  await key({ key: "Enter", code: "Enter", isComposing: true });
+  sent = await take();
+  check("keys of a composition stay in it", sent.length === 0, sent);
+
+  const streams = await page.ev(() => window.signinSockets.length);
+  await showPage("hidden");
+  check(
+    "a page in the background ends its stream",
+    await page.ev(() => window.signinSockets.at(-1).readyState === 3 && document.querySelector(".signin-embed-screen").hidden),
+  );
+  await showPage("visible");
+  check(
+    "and starts it again when looked at",
+    await page.until((streams) => window.signinSockets.length === streams + 1 && window.signinSockets.at(-1).readyState === 1, streams),
+  );
+  await tell({ type: "frame", data: frame });
+  await page.until(() => !document.querySelector(".signin-embed-screen").hidden);
+  await take();
+
   await page.size(390, 844, true);
   await page.until(() => window.signinSockets.at(-1).sent.some((m) => m.type === "viewport"));
   const [narrow] = (await take()).filter((m) => m.type === "viewport");
@@ -172,9 +217,21 @@ export default async function ({ mock, page, check, quiet, start }) {
   await quiet();
   check("signed in: no panel", await page.ev(() => document.querySelector(".signin-embed-dialog") === null));
 
+  // Signed out while in the background: nothing opens until the page is looked at.
+  signedIn = false;
+  await page.ev(() => sessionStorage.setItem("check.hidden", "1"));
+  await page.send("Page.reload");
+  await page.until(() => document.querySelector(".sidebar-notice .notice-action") !== null);
+  await quiet();
+  check("a page in the background opens no panel", await page.ev(() => document.querySelector(".signin-embed-dialog") === null && window.signinSockets.length === 0));
+  await page.ev(() => sessionStorage.removeItem("check.hidden"));
+  await showPage("visible");
+  check("looked at, it opens", await page.until(() => document.querySelector(".signin-embed-dialog") !== null));
+  await closePanel();
+  await page.ev(() => localStorage.removeItem("rt.signin-dismissed"));
+
   // Without a browser to sign in with (`--demo`): a placeholder, no socket.
   available = false;
-  signedIn = false;
   await page.send("Page.reload");
   await page.until(() => document.querySelector(".sidebar-notice .notice-action") !== null);
   await quiet();

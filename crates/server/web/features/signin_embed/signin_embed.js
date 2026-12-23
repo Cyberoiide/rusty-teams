@@ -4,7 +4,7 @@
 // at once.
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
-import { handlers, live } from "../../registry.js";
+import { app, handlers, live } from "../../registry.js";
 import { dialog } from "../../ui.js";
 
 const DISMISSED_KEY = "rt.signin-dismissed";
@@ -18,8 +18,8 @@ const TAP_SLOP_PX = 10;
 const SENTINEL = " ";
 // Named keys go as `key` events; Enter carries "\r" so it submits a form, as a real key does.
 const NAMED_KEYS = {
-  Enter: "\r", Tab: "", Backspace: "", Escape: "",
-  ArrowLeft: "", ArrowUp: "", ArrowRight: "", ArrowDown: "",
+  Enter: "\r", Tab: "", Backspace: "", Delete: "", Escape: "",
+  ArrowLeft: "", ArrowUp: "", ArrowRight: "", ArrowDown: "", Home: "", End: "",
 };
 const BUTTONS = { 0: "left", 2: "right" };
 
@@ -81,14 +81,32 @@ function openPanel() {
   let retry = null;
   const sizes = new ResizeObserver(() => sendViewport());
 
-  function stop() {
-    stopped = true;
+  // Ends the stream; `connect` starts it again.
+  function pause() {
     clearTimeout(retry);
-    sizes.disconnect();
-    socket?.close();
+    const was = socket;
     socket = null;
+    was?.close();
+    screen.hidden = true;
     screen.removeAttribute("src");
   }
+
+  function stop() {
+    stopped = true;
+    pause();
+    sizes.disconnect();
+    document.removeEventListener("visibilitychange", onVisibility);
+  }
+
+  // A page in the background keeps no stream: it would hold off the silent repair, and show the
+  // live login on a screen nobody looks at.
+  let streaming = false;
+  function onVisibility() {
+    if (!streaming) return;
+    if (document.visibilityState === "hidden") pause();
+    else if (!socket) connect();
+  }
+  document.addEventListener("visibilitychange", onVisibility);
 
   const shown = dialog({
     title: "Sign in to Teams",
@@ -137,7 +155,7 @@ function openPanel() {
   }
 
   function connect() {
-    if (stopped) return;
+    if (stopped || document.visibilityState === "hidden") return;
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${scheme}://${location.host}/signin/ws`);
     socket = ws;
@@ -232,32 +250,42 @@ function openPanel() {
     send({ type: "mouse", event: "wheel", ...point(event.clientX, event.clientY), dx: event.deltaX * unit, dy: event.deltaY * unit });
   }, { passive: false });
 
+  function press(key) {
+    sendKey("down", key);
+    sendKey("up", key);
+  }
+
   // Whatever the field got goes out in order, and the field is emptied before anything else runs.
-  function flush() {
+  // The caret may stand before the placeholder (a phone's space-bar trackpad, Home): it is taken
+  // from either end, never sent.
+  function flush(inputType) {
     const value = keys.value;
     keys.value = SENTINEL;
-    if (value.length < SENTINEL.length) {
-      sendKey("down", "Backspace");
-      sendKey("up", "Backspace");
-    } else {
-      sendText(value.startsWith(SENTINEL) ? value.slice(SENTINEL.length) : value);
-    }
+    keys.setSelectionRange(SENTINEL.length, SENTINEL.length);
+    if (inputType === "deleteContentForward") return press("Delete");
+    if (value.length < SENTINEL.length) return press("Backspace");
+    if (value.startsWith(SENTINEL)) sendText(value.slice(SENTINEL.length));
+    else if (value.endsWith(SENTINEL)) sendText(value.slice(0, -SENTINEL.length));
+    else sendText(value);
   }
+  // While a composition runs, Safari reports Backspace and Enter as key 229: they belong to it.
   keys.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (!(event.key in NAMED_KEYS)) return;
     event.preventDefault();
     sendKey("down", event.key, event.code || event.key);
   });
   keys.addEventListener("keyup", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (!(event.key in NAMED_KEYS)) return;
     event.preventDefault();
     sendKey("up", event.key, event.code || event.key);
   });
   // A phone's keyboard composes some letters; they go when they are done.
   keys.addEventListener("input", (event) => {
-    if (!event.isComposing) flush();
+    if (!event.isComposing) flush(event.inputType);
   });
-  keys.addEventListener("compositionend", flush);
+  keys.addEventListener("compositionend", () => flush());
   // A pasted password goes in as text.
   keys.addEventListener("paste", (event) => {
     event.preventDefault();
@@ -273,8 +301,15 @@ function openPanel() {
       return;
     }
     sizes.observe(stage);
+    streaming = true;
     connect();
   });
+}
+
+// Opens the panel by itself, on a sign-out seen by a page someone looks at.
+async function offer() {
+  if (panel || dismissed() || document.visibilityState !== "visible" || !(await available())) return;
+  if (!panel && app.teamsSignedIn?.() === false) openPanel();
 }
 
 handlers.signIn = () => openPanel();
@@ -288,7 +323,11 @@ live.push({
       panel?.finish();
       return;
     }
-    if (panel || dismissed() || !(await available())) return;
-    openPanel();
+    offer();
   },
+});
+
+// Signed out while in the background: offered once it is looked at.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && app.teamsSignedIn?.() === false) offer();
 });

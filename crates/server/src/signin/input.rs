@@ -244,6 +244,9 @@ fn virtual_key_code(key: &str) -> Option<u32> {
         "ArrowUp" => 38,
         "ArrowRight" => 39,
         "ArrowDown" => 40,
+        "Delete" => 46,
+        "Home" => 36,
+        "End" => 35,
         _ => return None,
     })
 }
@@ -372,6 +375,9 @@ mod tests {
             ("ArrowUp", 38),
             ("ArrowRight", 39),
             ("ArrowDown", 40),
+            ("Delete", 46),
+            ("Home", 36),
+            ("End", 35),
         ] {
             let message = ClientMessage::Key {
                 event: KeyEvent::Up,

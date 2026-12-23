@@ -1,6 +1,7 @@
 //! Signing in to Teams from inside the web app. The sign-in socket of `crate::signin` also opens
-//! with the session cookie, from this server's own page. A lost sign-in is first repaired without
-//! anyone watching, by loading the Teams tab again: the broker's SSO cookie often signs it in.
+//! with the session cookie, from a page of an allowed origin. A lost sign-in is first repaired
+//! without anyone watching, by loading the login tab again: the broker's SSO cookie often signs
+//! it in.
 //!
 //! Hooks of every feature are in `mod.rs`; crates/server/web/README.md shows them.
 
@@ -12,7 +13,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::http::header::{HOST, ORIGIN};
+use axum::http::header::ORIGIN;
 use axum::response::Response;
 use axum::routing::get;
 use serde_json::json;
@@ -39,16 +40,10 @@ impl super::Feature for Feature {
     }
 }
 
-/// `GET /api/signin/status`: whether the panel can show the sign-in, and whether a silent repair
-/// runs now.
+/// `GET /api/signin/status`: whether the panel can show the sign-in. `--demo` has no browser and
+/// no sign-in socket.
 async fn status(State(state): State<Arc<WebState>>) -> Response {
-    let signed_in = (state.signed_in)().await;
-    json(json!({
-        "signed_in": signed_in,
-        "repairing": state.ext::<SignIn>().repairing(),
-        // `--demo` has no browser and no sign-in socket.
-        "available": !state.demo,
-    }))
+    json(json!({ "available": !state.demo }))
 }
 
 /// The engine calls of this feature.
@@ -67,7 +62,10 @@ pub struct SignIn {
 pub struct Viewer(Arc<SignIn>);
 
 impl Drop for Viewer {
+    /// A page that left may only be asleep, as a phone is while its user is in Authenticator: a
+    /// repair waits [`RETRY_EVERY`] from here, so a login half done is not wiped.
     fn drop(&mut self) {
+        *self.0.last_try() = Some(Instant::now());
         self.0.viewers.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -86,10 +84,7 @@ impl SignIn {
     /// Takes the one repair of the next [`RETRY_EVERY`], when at most `viewers` pages watch. A
     /// repair reloads the tab, which would wipe what a watching page has typed.
     fn claim(&self, viewers: usize) -> bool {
-        let mut last = self
-            .last_try
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut last = self.last_try();
         if self.viewers.load(Ordering::SeqCst) > viewers
             || last.is_some_and(|at| at.elapsed() < RETRY_EVERY)
         {
@@ -98,6 +93,13 @@ impl SignIn {
         *last = Some(Instant::now());
         self.repairing.store(true, Ordering::SeqCst);
         true
+    }
+
+    /// The last repair, or the last page that left.
+    fn last_try(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.last_try
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -148,11 +150,7 @@ fn reload(browser: &browser::Browser) -> impl Fn() -> BoxFuture<'static, ()> + S
     let browser = browser.clone();
     move || {
         let browser = browser.clone();
-        Box::pin(async move {
-            if let Err(error) = browser.wake(browser::App::Teams).await {
-                log::warn!("loading Teams again for sign-in: {error}");
-            }
-        })
+        Box::pin(async move { crate::signin::reload_login(&browser).await })
     }
 }
 
@@ -177,45 +175,19 @@ pub fn repair_for_viewer(runtime: &Arc<crate::Runtime>) {
     tokio::spawn(async move { repair(&sign_in, &ready, reload()).await });
 }
 
-/// How the sign-in socket is opened.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SocketAuth {
-    /// This server's page, with its session cookie: signed in already.
-    Cookie,
-    /// The web token must come as the first message, as on `/signin`.
-    Token,
-    /// A page of another site.
-    Refused,
-}
-
-pub fn socket_auth(state: &WebState, headers: &HeaderMap) -> SocketAuth {
-    // Only a browser sends `Origin`; another client has the token to show.
+/// True when the sign-in socket opens with the session cookie, with no token: a browser's page
+/// (`Origin` is there) that has the cookie. The host guard in front (`mcp::auth::require_host`)
+/// already refused an `Origin` that is not one of `--allowed-host`. It is not compared with
+/// `Host`: the SSO proxy in front sends the server's own address there.
+pub fn opens_by_cookie(state: &WebState, headers: &HeaderMap) -> bool {
+    // Another client has the token to show.
     if headers.get(ORIGIN).is_none() {
-        return SocketAuth::Token;
-    }
-    if !same_origin(headers) {
-        return SocketAuth::Refused;
-    }
-    match session::has_cookie(&state.store, headers) {
-        Ok(true) => SocketAuth::Cookie,
-        Ok(false) => SocketAuth::Token,
-        Err(error) => {
-            log::error!("web session key: {error}");
-            SocketAuth::Token
-        }
-    }
-}
-
-/// True when `Origin` names the host the request went to.
-fn same_origin(headers: &HeaderMap) -> bool {
-    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let (Some(origin), Some(host)) = (text(ORIGIN), text(HOST)) else {
         return false;
-    };
-    origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+    }
+    session::has_cookie(&state.store, headers).unwrap_or_else(|error| {
+        log::error!("web session key: {error}");
+        false
+    })
 }
 
 #[cfg(test)]
@@ -237,100 +209,73 @@ mod tests {
     }
 
     #[test]
-    fn origin_must_name_the_host() {
-        let same = |pairs: &[(&'static str, &str)]| same_origin(&headers(pairs));
-        assert!(same(&[
-            ("origin", "https://teams.example"),
-            ("host", "teams.example")
-        ]));
-        assert!(same(&[
-            ("origin", "http://127.0.0.1:40699"),
-            ("host", "127.0.0.1:40699")
-        ]));
-        assert!(same(&[
-            ("origin", "https://Teams.Example"),
-            ("host", "teams.example")
-        ]));
-        assert!(!same(&[
-            ("origin", "https://evil.example"),
-            ("host", "teams.example")
-        ]));
-        assert!(!same(&[
-            ("origin", "https://teams.example.evil"),
-            ("host", "teams.example")
-        ]));
-        assert!(!same(&[
-            ("origin", "https://teams.example:8443"),
-            ("host", "teams.example")
-        ]));
-        assert!(!same(&[("origin", "null"), ("host", "teams.example")]));
-        assert!(!same(&[("host", "teams.example")]));
-        assert!(!same(&[("origin", "https://teams.example")]));
-    }
-
-    #[test]
-    fn the_cookie_opens_only_from_the_same_origin() {
+    fn the_cookie_opens_only_from_a_browser_page() {
         let state = testing::state_on(Arc::new(store::Store::open_in_memory().unwrap()));
         let cookie = format!("rt_session={}", session::key(&state.store).unwrap());
-        let auth = |pairs: &[(&'static str, &str)]| socket_auth(&state, &headers(pairs));
-        let host = ("host", "teams.example");
-        let ours = ("origin", "https://teams.example");
-        let theirs = ("origin", "https://evil.example");
-        assert_eq!(auth(&[host, ours, ("cookie", &cookie)]), SocketAuth::Cookie);
-        assert_eq!(
-            auth(&[host, theirs, ("cookie", &cookie)]),
-            SocketAuth::Refused
-        );
-        assert_eq!(auth(&[host, theirs]), SocketAuth::Refused);
-        assert_eq!(auth(&[host, ours]), SocketAuth::Token);
-        assert_eq!(
-            auth(&[host, ours, ("cookie", "rt_session=wrong")]),
-            SocketAuth::Token
-        );
-        // Without a browser's Origin, the cookie alone is not enough.
-        assert_eq!(auth(&[host, ("cookie", &cookie)]), SocketAuth::Token);
+        let opens = |pairs: &[(&'static str, &str)]| opens_by_cookie(&state, &headers(pairs));
+        // Behind the SSO proxy, `Host` is the server's own address.
+        let host = ("host", "10.0.0.5:40615");
+        let page = ("origin", "https://teams.example.test");
+        assert!(opens(&[host, page, ("cookie", &cookie)]));
+        assert!(!opens(&[host, page]));
+        assert!(!opens(&[host, page, ("cookie", "rt_session=wrong")]));
+        // Without a browser's Origin, the cookie alone is not enough: the token comes first.
+        assert!(!opens(&[host, ("cookie", &cookie)]));
     }
 
-    /// The sign-in routes on a loopback port, the browser never started. Gives the cookie value.
-    async fn start_signin() -> (std::net::SocketAddr, String) {
-        let web = testing::state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+    /// The sign-in routes behind the server's real host guard, as `main.rs` serves them, for
+    /// `allowed` hosts. The browser is never started. Gives the cookie value too.
+    async fn start_guarded(allowed: &[&str]) -> (mcp::ServerHandle, String) {
+        let store = Arc::new(store::Store::open_in_memory().unwrap());
+        let web = testing::state_on(store.clone());
         let cookie = format!("rt_session={}", session::key(&web.store).unwrap());
         let runtime = Arc::new(crate::Runtime {
             browser: crate::signin::test_browser(),
             web_token: "right".to_owned(),
             web,
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, crate::signin::routes(runtime)).await });
-        (addr, cookie)
+        let source = Arc::new(agent_source::AppSource::new(store.clone()));
+        let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = mcp::AgentHub::new(store, crate::server_policy(true), ui_tx);
+        let handle = mcp::start_with(
+            hub,
+            source as Arc<dyn mcp::TeamsSource>,
+            mcp::ServerOptions {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                allowed_hosts: allowed.iter().map(|host| (*host).to_owned()).collect(),
+                routes: crate::signin::routes(runtime),
+            },
+            "agent".to_owned(),
+        )
+        .await
+        .unwrap();
+        (handle, cookie)
     }
 
     #[tokio::test]
-    async fn a_cross_site_page_cannot_open_the_socket() {
-        let (addr, cookie) = start_signin().await;
-        let open = |origin: String| {
+    async fn the_proxy_opens_the_socket_and_another_site_does_not() {
+        let (handle, cookie) = start_guarded(&["10.0.0.5:40615", "teams.example.test"]).await;
+        let addr = handle.addr;
+        let open = |origin: &'static str| {
             let cookie = cookie.clone();
             async move {
                 let mut request = format!("ws://{addr}/signin/ws")
                     .into_client_request()
                     .unwrap();
-                request
-                    .headers_mut()
-                    .insert("origin", origin.parse().unwrap());
-                request
-                    .headers_mut()
-                    .insert("cookie", cookie.parse().unwrap());
+                let headers = request.headers_mut();
+                headers.insert("host", "10.0.0.5:40615".parse().unwrap());
+                headers.insert("origin", origin.parse().unwrap());
+                headers.insert("cookie", cookie.parse().unwrap());
                 tokio_tungstenite::connect_async(request).await
             }
         };
-        let refused = open("https://evil.example".to_owned()).await;
+        let refused = open("https://evil.example").await;
         assert!(
             matches!(&refused, Err(tokio_tungstenite::tungstenite::Error::Http(answer)) if answer.status() == 403),
             "{refused:?}"
         );
-        // The same page of this server needs no token: the status comes first.
-        let (mut client, _) = open(format!("http://{addr}")).await.unwrap();
+        // The proxied page needs no token: the status comes first.
+        let (mut client, _) = open("https://teams.example.test").await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(10), client.next())
             .await
             .expect("the server answers")
@@ -340,16 +285,14 @@ mod tests {
         assert_eq!(status["type"], "status");
         assert_eq!(status["signed_in"], false);
         client.close(None).await.unwrap();
+        handle.shutdown().await;
     }
 
     #[tokio::test]
     async fn status_route_says_demo_has_no_sign_in() {
         let (addr, cookie) = testing::start_demo().await;
         let status = testing::get_json(addr, "/api/signin/status", &cookie).await;
-        assert_eq!(
-            status,
-            json!({"signed_in": false, "repairing": false, "available": false})
-        );
+        assert_eq!(status, json!({"available": false}));
     }
 
     /// A fake browser: how often Teams was loaded again, and whether it is signed in.
@@ -431,14 +374,24 @@ mod tests {
         let second = sign_in.join();
         assert!(!sign_in.claim(1));
         drop(second);
-        assert!(sign_in.claim(1));
-        assert!(!sign_in.claim(1), "once per ten minutes");
+        assert!(!sign_in.claim(1), "a page that left counts as a try");
         drop(viewer);
         wait(CHECK_EVERY * 2).await;
-        assert_eq!(
-            fake.reloads.load(Ordering::SeqCst),
-            0,
-            "the page's repair counts"
-        );
+        assert_eq!(fake.reloads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_left_holds_off_a_repair_for_ten_minutes() {
+        let sign_in = Arc::new(SignIn::default());
+        let viewer = sign_in.join();
+        // A phone asleep while its user is in Authenticator, after a long look at the login.
+        wait(Duration::from_secs(11 * 60)).await;
+        drop(viewer);
+        assert!(!sign_in.claim(0));
+        assert!(!sign_in.claim(1));
+        wait(RETRY_EVERY - Duration::from_secs(1)).await;
+        assert!(!sign_in.claim(0));
+        wait(Duration::from_secs(1)).await;
+        assert!(sign_in.claim(0));
     }
 }

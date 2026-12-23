@@ -10,8 +10,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine as _;
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Runtime;
-use crate::web::features::signin_embed::{self, SignIn, SocketAuth};
+use crate::web::features::signin_embed::{self, SignIn};
 use input::{ClientMessage, cdp_command, device_metrics};
 
 const PAGE: &str = include_str!("page.html");
@@ -70,11 +70,7 @@ async fn websocket(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let by_cookie = match signin_embed::socket_auth(&runtime.web, &headers) {
-        SocketAuth::Refused => return StatusCode::FORBIDDEN.into_response(),
-        SocketAuth::Cookie => true,
-        SocketAuth::Token => false,
-    };
+    let by_cookie = signin_embed::opens_by_cookie(&runtime.web, &headers);
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
@@ -186,6 +182,67 @@ fn viewport(message: &Option<Result<Message, axum::Error>>) -> Option<Option<Val
 
 fn is_open(message: &Option<Result<Message, axum::Error>>) -> bool {
     matches!(message, Some(Ok(message)) if !matches!(message, Message::Close(_)))
+}
+
+/// What a silent sign-in loads again.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reload<'a> {
+    /// The tab the sign-in page would show, in place: no tab is added.
+    Tab(&'a str),
+    /// No login and no Teams tab at all: Teams is opened.
+    OpenTeams,
+}
+
+pub fn reload_plan(tabs: &[browser::Tab]) -> Reload<'_> {
+    match pick_tab(tabs) {
+        Some(tab) => Reload::Tab(&tab.id),
+        None => Reload::OpenTeams,
+    }
+}
+
+/// Loads the login again for a silent sign-in, by [`reload_plan`].
+pub async fn reload_login(browser: &Browser) {
+    let Ok(tabs) = browser.tabs().await else {
+        return;
+    };
+    match reload_plan(&tabs) {
+        Reload::Tab(target) => {
+            let Some(pipe) = browser.pipe() else { return };
+            let attached = call(
+                &pipe,
+                "Target.attachToTarget",
+                json!({ "targetId": target, "flatten": true }),
+                None,
+            )
+            .await;
+            let Some(session) = attached
+                .as_ref()
+                .and_then(|answer| answer.get("sessionId"))
+                .and_then(Value::as_str)
+            else {
+                return;
+            };
+            call(
+                &pipe,
+                "Page.reload",
+                json!({ "ignoreCache": false }),
+                Some(session),
+            )
+            .await;
+            call(
+                &pipe,
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+                None,
+            )
+            .await;
+        }
+        Reload::OpenTeams => {
+            if let Err(error) = browser.wake(browser::App::Teams).await {
+                log::warn!("opening Teams for sign-in: {error}");
+            }
+        }
+    }
 }
 
 async fn current_target(browser: &Browser) -> Option<String> {
@@ -471,6 +528,17 @@ mod tests {
         ];
         assert_eq!(pick_tab(&tabs).map(|tab| tab.id.as_str()), Some("TEAMS"));
         assert!(pick_tab(&[tab("OTHER", None, false)]).is_none());
+    }
+
+    #[test]
+    fn a_repair_reloads_the_login_tab_and_opens_none() {
+        // Signed out, the Teams tab has moved to the login: no tab is Teams any more.
+        let tabs = [tab("LOGIN", None, true), tab("OTHER", None, false)];
+        assert_eq!(reload_plan(&tabs), Reload::Tab("LOGIN"));
+        let tabs = [tab("TEAMS", Some(browser::App::Teams), false)];
+        assert_eq!(reload_plan(&tabs), Reload::Tab("TEAMS"));
+        assert_eq!(reload_plan(&[tab("OTHER", None, false)]), Reload::OpenTeams);
+        assert_eq!(reload_plan(&[]), Reload::OpenTeams);
     }
 
     /// A JPEG header with a quantization table, then a baseline start of frame of 640x480.
