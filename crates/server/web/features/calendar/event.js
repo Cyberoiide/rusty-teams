@@ -33,7 +33,7 @@ export function neverSent(error, fields) {
 export const titleText = (event) => `${event.cancelled ? "Canceled: " : ""}${event.subject || "(No title)"}`;
 
 // `{ href, host, join }`: only a Teams address is one to join, any other web address is a link.
-function joinTarget(raw) {
+export function joinTarget(raw) {
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:" && url.protocol !== "http:") return null;

@@ -1,1 +1,303 @@
-/* Every rule starts with a class of this feature. */
+/* Every rule starts with a class of this feature. Sizes of crates/app/src/views/calls_page.rs. */
+
+.calls-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.calls-header {
+  flex: none;
+  height: 60px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.calls-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+
+.calls-button {
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+
+.calls-button:hover {
+  background: var(--popup-hover);
+}
+
+.calls-button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.calls-button:disabled {
+  opacity: 0.5;
+}
+
+.calls-history-head {
+  flex: none;
+  min-height: 52px;
+  padding: 14px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.calls-history-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.calls-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.calls-filter {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 12px;
+  background: var(--surface-raised);
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.calls-filter:hover {
+  background: var(--border-strong);
+}
+
+.calls-filter[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.calls-list {
+  flex: 1;
+  min-height: 0;
+  padding: 0 10px 8px;
+  overflow-y: auto;
+}
+
+.calls-empty {
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.calls-row {
+  height: 54px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: 8px;
+}
+
+.calls-row:hover {
+  background: var(--row-hover);
+}
+
+.calls-meeting-face {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--border-strong);
+  color: var(--foreground);
+}
+
+.calls-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.calls-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.calls-name,
+.calls-subline {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.calls-name {
+  flex: 1;
+  font-size: 14px;
+  color: var(--foreground);
+}
+
+.calls-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.calls-subline {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.calls-row.missed .calls-name,
+.calls-row.missed .calls-subline {
+  color: var(--red-soft);
+}
+
+.calls-row-actions {
+  flex: none;
+  width: 76px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.calls-row-action {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--text-soft);
+}
+
+.calls-row-action:hover {
+  background: var(--popup-hover);
+  color: var(--foreground);
+}
+
+.calls-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.calls-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.calls-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.calls-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.calls-said:empty {
+  display: none;
+}
+
+.calls-said {
+  margin: 0;
+  font-size: 12px;
+  color: var(--red-soft);
+}
+
+.calls-open {
+  align-self: flex-end;
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.calls-open.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.calls-link {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  font-size: 12px;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.calls-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.calls-buttons .calls-open {
+  align-self: auto;
+}
+
+.calls-copy {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 699px) {
+  .calls-header {
+    padding: 0 12px;
+  }
+
+  .calls-wide {
+    display: none;
+  }
+
+  .calls-button:has(.calls-wide) {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .calls-history-head {
+    padding: 12px;
+  }
+
+  .calls-list {
+    padding: 0 2px 8px;
+  }
+
+  /* No zoom when the field gets the focus. */
+  .calls-input {
+    font-size: 16px;
+  }
+}
