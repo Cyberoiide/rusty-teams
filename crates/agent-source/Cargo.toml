@@ -11,6 +11,8 @@ chrono.workspace = true
 graph.workspace = true
 mcp.workspace = true
 store.workspace = true
+# The HTML entity table, for mail text (source.rs `mail_text`).
+markup5ever = "0.14"
 teams-core.workspace = true
 tokio.workspace = true
 uuid.workspace = true

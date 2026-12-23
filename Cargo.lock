@@ -117,6 +117,7 @@ dependencies = [
  "chrono",
  "graph",
  "image",
+ "markup5ever 0.14.1",
  "mcp",
  "serde_json",
  "store",
