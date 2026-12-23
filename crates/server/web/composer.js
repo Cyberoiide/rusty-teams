@@ -5,7 +5,7 @@
 // box in a mode, such as a reply or an edit.
 import { sendId } from "./api.js";
 import { el, icon } from "./dom.js";
-import { composerButtons, composerHooks, composerParts, shown } from "./registry.js";
+import { composerButtons, composerHooks, composerParts, guard, shown } from "./registry.js";
 
 const MAX_CHARS = 28000;
 const LINE_HEIGHT = 20;
@@ -13,34 +13,54 @@ const MAX_ROWS = 8;
 const TOUCH = window.matchMedia("(pointer: coarse)");
 const KEPT_KEY = "rt.drafts";
 const NOT_SENT = "Not sent. Try again.";
+// What to change, for a send that would fail again as it is, by the server's error code.
+export const SAID = {
+  mentions: "Not sent: a mention could not be placed. Remove the formatting around it, or its @.",
+  "custom emoji": "Custom emoji cannot go in a scheduled message.",
+};
 const SIGNED_OUT = "Not sent: Teams is not signed in.";
 const MAYBE_SENT = "This may have been sent. Check the chat before sending again. ";
-// The server's error codes that say the message went nowhere (web/api.rs, send_message).
-const NOT_SENT_CODES = new Set(["not sent", "teams not signed in", "text", "id"]);
+// The server's error codes that say the message went nowhere (web/api.rs, send_message, and the
+// composer feature's checks of uploads, objects, mentions and times).
+const NOT_SENT_CODES = new Set([
+  "not sent",
+  "teams not signed in",
+  "text",
+  "id",
+  "uploads",
+  "objects",
+  "mentions",
+  "custom emoji",
+  "at",
+  "too big",
+  "picture",
+  "name",
+]);
 
 function loadKept() {
   try {
     const kept = JSON.parse(localStorage.getItem(KEPT_KEY) || "{}");
-    return { drafts: new Map(kept.drafts), unsure: new Map(kept.unsure) };
+    return { drafts: new Map(kept.drafts), unsure: new Map(kept.unsure), picks: new Map(kept.picks), unsurePicks: new Map(kept.unsurePicks) };
   } catch {
-    return { drafts: new Map(), unsure: new Map() };
+    return { drafts: new Map(), unsure: new Map(), picks: new Map(), unsurePicks: new Map() };
   }
 }
 
 // Shared by every composer of this page: signing in again makes a new one. All are per draft key,
 // which is the chat, or the channel and thread. `unsure` is the text of a send without a clear
 // answer. It is filled when a send starts, so a page the phone throws away meanwhile still knows
-// about it. The next send there replaces it.
-const { drafts, unsure } = loadKept();
+// about it. The next send there replaces it. `picks` and `unsurePicks` are the mentions of each
+// (features/composer/mentions.js).
+export const { drafts, unsure, picks, unsurePicks } = loadKept();
 // Why the last message was not sent.
 const problems = new Map();
 // What the box does instead of sending: see `setMode`. An edit keeps its `text` here, the draft of
 // the chat waits.
 const modes = new Map();
 
-function keep() {
+export function keep() {
   try {
-    localStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure] }));
+    localStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure], picks: [...picks], unsurePicks: [...unsurePicks] }));
   } catch {
     // Private mode: the drafts live as long as the page.
   }
@@ -60,21 +80,38 @@ function putBack(id, text) {
 
 // True only when the server or the proxy says that the message went nowhere. No answer, or one
 // with no code known to mean that, leaves it open.
-function neverLeft(error) {
+export function neverLeft(error) {
   return error.name === "AuthError" || error.name === "LoginExpired" || NOT_SENT_CODES.has(error.code);
+}
+
+// A symbol named `*_color` keeps its colours: drawn as a mask, it would be one blot.
+function glyph(name) {
+  if (!String(name).endsWith("_color")) return icon(name, 20);
+  const picture = el("img", "composer-glyph");
+  picture.src = `/symbols/${name}.svg`;
+  picture.alt = "";
+  picture.width = 20;
+  picture.height = 20;
+  return picture;
 }
 
 const edits = (mode) => mode !== undefined && mode.initialText !== undefined;
 
+// One feature's hook that throws must not break the box: it counts as `fallback`.
+const ask = (name, fallback, ...args) =>
+  composerHooks.map((hook) => (hook[name] ? guard(() => hook[name](...args), fallback) : fallback));
+
 // `send(chatId, payload)` sends `{ text, id }` and what the `payload` hooks add. `onUnsure` is told
 // of a chat that may or may not have got a message. A channel names its button (`sendLabel`), and
-// has Enter start a new line (`enterSends: false`).
+// has Enter start a new line (`enterSends: false`). `kind` tells features which box this is: "chat",
+// or what a channel passes.
 export function createComposer({
   send,
   onUnsure = () => {},
   placeholder = "Type a message",
   sendLabel = "",
   enterSends = true,
+  kind = "chat",
 }) {
   let sendingTo = null;
   let chatId = null;
@@ -85,6 +122,10 @@ export function createComposer({
   input.placeholder = placeholder;
   input.setAttribute("aria-label", placeholder);
   input.maxLength = MAX_CHARS;
+  // The browser's and the phone's own spelling check and corrections.
+  input.spellcheck = true;
+  input.setAttribute("autocapitalize", "sentences");
+  input.setAttribute("autocorrect", "on");
   const button = el("button", "composer-send", sendLabel || icon("send", 20));
   button.type = "button";
   button.classList.toggle("named", sendLabel !== "");
@@ -99,11 +140,17 @@ export function createComposer({
   const composer = {
     element,
     input,
+    sendButton: button,
+    kind,
     get chatId() {
       return chatId;
     },
     get key() {
       return key;
+    },
+    // What `setMode` gave for the open chat, or `null`.
+    get mode() {
+      return modes.get(key) || null;
     },
     // The chat, and the draft it has here when that is not one per chat.
     setChat(id, draftKey = id) {
@@ -111,7 +158,7 @@ export function createComposer({
       chatId = id;
       key = draftKey;
       draw();
-      for (const hook of composerHooks) if (hook.chat) hook.chat(composer);
+      ask("chat", null, composer);
     },
     // `{ title, preview, initialText, submit(payload) }`, or `null` to end it. `submit` runs instead
     // of the send. With an `initialText` the box shows that, for an edit; without one it keeps the
@@ -135,19 +182,21 @@ export function createComposer({
   };
 
   const buttons = shown(composerButtons, composer).map((entry) => {
-    const node = el("button", "composer-button", icon(entry.icon, 20));
+    const node = el("button", "composer-button", glyph(entry.icon));
     node.type = "button";
     node.title = entry.label;
     node.setAttribute("aria-label", entry.label);
+    node.dataset.button = entry.id;
     // The box keeps focus.
     node.addEventListener("mousedown", (event) => event.preventDefault());
-    node.addEventListener("click", () => entry.run(composer, node));
+    node.addEventListener("click", () => guard(() => entry.run(composer, node)));
     return node;
   });
   const partsAt = (place) =>
     shown(composerParts, composer)
       .filter((part) => part.place === place)
-      .map((part) => part.create(composer));
+      .map((part) => guard(() => part.create(composer)))
+      .filter(Boolean);
   element.append(
     el(
       "div",
@@ -161,8 +210,9 @@ export function createComposer({
   );
 
   function canSend() {
-    const ready = input.value.trim().length > 0 || composerHooks.some((hook) => hook.ready && hook.ready(composer));
-    return sendingTo === null && chatId !== null && ready;
+    const ready = input.value.trim().length > 0 || ask("ready", false, composer).some(Boolean);
+    // A `busy` hook holds the send back, such as for an attachment still uploading.
+    return sendingTo === null && chatId !== null && ready && !ask("busy", false, composer).some(Boolean);
   }
 
   function fit() {
@@ -193,6 +243,7 @@ export function createComposer({
     if (input.value !== text) input.value = text;
     drawMode(mode);
     fit();
+    ask("drawn", null, composer);
     const maybe = unsure.has(key) && sendingTo !== key;
     const said = maybe ? MAYBE_SENT : problems.get(key);
     problem.replaceChildren();
@@ -207,6 +258,7 @@ export function createComposer({
       unsure.delete(key);
       putBack(key, lost);
       draw();
+      ask("restored", null, composer, { key, text: lost });
       input.focus();
     });
     problem.append(restore);
@@ -217,8 +269,11 @@ export function createComposer({
     const [target, targetChat, text] = [key, chatId, input.value];
     const mode = modes.get(target);
     let payload = { text, id: sendId() };
-    for (const hook of composerHooks) if (hook.payload) payload = { ...payload, ...hook.payload(composer, payload) };
+    for (const hook of composerHooks) {
+      if (hook.payload) payload = { ...payload, ...guard(() => hook.payload(composer, payload), {}) };
+    }
     let outcome = "sent";
+    let code = null;
     sendingTo = target;
     problems.delete(target);
     modes.delete(target);
@@ -232,8 +287,9 @@ export function createComposer({
       if (!edits(mode)) unsure.delete(target);
     } catch (error) {
       const never = neverLeft(error);
+      code = error.code ?? null;
       outcome = never ? "not sent" : "maybe sent";
-      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : NOT_SENT);
+      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : SAID[code] || NOT_SENT);
       // An edit that is saved twice is the same edit, so it always comes back to be tried again.
       if (edits(mode)) {
         if (!modes.has(target)) modes.set(target, { ...mode, text });
@@ -249,7 +305,7 @@ export function createComposer({
       keep();
       draw();
     }
-    for (const hook of composerHooks) if (hook.done) hook.done(composer, { outcome, payload, chatId: targetChat, key: target });
+    ask("done", null, composer, { outcome, code, payload, chatId: targetChat, key: target });
   }
 
   input.addEventListener("input", (event) => {
@@ -257,10 +313,11 @@ export function createComposer({
     if (edits(mode)) mode.text = input.value;
     else if (key !== null) setDraft(key, input.value);
     fit();
-    for (const hook of composerHooks) if (hook.input) hook.input(composer, event);
+    ask("input", null, composer, event);
   });
   input.addEventListener("keydown", (event) => {
-    if (composerHooks.some((hook) => hook.keydown && hook.keydown(composer, event))) return;
+    // Every hook sees the key, in order, until one keeps it.
+    if (composerHooks.some((hook) => hook.keydown && guard(() => hook.keydown(composer, event), false))) return;
     if (event.key === "Escape" && modes.has(key)) composer.setMode(null);
     if (event.key === "Enter" && enterSends && !event.shiftKey && !event.isComposing && !TOUCH.matches) {
       event.preventDefault();

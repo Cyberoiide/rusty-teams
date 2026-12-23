@@ -105,6 +105,8 @@ pub enum Failure {
     NotSignedIn,
     UnknownChat,
     Teams,
+    /// A mention of the message finds no place in its text.
+    Mentions,
 }
 
 impl From<&Error> for Failure {
@@ -261,7 +263,7 @@ pub struct Sends(Mutex<VecDeque<(String, watch::Receiver<Option<Sent>>)>>);
 /// Runs `work` once, in its own task: a phone that drops the connection does not cancel it.
 /// Browsers repeat a POST by themselves when a kept-alive connection breaks before the answer. The
 /// page names each send with an `id`, and a repeated one gets the answer of the first; its own
-/// `work` is dropped, so nothing may happen outside it. Open pages are told that `chat` changed.
+/// `work` is dropped, so nothing may happen outside it. Open pages are told that `chat` changed, unless it is `""`.
 pub async fn send_once(
     state: &Arc<WebState>,
     chat: &str,
@@ -284,7 +286,8 @@ pub async fn send_once(
                 let (state, chat) = (state.clone(), chat.to_owned());
                 tokio::spawn(async move {
                     let sent = work.await;
-                    if matches!(sent, Sent::Yes { .. }) {
+                    // `""` names no chat: an upload changes nothing the pages show.
+                    if matches!(sent, Sent::Yes { .. }) && !chat.is_empty() {
                         let _ = state.changes.send(Change::Chat(chat));
                         let _ = state.changes.send(Change::List);
                     }
@@ -307,6 +310,22 @@ mod tests {
 
     fn session(error: session::Error) -> Error {
         Error::Graph(graph::Error::Session(error))
+    }
+
+    /// An upload names no chat: the pages are not told to read their chat list again.
+    #[tokio::test]
+    async fn a_write_of_no_chat_tells_the_pages_nothing() {
+        let state =
+            crate::web::testing::state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+        let mut changes = state.changes.subscribe();
+        let made = || async { Sent::Yes { id: "x".to_owned() } };
+        assert!(matches!(
+            send_once(&state, "", None, made()).await,
+            Sent::Yes { .. }
+        ));
+        assert!(changes.try_recv().is_err());
+        send_once(&state, "c", None, made()).await;
+        assert!(matches!(changes.try_recv(), Ok(Change::Chat(chat)) if chat == "c"));
     }
 
     #[test]

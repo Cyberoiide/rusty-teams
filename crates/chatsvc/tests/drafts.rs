@@ -86,6 +86,7 @@ fn draft() -> ScheduledDraft {
         send_at: send_at(),
         html: "<p>old</p>".to_owned(),
         delivery_state: None,
+        has_files: false,
     }
 }
 
@@ -164,7 +165,10 @@ async fn list_keeps_scheduled_drafts_and_drops_tombstones() {
         json!({"_metadata": {}, "drafts": [
             {"id": "a", "clientmessageid": "1", "content": "<p>x</p>", "innerThreadId": "c",
              "draftType": "ScheduledDraft", "draftDetails": {"sendAt": "1791784800000"},
-             "properties": {"deliveryState": "failed"}},
+             "properties": {"deliveryState": "failed", "files": "[]"}},
+            {"id": "f", "clientmessageid": "5", "content": "<p>x</p>", "innerThreadId": "c",
+             "draftType": "ScheduledDraft", "draftDetails": {"sendAt": "1791784800000"},
+             "properties": {"files": "[{\"itemid\":\"f1\"}]"}},
             {"id": "b", "clientmessageid": "2", "content": "<p>x</p>", "innerThreadId": "c",
              "draftType": "RegularDraft", "properties": {}},
             {"id": "c", "clientmessageid": "3", "content": "", "innerThreadId": "c",
@@ -177,8 +181,9 @@ async fn list_keeps_scheduled_drafts_and_drops_tombstones() {
     )]);
     let now = send_at();
     let listed = drafts(&mock).list_at(now).await.unwrap();
-    assert_eq!(listed.len(), 1);
+    assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].id, "a");
+    assert!(!listed[0].has_files && listed[1].has_files);
     assert_eq!(listed[0].send_at, send_at());
     assert_eq!(listed[0].delivery_state.as_deref(), Some("failed"));
     assert_eq!(

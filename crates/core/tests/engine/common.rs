@@ -1200,6 +1200,53 @@ impl Remote for Handle {
             send_at,
             html: html.to_owned(),
             delivery_state: None,
+            has_files: false,
+        })
+    }
+
+    /// The scheduled messages made, as `d1`, `d2`, … in the order made.
+    async fn scheduled_drafts(&self) -> Result<Vec<chatsvc::ScheduledDraft>> {
+        let made = self.scheduled.lock().unwrap();
+        Ok(made
+            .iter()
+            .enumerate()
+            .map(
+                |(index, (thread, html, send_at, _))| chatsvc::ScheduledDraft {
+                    id: format!("d{}", index + 1),
+                    client_message_id: "1".to_owned(),
+                    inner_thread_id: thread.clone(),
+                    send_at: *send_at,
+                    html: html.clone(),
+                    delivery_state: None,
+                    has_files: false,
+                },
+            )
+            .collect())
+    }
+
+    async fn update_scheduled(
+        &self,
+        draft: &chatsvc::ScheduledDraft,
+        html: &str,
+        _display_name: &str,
+    ) -> Result<chatsvc::ScheduledDraft> {
+        let index = draft
+            .id
+            .trim_start_matches('d')
+            .parse::<usize>()
+            .unwrap_or(0);
+        if let Some(made) = self
+            .scheduled
+            .lock()
+            .unwrap()
+            .get_mut(index.wrapping_sub(1))
+        {
+            made.1 = html.to_owned();
+            made.2 = draft.send_at;
+        }
+        Ok(chatsvc::ScheduledDraft {
+            html: html.to_owned(),
+            ..draft.clone()
         })
     }
 

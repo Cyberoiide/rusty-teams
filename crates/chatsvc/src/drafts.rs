@@ -25,6 +25,8 @@ pub struct ScheduledDraft {
     pub send_at: DateTime<Utc>,
     pub html: String,
     pub delivery_state: Option<String>,
+    /// Files hang on the message beside its HTML. `update` does not send them back.
+    pub has_files: bool,
 }
 
 pub struct ScheduledDrafts<T: MessageTransport = SessionMessageTransport> {
@@ -101,6 +103,7 @@ impl<T: MessageTransport> ScheduledDrafts<T> {
             send_at,
             html: html.to_owned(),
             delivery_state: None,
+            has_files: false,
         })
     }
 
@@ -244,5 +247,11 @@ fn parse_draft(draft: &Value) -> Option<ScheduledDraft> {
         send_at: DateTime::from_timestamp_millis(send_at_millis)?,
         html: html.to_owned(),
         delivery_state: properties["deliveryState"].as_str().map(str::to_owned),
+        has_files: match &properties["files"] {
+            // Teams writes the list as JSON text.
+            Value::String(files) => !matches!(files.trim(), "" | "[]"),
+            Value::Array(files) => !files.is_empty(),
+            _ => false,
+        },
     })
 }

@@ -39,6 +39,7 @@ async fn codes_of_the_pack_become_the_markup_teams_lite_reads() {
     add_art(&state, "party_parrot", &png(64, 64, 100));
     insert_alias(&state.db(), "pp", "party_parrot", "upload", 1).unwrap();
     let html = r#"<p title=":party_parrot:">é:party_parrot::pp: <b>:nope:</b> &amp; <a href="https://x.invalid/:pp:">:pp:</a></p><pre>:pp:</pre><blockquote><p><code>x</code>:pp:</p></blockquote><!-- :pp: --><code>:pp:</code>"#;
+    assert_eq!(has_codes(&state, html), Ok(true));
     let (out, ids) = outgoing_html(&state, CHAT, html.to_owned()).await.unwrap();
     assert_eq!(ids, ["0-ams"]);
     assert_eq!(
@@ -54,6 +55,8 @@ async fn codes_of_the_pack_become_the_markup_teams_lite_reads() {
     );
     // Nothing of the pack: the HTML is left alone, no Teams needed.
     let plain = "<p>é :nope: 10:30 :: :Party:</p><b>ü</b>".to_owned();
+    assert_eq!(has_codes(&state, &plain), Ok(false));
+    assert_eq!(has_codes(&state, "<code>:pp:</code>"), Ok(false));
     let (out, ids) = outgoing_html(&state_on(state.store.clone()), CHAT, plain.clone())
         .await
         .unwrap();
@@ -248,6 +251,51 @@ async fn a_message_with_codes_is_sent_with_their_pictures() {
             format!("ams upload {CHAT} a+b.png 30")
         ]
     );
+}
+
+/// A scheduled draft cannot name the AMS objects of its pictures: nothing goes to Teams.
+#[tokio::test]
+async fn a_scheduled_message_takes_no_codes_of_the_pack() {
+    let (fake, state, addr, cookie) = live().await;
+    add_art(&state, "dot", &png(8, 8, 30));
+    let at = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let body = |text: &str| format!(r#"{{"text":"{text}","at":"{at}"}}"#);
+    let refused = r#"{"error":"custom emoji"}"#;
+    let (status, answer) = post(addr, &cookie, "scheduled", &body("hi :dot:")).await;
+    assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+    assert_eq!(answer, refused);
+    assert!(fake.scheduled.lock().unwrap().is_empty());
+    for plain in ["hi :nope:", "hi `:dot:`"] {
+        let (status, _) = post(addr, &cookie, "scheduled", &body(plain)).await;
+        assert!(status.starts_with("HTTP/1.1 201"), "{plain}: {status}");
+    }
+    let path = format!("{LIVE}/scheduled/d1");
+    let (status, answer) = write(addr, "PATCH", &path, &cookie, &body("now :dot:")).await;
+    assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+    assert_eq!(answer, refused);
+    assert!(fake.scheduled.lock().unwrap()[0].1.contains(":nope:"));
+}
+
+/// The picture takes away the colon that opened the mention. The upload stays for the next try.
+#[tokio::test]
+async fn a_mention_an_emoji_displaces_is_refused_and_takes_no_upload() {
+    let (fake, state, addr, cookie) = live().await;
+    add_art(&state, "dot", &png(8, 8, 30));
+    let file = r#"{"kind":"file","name":"a.txt","data":"aGk="}"#;
+    let (_, answer) = post(addr, &cookie, "uploads", file).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    let upload = answer["id"].as_str().unwrap();
+    let body = |text: &str| {
+        format!(
+            r#"{{"text":"{text}","uploads":["{upload}"],"mentions":[{{"kind":"user","id":"u","text":"Ada"}}]}}"#
+        )
+    };
+    let (status, answer) = post(addr, &cookie, "messages", &body("x:dot:@Ada")).await;
+    assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+    assert_eq!(answer, r#"{"error":"mentions"}"#);
+    assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
+    let (status, _) = post(addr, &cookie, "messages", &body("x:dot: @Ada")).await;
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
 }
 
 #[tokio::test]

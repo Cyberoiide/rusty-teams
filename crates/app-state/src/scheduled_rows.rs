@@ -142,6 +142,7 @@ mod tests {
             send_at: now() + Duration::minutes(minutes_ahead),
             html: format!("<p>text {id}</p>"),
             delivery_state: failed.then(|| "failed".to_owned()),
+            has_files: false,
         }
     }
 
