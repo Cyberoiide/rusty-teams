@@ -25,7 +25,8 @@ use input::{ClientMessage, cdp_command, device_metrics};
 
 const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = include_str!("signin.js");
-const CSP: &str = "default-src 'self'; img-src data:; connect-src 'self'";
+// It drives a remote browser: no other site may frame it.
+const CSP: &str = "default-src 'self'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const UNAUTHORIZED: u16 = 4401;
@@ -699,6 +700,7 @@ mod tests {
         let page = get(addr, "/signin").await.to_ascii_lowercase();
         assert!(page.starts_with("http/1.1 200"), "{page}");
         assert!(page.contains(&format!("content-security-policy: {CSP}")));
+        assert!(CSP.contains("frame-ancestors 'none'"));
         assert!(page.contains(r#"src="signin.js""#) && !page.contains("<script>"));
         let script = get(addr, "/signin.js").await;
         assert!(script.starts_with("HTTP/1.1 200") && script.contains("signin/ws"));
