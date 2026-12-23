@@ -100,9 +100,11 @@ function peopleField(changed) {
   let found = { text: "", people: [], said: "" };
   let rows = [];
   let active = -1;
+  // The debounce, or the second search after a partial answer.
   let timer = null;
   // The text already searched once more after a partial answer.
   let again = null;
+  let stopped = false;
 
   const chips = el("div", "calendar-chips");
   const input = el("input", "picker-input calendar-input");
@@ -219,12 +221,12 @@ function peopleField(changed) {
         const said = error.status === 404 ? "Search is not available." : "Search failed.";
         answer = { text, people: [], said: `${said} Type an email address.` };
       }
-      if (text !== typed()) return;
+      if (stopped || text !== typed()) return;
       found = answer;
       drawRows();
       if (!answer.partial) return;
       again = text;
-      setTimeout(() => text === typed() && search(), PARTIAL_AGAIN_MS);
+      timer = setTimeout(() => text === typed() && search(), PARTIAL_AGAIN_MS);
     }, SEARCH_DEBOUNCE_MS);
   }
 
@@ -275,6 +277,11 @@ function peopleField(changed) {
     input,
     people: () => people.map(({ name, mail }) => ({ name, mail })),
     leftover: typed,
+    // The dialog closed: no search after this.
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
     set(list) {
       people = [];
       for (const person of list) if (isAddress(person.mail)) add(person);
@@ -462,7 +469,7 @@ export function openCreate(page, { slot, from } = {}) {
     return true;
   }
 
-  const { buttons } = dialog({ title: "New meeting", body: fields, actions: [{ label: "Save", primary: true, run: send }] });
+  const { buttons } = dialog({ title: "New meeting", body: fields, actions: [{ label: "Save", primary: true, run: send }], onClose: people.stop });
   const problemLine = fields.closest(".dialog-content").querySelector(".dialog-problem");
 
   function say(text) {
