@@ -87,11 +87,20 @@ async function react(message, ctx, anchor) {
       const mine = (message.reactions || []).some((reaction) => reaction.emoji === picked.glyph && reaction.mine);
       await api(mine ? "DELETE" : "PUT", path(ctx, message, `/reactions/${encode(picked.glyph)}`));
     } else if (picked.custom) {
-      await reactWithCustom(ctx.chatId, message.id, picked.custom);
+      // As with any emoji: picked a second time, it is taken back.
+      const mine = (message.reactions || []).find((reaction) => reaction.mine && reaction.custom && reaction.label === picked.custom);
+      if (mine) await api("DELETE", path(ctx, message, "/custom-reactions"), { key: mine.emoji });
+      else await reactWithCustom(ctx.chatId, message.id, picked.custom);
     }
     ctx.refresh();
   } catch (error) {
-    notDone(error);
+    // No login, no request to Teams; else only an answer with the server's own code says it is not set.
+    const stopped = error.name === "AuthError" || error.name === "LoginExpired";
+    if (stopped || (error.code && error.status !== 504)) notDone(error);
+    else {
+      app.failed(error);
+      toast("Maybe reacted: check before trying again.");
+    }
   }
 }
 
