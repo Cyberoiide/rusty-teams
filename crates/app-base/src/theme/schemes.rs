@@ -706,6 +706,18 @@ mod tests {
         let block = |palette: &Palette| format!(":root {{\n{}}}", palette_css(palette));
         assert!(dark.contains(&block(&RUSTY_TEAMS.dark)));
         assert!(light.contains(&block(&RUSTY_TEAMS.light)));
+        assert!(css.ends_with(&chosen_theme_css()), "the page's own choice comes last");
+    }
+
+    /// The page's own choice (`<html data-theme="dark">`), over the system's.
+    fn chosen_theme_css() -> String {
+        let block = |shade: &str, palette: &Palette| {
+            format!(
+                ":root[data-theme=\"{shade}\"] {{\ncolor-scheme: {shade};\n{}}}\n",
+                palette_css(palette)
+            )
+        };
+        block("dark", &RUSTY_TEAMS.dark) + &block("light", &RUSTY_TEAMS.light)
     }
 
     #[test]
@@ -723,9 +735,10 @@ mod tests {
     #[ignore]
     fn write_web_theme() {
         let css = format!(
-            "/* Generated from app_base::theme::RUSTY_TEAMS by the write_web_theme test. Do not edit. */\n:root {{\n{}}}\n@media (prefers-color-scheme: light) {{\n:root {{\n{}}}\n}}\n",
+            "/* Generated from app_base::theme::RUSTY_TEAMS by the write_web_theme test. Do not edit. */\n:root {{\n{}}}\n@media (prefers-color-scheme: light) {{\n:root {{\n{}}}\n}}\n{}",
             palette_css(&RUSTY_TEAMS.dark),
-            palette_css(&RUSTY_TEAMS.light)
+            palette_css(&RUSTY_TEAMS.light),
+            chosen_theme_css()
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../server/web/theme.css");
         std::fs::write(path, css).unwrap();
