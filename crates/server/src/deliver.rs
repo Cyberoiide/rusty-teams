@@ -100,7 +100,8 @@ pub fn settle(
     let delivery = delivery_for(proposal, in_channel, reply_target.as_ref());
     if let Delivery::Refuse(reason) = delivery {
         log::warn!("proposal {id} in {conversation_id} not sent: {reason}");
-        hub.resolve(id, Outcome::Discarded);
+        // The agent hears why: discarded alone reads as if the user threw it away.
+        hub.resolve_saying(id, Outcome::Discarded, Some(format!("not sent: {reason}")));
         return None;
     }
     // False when a newer write replaced it since the check above: then this one is not sent.
@@ -271,14 +272,15 @@ async fn react<R: Remote>(
                 .post_reaction(conversation_id, message_id, &reaction_value(emoji))
                 .await
         }
-        MessageAction::Unreact { emoji } => match own_reaction(store, reaction, emoji) {
-            Some(glyph) => {
-                engine
-                    .delete_reaction(conversation_id, message_id, &api_reaction(&glyph))
-                    .await
-            }
-            None => Ok(()),
-        },
+        MessageAction::Unreact { emoji } => {
+            let Some(glyph) = own_reaction(store, reaction, emoji) else {
+                log::info!("unreact on {message_id} in {conversation_id}: nothing to remove");
+                return;
+            };
+            engine
+                .delete_reaction(conversation_id, message_id, &api_reaction(&glyph))
+                .await
+        }
         MessageAction::Delete => {
             engine
                 .soft_delete_confirmed(conversation_id, message_id)
@@ -750,6 +752,19 @@ mod tests {
         assert_eq!(
             proposal_outcome(&hub, &proposal.id).await,
             Some(mcp::Outcome::Discarded)
+        );
+        // The agent hears why it was not sent.
+        let (events, _) = hub.wait_events(Some(0), Duration::ZERO).await;
+        let told = serde_json::to_value(&events).unwrap();
+        let resolved = told
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["proposal_id"] == proposal.id.as_str())
+            .unwrap();
+        assert_eq!(
+            resolved["feedback"],
+            format!("not sent: {}", super::NO_IMAGES)
         );
         let first = hub.add_proposal(new_proposal("one")).unwrap();
         hub.add_proposal(new_proposal("two")).unwrap();

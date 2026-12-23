@@ -885,6 +885,16 @@ impl AgentHub {
     }
 
     pub fn resolve(&self, proposal_id: &str, outcome: Outcome) -> bool {
+        self.resolve_saying(proposal_id, outcome, None)
+    }
+
+    /// `resolve` with `feedback` for the agent, such as why it was not sent.
+    pub fn resolve_saying(
+        &self,
+        proposal_id: &str,
+        outcome: Outcome,
+        feedback: Option<String>,
+    ) -> bool {
         let mut state = self.lock();
         let Some(conversation_id) = state
             .pending
@@ -897,7 +907,7 @@ impl AgentHub {
         let Some(proposal) = state.pending.remove(&conversation_id) else {
             return false;
         };
-        self.finish(&mut state, &proposal, outcome, None, false);
+        self.finish(&mut state, &proposal, outcome, feedback, false);
         let _ = self.ui.send(UiEvent::ProposalRemoved { conversation_id });
         drop(state);
         self.wake.notify_waiters();
