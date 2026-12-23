@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use session::{GRAPH, Request, Scope};
 
-use crate::client::Graph;
+use crate::client::{BATCH_SIZE, Graph};
 use crate::error::{Error, Result};
 use crate::models::Photo;
 use crate::people::decode_binary;
@@ -30,6 +30,7 @@ pub const MAX_MAIL_PAGE: usize = 50;
 pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 const SUMMARY_FIELDS: &str = "id,subject,from,receivedDateTime,bodyPreview,isRead,hasAttachments";
 const MESSAGE_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,bodyPreview,isRead,hasAttachments,body";
+const FOLDER_FIELDS: &str = "id,displayName,unreadItemCount,totalItemCount,childFolderCount";
 const ATTACHMENT_FIELDS: &str = "id,name,size,contentType,isInline";
 const FILE_ATTACHMENT: &str = "#microsoft.graph.fileAttachment";
 
@@ -41,6 +42,9 @@ pub struct MailFolder {
     pub well_known: Option<&'static str>,
     pub unread: u32,
     pub total: u32,
+    /// The top-level folder a subfolder is in; `None` for a top-level one.
+    pub parent: Option<String>,
+    pub has_children: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -84,12 +88,12 @@ pub struct MailAttachment {
 }
 
 impl Graph {
-    /// The top-level folders, the well-known ones first in Outlook's order.
+    /// The top-level folders, the well-known ones first in Outlook's order, each followed by its
+    /// subfolders.
+    // shortcut: one level of subfolders and 100 per level, ask childFolders again when deeper ones matter
     pub async fn mail_folders(&self) -> Result<Vec<MailFolder>> {
         let scope = Scope::graph(MAIL_SCOPE);
-        let url = format!(
-            "{GRAPH}/v1.0/me/mailFolders?$top=100&$select=id,displayName,unreadItemCount,totalItemCount"
-        );
+        let url = format!("{GRAPH}/v1.0/me/mailFolders?$top=100&$select={FOLDER_FIELDS}");
         let body = self.get(&url, &scope).await?;
         let requests: Vec<Request> = WELL_KNOWN_FOLDERS
             .iter()
@@ -109,7 +113,31 @@ impl Graph {
                     .flatten()
             })
             .collect();
-        Ok(parse_folders(&body, &known))
+        let folders = parse_folders(&body, &known);
+        let parents: Vec<&str> = folders
+            .iter()
+            .filter(|folder| folder.has_children)
+            .map(|folder| folder.id.as_str())
+            .collect();
+        let mut children = Vec::new();
+        for chunk in parents.chunks(BATCH_SIZE) {
+            let requests: Vec<Request> = chunk
+                .iter()
+                .map(|id| {
+                    Request::get(format!(
+                        "{GRAPH}/v1.0/me/mailFolders/{}/childFolders?$top=100&$select={FOLDER_FIELDS}",
+                        segment(id)
+                    ))
+                })
+                .collect();
+            let answers = self.session().batch(&requests, &scope).await?;
+            for (id, answer) in chunk.iter().zip(answers) {
+                if answer.is_success() {
+                    children.push(((*id).to_owned(), answer.body));
+                }
+            }
+        }
+        Ok(with_children(folders, &children))
     }
 
     /// Newest first. `folder` is a well-known name or a folder id; `before` pages back.
@@ -195,6 +223,8 @@ struct RawFolder {
     unread_item_count: u32,
     #[serde(default)]
     total_item_count: u32,
+    #[serde(default)]
+    child_folder_count: u32,
 }
 
 /// `known[i]` is the id of `WELL_KNOWN_FOLDERS[i]`, when the mailbox has it.
@@ -224,10 +254,32 @@ pub fn parse_folders(body: &Value, known: &[Option<String>]) -> Vec<MailFolder> 
                 id: folder.id,
                 unread: folder.unread_item_count,
                 total: folder.total_item_count,
+                parent: None,
+                has_children: folder.child_folder_count > 0,
             }
         })
         .collect();
     folders.sort_by_key(|folder| rank(&folder.id));
+    folders
+}
+
+/// Each top-level folder followed by its subfolders, from the `childFolders` answers by parent id.
+pub fn with_children(top: Vec<MailFolder>, children: &[(String, Value)]) -> Vec<MailFolder> {
+    let mut folders = Vec::with_capacity(top.len());
+    for folder in top {
+        let id = folder.id.clone();
+        folders.push(folder);
+        for (_, body) in children.iter().filter(|(parent, _)| *parent == id) {
+            folders.extend(
+                parse_folders(body, &[])
+                    .into_iter()
+                    .map(|child| MailFolder {
+                        parent: Some(id.clone()),
+                        ..child
+                    }),
+            );
+        }
+    }
     folders
 }
 
@@ -372,6 +424,30 @@ mod tests {
         assert_eq!((folders[0].unread, folders[0].total), (3, 40));
         assert_eq!(folders[2].well_known, None);
         assert!(parse_folders(&json!({}), &known).is_empty());
+    }
+
+    #[test]
+    fn subfolders_follow_their_parent() {
+        let body = json!({"value": [
+            {"id": "f-inbox", "displayName": "Inbox", "childFolderCount": 1},
+            {"id": "f-custom", "displayName": "Projects"},
+        ]});
+        let known = [Some("f-inbox".to_owned()), None, None, None, None, None];
+        let top = parse_folders(&body, &known);
+        assert!(top[0].has_children && !top[1].has_children);
+        let children = [(
+            "f-inbox".to_owned(),
+            json!({"value": [{"id": "f-sub", "displayName": "Receipts", "unreadItemCount": 2}]}),
+        )];
+        let folders = with_children(top, &children);
+        let ids: Vec<&str> = folders.iter().map(|folder| folder.id.as_str()).collect();
+        assert_eq!(ids, ["f-inbox", "f-sub", "f-custom"]);
+        assert_eq!(folders[1].parent.as_deref(), Some("f-inbox"));
+        assert_eq!(
+            (folders[1].name.as_str(), folders[1].unread),
+            ("Receipts", 2)
+        );
+        assert_eq!(folders[1].well_known, None);
     }
 
     #[test]
