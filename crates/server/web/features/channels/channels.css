@@ -1,1 +1,448 @@
-/* Every rule starts with a class of this feature. */
+/* Every rule starts with a class of this feature. Sizes: sidebar.rs (team row 36, channel row 32,
+   indent 60), post_card.rs (padding 12, radius 10, gap 12, subject 14 bold, root avatar 32),
+   channel_tabs.rs (tab 14, the external tab's arrow). */
+
+/* The teams list. */
+.channels-teams {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.channels-team {
+  width: calc(100% - 12px);
+  height: 36px;
+  margin: 0 6px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 8px;
+  text-align: left;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+
+.channels-team:hover {
+  background: var(--row-hover);
+}
+
+.channels-team .avatar {
+  border-radius: 4px;
+}
+
+.channels-team-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-soft);
+}
+
+.channels-team.unread .channels-team-name {
+  font-weight: 700;
+  color: var(--foreground);
+}
+
+.channels-row {
+  height: 32px;
+  margin: 0 6px;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.channels-row:hover {
+  background: var(--row-hover);
+}
+
+.channels-row.selected {
+  background: var(--surface-raised);
+}
+
+.channels-row-link {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 60px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+
+.channels-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channels-row.selected .channels-row-link,
+.channels-row.unread .channels-row-link {
+  color: var(--foreground);
+}
+
+.channels-row.unread .channels-name {
+  font-weight: 700;
+}
+
+.channels-row-more {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-right: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--text-muted);
+  opacity: 0;
+}
+
+.channels-row:hover .channels-row-more,
+.channels-row:focus-within .channels-row-more {
+  opacity: 1;
+}
+
+.channels-row-more:hover {
+  background: var(--popup-hover);
+}
+
+@media (hover: none) {
+  .channels-row-more {
+    opacity: 1;
+  }
+}
+
+.channels-menu-title {
+  padding: 6px 10px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+/* The channel. */
+.channels-main {
+  display: flex;
+  flex-direction: column;
+  --ring: var(--surface);
+}
+
+.channels-main.empty > * {
+  display: none;
+}
+
+.channels-team-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Links, not buttons as in a chat: they center as the buttons do. */
+.channels-header .tab {
+  display: flex;
+  align-items: center;
+}
+
+.channels-tab-link {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.channels-arrow {
+  color: var(--text-faint);
+}
+
+.channels-back {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.channels-back:hover {
+  background: var(--row-hover);
+}
+
+.channels-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.channels-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.channels-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.channels-feed {
+  width: 100%;
+  max-width: 1060px;
+  margin: 0 auto;
+  padding: 12px 20px;
+}
+
+.channels-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.channels-card {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.channels-subject {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--foreground);
+}
+
+.channels-card .msg-row {
+  padding: 0;
+}
+
+.channels-card .day-separator {
+  justify-content: flex-start;
+  margin: 0 0 4px;
+}
+
+.channels-replies {
+  margin: 0 -12px;
+  padding: 4px 12px 8px;
+  background: var(--reply-surface);
+}
+
+.channels-replies .day-separator {
+  display: none;
+}
+
+.channels-more-replies {
+  align-self: flex-start;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.channels-more-replies:hover {
+  text-decoration: underline;
+}
+
+.channels-footer {
+  display: flex;
+  margin-top: -6px;
+}
+
+.channels-reply {
+  padding: 4px 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+
+.channels-reply:hover {
+  background: var(--row-hover);
+}
+
+.channels-note {
+  padding: 24px 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* "Post in channel", and the box it opens. */
+.channels-new {
+  flex: none;
+  width: 100%;
+  max-width: 1060px;
+  align-self: center;
+  padding: 12px 20px;
+}
+
+.channels-start {
+  width: 100%;
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 10px;
+  background: var(--row-hover);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  text-align: left;
+}
+
+.channels-start:hover {
+  background: var(--surface-raised);
+}
+
+.channels-box-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 6px;
+}
+
+.channels-subject-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  outline: none;
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.channels-subject-input:focus {
+  border-color: var(--accent);
+}
+
+.channels-subject-input::placeholder {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.channels-cancel {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  color: var(--text-soft);
+}
+
+.channels-cancel:hover {
+  background: var(--popup-hover);
+}
+
+.channels-box .composer {
+  padding: 0;
+}
+
+/* Files. */
+.channels-files {
+  width: 100%;
+  max-width: 1060px;
+  margin: 0 auto;
+  padding: 12px 20px;
+}
+
+.channels-file {
+  min-height: 40px;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) 90px 160px 70px;
+  align-items: center;
+  gap: 12px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.channels-file-head {
+  min-height: 32px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.channels-file .icon {
+  color: var(--text-muted);
+}
+
+.channels-file-link {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channels-file a.channels-file-link:hover {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+
+.channels-file-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+@media (max-width: 699px) {
+  .channels-team {
+    height: 44px;
+  }
+
+  .channels-row {
+    height: 44px;
+  }
+
+  .channels-row-link {
+    padding-left: 48px;
+  }
+
+  .channels-feed,
+  .channels-files {
+    padding: 8px 12px;
+  }
+
+  .channels-new {
+    padding: 8px;
+  }
+
+  /* Name and the last column only. */
+  .channels-file {
+    grid-template-columns: 20px minmax(0, 1fr) 70px;
+  }
+
+  .channels-file > .channels-file-meta:nth-child(3),
+  .channels-file > .channels-file-meta:nth-child(4) {
+    display: none;
+  }
+}
