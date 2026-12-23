@@ -22,6 +22,7 @@ fn main() {
     }
     files.push(("/icon.png".into(), art.join("icon/teams-fast-256.png")));
     files.push(("/data/emoticons.tsv".into(), art.join("emoticons.tsv")));
+    files.push(("/data/emoji-en.tsv".into(), art.join("emoji/emoji-en.tsv")));
     let here = env::current_dir().unwrap();
     let mut table = String::from("static ASSETS: &[(&str, &[u8], &str)] = &[\n");
     for (url, path) in files {
