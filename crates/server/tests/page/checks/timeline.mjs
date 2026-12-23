@@ -24,7 +24,7 @@ export default async function (checks) {
   check("it starts at the bottom", await atBottom());
   const links = await page.ev(() => [...document.querySelectorAll(".body a")].map((a) => [a.href, a.target, a.rel].join(" ")));
   check("a safe link opens in a new tab", links.join() === "https://example.com/x _blank noopener noreferrer", links);
-  check("an unsafe link is text, an emoji its name", (await lastText()).includes("bad linkpartyparrot"));
+  check("an unsafe link is text, an emoji without art its code", (await lastText()).includes("bad link:partyparrot:"));
   const pills = await page.ev(() => [...document.querySelectorAll(".reaction")].map((pill) => [pill.textContent, pill.disabled]));
   check("a custom emoji reaction shows its name, disabled", JSON.stringify(pills) === '[["\u{1F44D}2",false],["party-cat1",true]]', pills);
 
