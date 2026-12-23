@@ -67,12 +67,19 @@ function choices(anchor) {
 }
 
 function availabilityLine(close) {
-  const known = KINDS.find(([code]) => code === own?.availability);
-  const node = line(known?.[3] || "", known?.[1] || "Unknown", () => {
+  const node = line("", "", () => {
     const { left, top } = node.getBoundingClientRect();
     close();
     choices({ x: left, y: top });
   }, icon("keyboard_arrow_right", 16));
+  function draw() {
+    const known = KINDS.find(([code]) => code === own?.availability);
+    node.querySelector(".chat-list-glyph").dataset.presence = known?.[3] || "";
+    node.querySelector(".menu-label").textContent = known?.[1] || "Unknown";
+  }
+  draw();
+  // It may have changed on another device since.
+  refreshOwn().then(draw);
   return node;
 }
 
@@ -99,10 +106,14 @@ function noteDialog() {
     option.value = value;
     after.append(option);
   }
+  after.value = "today";
+  const shown = el("input");
+  shown.type = "checkbox";
+  shown.checked = Boolean(own?.note?.show_when_messaged);
   const save = (note) => api("PUT", "/api/status/own", { note }).then(refreshOwn);
   dialog({
     title: "Set status message",
-    body: el("div", "chat-list-form", text, el("label", "chat-list-label", el("span", null, "Clear status message after"), after)),
+    body: el("div", "chat-list-form", text, el("label", "chat-list-label", el("span", null, "Clear status message after"), after), el("label", "chat-list-choice", shown, el("span", null, "Show when people message me"))),
     actions: [
       { label: "Clear message", disabled: !own?.note, run: () => save(null) },
       {
@@ -111,7 +122,8 @@ function noteDialog() {
         run() {
           const typed = text.value.trim();
           if (!typed) return save(null);
-          return save(after.value === "never" ? { text: typed } : { text: typed, expires_at: expiry(after.value).toISOString() });
+          const note = { text: typed, show_when_messaged: shown.checked };
+          return save(after.value === "never" ? note : { ...note, expires_at: expiry(after.value).toISOString() });
         },
       },
     ],

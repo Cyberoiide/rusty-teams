@@ -11,7 +11,7 @@ export function routes(mock) {
 }
 
 export default async function ({ mock, page, check, quiet, start, count }) {
-  mock.chats.c1.row = { partner: "u1", importance: "urgent", member_count: 2 };
+  mock.chats.c1.row = { partner: "u1", importance: "urgent", unread_count: 120, member_count: 2 };
   mock.chats.g1 = chat("g1", "Garden Group", (i) => text(`garden ${i}`), {
     kind: "group",
     member_count: 4,
@@ -143,6 +143,10 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   check("other rows show none", !(await dotShown("c2")) && !(await dotShown("g1")));
   check("the own avatar has one", await ev(() => document.querySelector(".title-bar .own-avatar .chat-list-glyph")?.dataset.presence === "available"));
   check("an urgent unread chat has the glyph", await ev((selector) => document.querySelector(`${selector} .chat-list-importance`) !== null, rowOf("c1")));
+  check(
+    "a row counts its unread messages, or has a dot without a count",
+    await ev((one, other) => document.querySelector(`${one} .count-badge`)?.textContent === "99+" && document.querySelector(`${other} .unread-dot`) !== null, rowOf("c1"), rowOf("c2")),
+  );
   check("the rail counts unread chats that are not muted", (await ev(() => document.querySelector(".rail .rail-badge")?.textContent)) === "4");
 
   presence = { u1: "available", me: "available" };
@@ -274,6 +278,17 @@ export default async function ({ mock, page, check, quiet, start, count }) {
     created?.people?.join() === "p1,p2" && created?.topic === "Plans" && typeof created?.id === "string" && (await hash()) === "#/chat/c2",
     created,
   );
+  // No clear answer: the chat may be there, so the dialog does not offer the button again.
+  for (const [status, error, open] of [[504, "maybe sent", 0], [502, "not sent", 1]]) {
+    mock.route("POST", "/api/chats", () => ({ status, body: { error } }));
+    await ev(() => document.querySelector('.chat-list-header-button[aria-label="New chat"]').click());
+    await type(".chat-list-to-input", "pat");
+    await page.until(() => document.querySelector("dialog[open] .chat-list-results .chat-list-person") !== null);
+    await ev(() => document.querySelector("dialog[open] .chat-list-results .chat-list-person").click());
+    await press("Start chat");
+    check(`"${error}" ${open ? "keeps the dialog" : "closes it, so nothing is created twice"}`, (await dialogs()) === open);
+    await closeAll();
+  }
   await ev(() => void (location.hash = "#/chat/g1"));
   await quiet();
   check("a group's header offers its participants", await ev(() => document.querySelector('.header-action[aria-label="View and add participants"]') !== null));

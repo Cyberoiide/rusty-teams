@@ -40,8 +40,7 @@ function nameDialog({ title, action, placeholder, value = "", save }) {
   input.select();
 }
 
-// shortcut: POST /api/folders answers no id, so the chat is not moved into the new section;
-// upgrade when the route gives the folder's id.
+// Only makes the section, as the desktop app does: the chat stays where it is.
 function newSection() {
   nameDialog({
     title: "New section",

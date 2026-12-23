@@ -33,6 +33,11 @@
   }
 }
 
+.count-badge.muted {
+  background: var(--badge-muted);
+  color: var(--text-strong);
+}
+
 .chat-list-importance {
   flex: none;
   display: flex;
@@ -431,7 +436,7 @@ button.chat-list-person:hover,
   color: var(--text-soft);
 }
 
-.chat-list-choice input[type="radio"] {
+.chat-list-choice input:not(.chat-list-days) {
   margin: 0;
   accent-color: var(--accent);
 }

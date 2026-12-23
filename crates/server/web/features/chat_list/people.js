@@ -5,7 +5,7 @@ import { face } from "../../avatar.js";
 import { chatHref, el, icon } from "../../dom.js";
 import { app } from "../../registry.js";
 import { dialog } from "../../ui.js";
-import { enc, textInput } from "./shared.js";
+import { enc, reachOthers, textInput } from "./shared.js";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const MAX_QUERY = 100;
@@ -73,6 +73,10 @@ export function peopleField(changed, skip = new Set()) {
           line.type = "button";
           line.addEventListener("click", () => {
             add(person);
+            // An answer still on its way is for the text that goes.
+            clearTimeout(timer);
+            asked += 1;
+            note.textContent = "";
             input.value = "";
             results.replaceChildren();
             input.focus();
@@ -139,8 +143,10 @@ export function newChat(people = []) {
     const topic = picked.length > 1 ? name.value.trim() : "";
     const body = { people: picked.map((person) => person.id), id: sendId() };
     if (topic) body.topic = topic;
-    const { id } = await api("POST", "/api/chats", body);
-    location.hash = chatHref(id);
+    await reachOthers(async () => {
+      const { id } = await api("POST", "/api/chats", body);
+      location.hash = chatHref(id);
+    }, "The chat may have been created. Check the list before you try again.");
   }
 
   // Under "To:", above what the search found.

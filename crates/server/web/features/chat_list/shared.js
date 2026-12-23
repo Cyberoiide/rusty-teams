@@ -38,6 +38,20 @@ export async function write(label, method, path, body) {
   }
 }
 
+// Runs a write that reaches others, from the button of a dialog. When Teams may have it although no
+// good answer came, the dialog closes and `unsure` is said: pressing again would do it twice.
+export async function reachOthers(work, unsure) {
+  try {
+    await work();
+  } catch (error) {
+    const never = error.name === "AuthError" || error.name === "LoginExpired" || (error.code && error.status !== 504);
+    if (never) throw error;
+    app.failed(error);
+    toast(unsure);
+    app.refreshList();
+  }
+}
+
 // One line of text to type, for a name.
 export function textInput(placeholder, value = "", max = 256) {
   const input = el("input", "chat-list-input");

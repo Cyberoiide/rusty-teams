@@ -20,6 +20,8 @@ const FILTERS = [
 ];
 const IMPORTANCE = { high: "priority_high", urgent: "notification_important_fill" };
 const IMPORTANCE_SIZE = 16;
+// BADGE_CAP of format.rs.
+const BADGE_CAP = 99;
 
 function loadCollapsed() {
   try {
@@ -66,12 +68,18 @@ function moreButton(chat) {
   return button;
 }
 
+// widgets.rs unread_marker: how many are unread, or a dot when that is not known.
+function unreadMarker({ unread, unread_count: count, muted }) {
+  if (!unread) return null;
+  const kind = count ? "count-badge" : "unread-dot";
+  return el("span", muted ? `${kind} muted` : kind, count ? (count > BADGE_CAP ? `${BADGE_CAP}+` : String(count)) : null);
+}
+
 function row(chat, selected) {
   const unread = chat.unread;
   const name = el("span", "chat-name", chat.title || "");
   const time = el("span", "chat-time", listTime(chat.at));
   const preview = el("span", "chat-preview", previewText(chat));
-  const marker = unread ? el("span", chat.muted ? "unread-dot muted" : "unread-dot") : null;
   const important = unread && IMPORTANCE[chat.importance];
   const node = el(
     "a",
@@ -86,7 +94,7 @@ function row(chat, selected) {
         "chat-preview-line",
         preview,
         important ? el("span", "chat-list-importance", icon(important, IMPORTANCE_SIZE)) : null,
-        marker,
+        unreadMarker(chat),
       ),
     ),
     chatMenu.length > 0 ? moreButton(chat) : null,
@@ -106,8 +114,6 @@ function row(chat, selected) {
   return node;
 }
 
-// `ownAvatar` is that of the signed-in user, or `null`; the phone layout shows it in the header,
-// where the title bar was.
 function headerButton(glyph, label, run, className = "chat-list-header-button") {
   const button = el("button", className, icon(glyph, 16));
   button.type = "button";
@@ -117,6 +123,8 @@ function headerButton(glyph, label, run, className = "chat-list-header-button") 
   return button;
 }
 
+// `ownAvatar` is that of the signed-in user, or `null`; the phone layout shows it in the header,
+// where the title bar was.
 export function createSidebar(ownAvatar) {
   const collapsed = loadCollapsed();
   let filter = null;
@@ -253,7 +261,8 @@ export function createSidebar(ownAvatar) {
         });
       }
     }
-    if (sections.some((section) => section.more)) items.push({ id: "older", shown: null, build: olderChats });
+    // Older chats land in that section: folded, nobody is waiting for them.
+    if (sections.some((section) => section.more && !collapsed.has(section.id))) items.push({ id: "older", shown: null, build: olderChats });
     listItems.draw(items);
     drawBadge(sections);
   }

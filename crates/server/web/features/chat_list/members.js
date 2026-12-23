@@ -5,7 +5,7 @@ import { el, icon } from "../../dom.js";
 import { app } from "../../registry.js";
 import { confirm, dialog } from "../../ui.js";
 import { personLine, peopleField } from "./people.js";
-import { chatPath, enc, write } from "./shared.js";
+import { chatPath, enc, reachOthers, write } from "./shared.js";
 
 const FACE = 32;
 const MAX_DAYS = 365;
@@ -105,7 +105,11 @@ function addPeople(chat, members, added) {
         disabled: true,
         async run() {
           const people = field.picked().map(({ id, name }) => ({ id, name }));
-          await api("POST", `${chatPath(chat)}/members`, { people, history: history(), id: sendId() });
+          const body = { people, history: history(), id: sendId() };
+          await reachOthers(
+            () => api("POST", `${chatPath(chat)}/members`, body),
+            "They may have been added. Check the participants before you try again.",
+          );
           added();
           app.refreshList();
         },

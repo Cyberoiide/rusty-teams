@@ -69,7 +69,7 @@ fn own_json(status: &PresenceStatus) -> Value {
     let note = status
         .note
         .as_ref()
-        .map(|note| json!({"text": note.text, "expires_at": note.expires_at.map(time)}));
+        .map(|note| json!({"text": note.text, "show_when_messaged": note.show_when_messaged, "expires_at": note.expires_at.map(time)}));
     json!({
         "availability": status.availability,
         "activity": status.activity,
@@ -99,6 +99,8 @@ pub(super) async fn own(State(state): State<Arc<WebState>>) -> Response {
 #[derive(Deserialize)]
 struct Note {
     text: String,
+    #[serde(default)]
+    show_when_messaged: bool,
     expires_at: Option<DateTime<Utc>>,
 }
 
@@ -146,7 +148,7 @@ pub(super) async fn set_own(State(state): State<Arc<WebState>>, body: Bytes) -> 
         OwnChange::Note(note) => {
             let note = note.map(|note| StatusNote {
                 text: note.text.trim().to_owned(),
-                show_when_messaged: false,
+                show_when_messaged: note.show_when_messaged,
                 expires_at: note.expires_at,
             });
             teams.set_own_status_note(note).await
@@ -250,7 +252,7 @@ mod tests {
             activity: Some("InAMeeting".to_owned()),
             note: Some(StatusNote {
                 text: "Planning day".to_owned(),
-                show_when_messaged: false,
+                show_when_messaged: true,
                 expires_at: None,
             }),
             ..PresenceStatus::default()
@@ -260,13 +262,14 @@ mod tests {
         assert_eq!(
             own,
             json!({"availability": "Busy", "activity": "InAMeeting", "forced": false,
-                   "note": {"text": "Planning day", "expires_at": null}})
+                   "note": {"text": "Planning day", "show_when_messaged": true, "expires_at": null}})
         );
         for body in [
             r#"{"availability":"DoNotDisturb"}"#,
             r#"{"availability":"reset"}"#,
             r#"{"note":{"text":" Back at 2 ","expires_at":"2026-12-24T08:00:00Z"}}"#,
             r#"{"note":null}"#,
+            r#"{"note":{"text":"Ask Mara","show_when_messaged":true}}"#,
         ] {
             let (status, _) = write(addr, "PUT", "/api/status/own", &cookie, body).await;
             assert!(status.starts_with("HTTP/1.1 204"), "{body}: {status}");
@@ -287,6 +290,7 @@ mod tests {
         assert!(!notes[0].as_ref().unwrap().show_when_messaged);
         assert!(notes[0].as_ref().unwrap().expires_at.is_some());
         assert_eq!(notes[1], None);
+        assert!(notes[2].as_ref().unwrap().show_when_messaged);
     }
 
     /// `start` watches the partners, an endpoint subscribes them, a pushed presence shows.
