@@ -818,11 +818,12 @@ fn push_image(element: ElementRef<'_>, spans: &mut Vec<Span>) {
         .attr("itemtype")
         .is_some_and(|itemtype| itemtype.contains(EMOJI_ITEMTYPE));
     if is_emoji {
-        // teams-lite's own emoji: a picture in AMS, named by its `:name:` alt.
-        if let Some(src) = value
+        // teams-lite's own emoji: a picture in AMS, named by its `:name:` alt. Graph (channels)
+        // rewrites `src` to a hostedContents link that carries the AMS url.
+        let src = value
             .attr("src")
-            .filter(|src| chatsvc::is_ams_object_url(src))
-        {
+            .map(|src| chatsvc::hosted_content_image_url(src).unwrap_or_else(|| src.to_owned()));
+        if let Some(src) = src.filter(|src| chatsvc::is_ams_object_url(src)) {
             let alt = value.attr("alt").unwrap_or_default();
             let name = alt
                 .strip_prefix(':')
@@ -832,7 +833,7 @@ fn push_image(element: ElementRef<'_>, spans: &mut Vec<Span>) {
                 .unwrap_or_default();
             spans.push(Span::CustomEmoji {
                 name: name.to_owned(),
-                url: src.to_owned(),
+                url: src,
             });
             return;
         }
@@ -1098,6 +1099,14 @@ mod tests {
         };
         assert_eq!(emoji(":party_parrot:", src), custom("party_parrot"));
         assert_eq!(emoji("party", src), custom("party"));
+        // In a channel, Graph gives a hostedContents link that carries the AMS url.
+        use base64::Engine as _;
+        let id = base64::engine::general_purpose::STANDARD
+            .encode(format!("id=x_0-weu-d1-ab,type=1,url={src}"));
+        let graph = format!(
+            "https://graph.microsoft.com/v1.0/teams/t/channels/c/messages/1/hostedContents/{id}/$value"
+        );
+        assert_eq!(emoji(":party:", &graph), custom("party"));
         // Teams' own emoji come from its CDN, and a stranger's server is never drawn.
         let teams = "https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v2/assets/emoticons/smile/default/20_f.png";
         for other in [

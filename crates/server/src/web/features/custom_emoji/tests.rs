@@ -44,7 +44,7 @@ async fn codes_of_the_pack_become_the_markup_teams_lite_reads() {
     assert_eq!(
         out,
         format!(
-            r#"<p title=":party_parrot:">é{PARTY}{PARTY} <b>:nope:</b> &amp; <a href="https://x.invalid/:pp:">{PARTY}</a></p><pre>:pp:</pre><blockquote><p><code>x</code>:pp:</p></blockquote><!-- :pp: --><code>:pp:</code>"#
+            r#"<p title=":party_parrot:">é{PARTY}{PARTY} <b>:nope:</b> &amp; <a href="https://x.invalid/:pp:">:pp:</a></p><pre>:pp:</pre><blockquote><p><code>x</code>:pp:</p></blockquote><!-- :pp: --><code>:pp:</code>"#
         )
     );
     assert_eq!(
@@ -88,9 +88,91 @@ impl Calls for Refused {
     ) -> BoxFuture<'a, Result<()>> {
         unreachable!()
     }
-    fn fetch_emoji<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn fetch_emoji<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool>> {
         unreachable!()
     }
+}
+
+fn cache(state: &WebState, url: &str, bytes: Vec<u8>) {
+    let record = store::ImageRecord {
+        key: url.to_owned(),
+        bytes,
+        content_type: String::new(),
+        fetched_at: chrono::Utc::now(),
+    };
+    state.store.put_image(&record, 1 << 20).unwrap();
+}
+
+/// Another request is fetching the picture: the first ask says so, the next finds it cached.
+struct InFlight {
+    state: Arc<WebState>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl Calls for InFlight {
+    fn upload_emoji<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        unreachable!()
+    }
+    fn react_custom<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        unreachable!()
+    }
+    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(url.to_owned());
+            if asked.len() == 1 {
+                return Ok(false);
+            }
+            cache(&self.state, url, png(8, 8, 30));
+            Ok(true)
+        })
+    }
+}
+
+#[tokio::test]
+async fn art_another_request_is_fetching_is_waited_for() {
+    let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+    let teams = InFlight {
+        state: state.clone(),
+        asked: Default::default(),
+    };
+    let url = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d1-9/views/imgo";
+    let (bytes, _) = fetched_art(&state, &teams, &views(url)).await.unwrap();
+    assert_eq!(bytes, png(8, 8, 30));
+    let file = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d1-9/content/imgpsh";
+    assert_eq!(*teams.asked.lock().unwrap(), [file, file]);
+}
+
+/// The sender's file is drawn only within the limits of a pack; Teams' rendition otherwise.
+#[tokio::test]
+async fn an_original_too_large_gives_way_to_the_rendition() {
+    let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+    let url = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d1-9/views/imgo";
+    let file = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d1-9/content/imgpsh";
+    cache(&state, file, png(20_000, 20_000, 100));
+    cache(&state, url, png(20, 20, 30));
+    let (addr, cookie) = serve(state.clone()).await;
+    let (status, _, body) = get(addr, &art_path(url), &cookie).await;
+    assert!(status.starts_with("http/1.1 200"), "{status}");
+    assert_eq!(body, png(20, 20, 30));
+    let add = json!({"name": "big", "url": url}).to_string();
+    let (status, _) = write(addr, "POST", "/api/custom-emoji", &cookie, &add).await;
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+    assert_eq!(
+        pack_art(&state.db(), "big").unwrap().unwrap().bytes,
+        png(20, 20, 30)
+    );
 }
 
 #[tokio::test]

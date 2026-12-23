@@ -48,6 +48,9 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS custom_emoji (
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const KEY_PREFIX: &str = "tlcustom-";
 const UNNAMED: &str = "custom emoji";
+/// How long to wait for a picture another request is fetching: `IN_FLIGHT_TRIES` x `IN_FLIGHT_WAIT`.
+const IN_FLIGHT_TRIES: usize = 5;
+const IN_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub struct Feature;
 
@@ -120,8 +123,9 @@ pub trait Calls: Send + Sync {
         key: &'a str,
         on: bool,
     ) -> BoxFuture<'a, Result<()>>;
-    /// Reads the picture at `url` into the store's image cache.
-    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// Reads the picture at `url` into the store's image cache. `false`: another fetch of it is
+    /// still running.
+    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 for_engines!(impl Calls {
@@ -151,7 +155,7 @@ for_engines!(impl Calls {
             }
         })
     }
-    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let image = ImageRef {
                 id: String::new(),
@@ -160,7 +164,8 @@ for_engines!(impl Calls {
                 height: None,
                 alt: None,
             };
-            self.fetch_image(&image).await.map(|_| ())
+            let path = self.fetch_image(&image).await?;
+            Ok(path.is_some() || self.store().has_image(url)?)
         })
     }
 });
@@ -292,11 +297,12 @@ fn extension(content_type: &str) -> &'static str {
     }
 }
 
-/// Calls `code` with each `:name:` in the text of `html`, outside tags and outside `code`, `pre`
-/// and `blockquote`; markup it gives takes the place of the `:name:`. The rest is copied as it is.
+/// Calls `code` with each `:name:` in the text of `html`, outside tags and outside `code`, `pre`,
+/// `blockquote` and links; markup it gives takes the place of the `:name:`. The rest is copied as
+/// it is.
 fn each_code(html: &str, mut code: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(html.len());
-    // Open `code`, `pre` and `blockquote` elements.
+    // Open `code`, `pre`, `blockquote` and `a` elements.
     let mut skipped = 0usize;
     let mut rest = html;
     while !rest.is_empty() {
@@ -314,7 +320,7 @@ fn each_code(html: &str, mut code: impl FnMut(&str) -> Option<String>) -> String
                 .take_while(char::is_ascii_alphanumeric)
                 .collect::<String>()
                 .to_ascii_lowercase();
-            if matches!(name.as_str(), "code" | "pre" | "blockquote") {
+            if matches!(name.as_str(), "code" | "pre" | "blockquote" | "a") {
                 if closing {
                     skipped = skipped.saturating_sub(1);
                 } else if !tag.ends_with("/>") {
@@ -541,7 +547,12 @@ fn views(url: &str) -> Vec<String> {
 
 fn cached_art(state: &WebState, key: &str) -> Option<(Vec<u8>, Art)> {
     let image = state.store.image(key).ok().flatten()?;
-    let art = sniff(&image.bytes)?;
+    // `imgpsh` is the sender's file as uploaded, unchecked: only within the limits of a pack.
+    let art = if key.ends_with("/content/imgpsh") {
+        check_art(&image.bytes).ok()?
+    } else {
+        sniff(&image.bytes)?
+    };
     Some((image.bytes, art))
 }
 
@@ -558,12 +569,31 @@ async fn message_art(
     let Some(teams) = teams(state) else {
         return Ok(None);
     };
+    fetched_art(state, &*teams, &views).await.map(Some)
+}
+
+/// The first of `views` Teams gives as art; a view another request is fetching is waited for.
+async fn fetched_art(
+    state: &WebState,
+    teams: &dyn Calls,
+    views: &[String],
+) -> std::result::Result<(Vec<u8>, Art), Response> {
     let mut answer = error(StatusCode::BAD_GATEWAY, "image");
-    for view in &views {
-        match teams.fetch_emoji(view).await {
-            Ok(()) => {
+    for view in views {
+        let mut waits = 0;
+        let fetched = loop {
+            match teams.fetch_emoji(view).await {
+                Ok(false) if waits < IN_FLIGHT_TRIES => {
+                    waits += 1;
+                    tokio::time::sleep(IN_FLIGHT_WAIT).await;
+                }
+                other => break other,
+            }
+        };
+        match fetched {
+            Ok(_) => {
                 if let Some(found) = cached_art(state, view) {
-                    return Ok(Some(found));
+                    return Ok(found);
                 }
             }
             Err(problem) => {

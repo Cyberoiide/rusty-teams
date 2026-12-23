@@ -101,6 +101,26 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   await quiet();
   check("text that was not typed opens nothing", await page.ev(() => document.querySelector(".custom-emoji-typeahead") === null));
 
+  // A lone `:` ends a French sentence: Enter sends it, it does not pick.
+  await page.ev(() => {
+    const input = document.querySelector(".composer-input");
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await quiet();
+  mock.take();
+  await type("Voici :");
+  const listed = (await rows()).length;
+  await key("Enter");
+  await quiet();
+  const posted = calls("POST /api/chats/c4/messages");
+  check("Enter after a lone `:` sends the text", listed > 0 && posted.length === 1 && posted[0].body.text === "Voici :" && (await box()) === "", [listed, posted, await box()]);
+  await type(":gr");
+  await key("Enter");
+  await quiet();
+  const grin = [await box(), calls("POST /api/chats/c4/messages").length];
+  check("Enter after `:gr` puts an emoji in and sends nothing", grin[0] !== "" && !grin[0].includes(":") && grin[1] === 0, grin);
+
   // Not awaited inside the page: the browser may collect a promise only the test waits for.
   await page.ev(() => void import("/features/custom_emoji/picker.js").then((module) => (window.pickEmoji = module.pickEmoji)));
   await page.until(() => typeof window.pickEmoji === "function");
@@ -119,6 +139,28 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   check("the picker gives my emoji, an alias resolved", JSON.stringify(custom) === JSON.stringify({ custom: "check" }), custom);
   const glyph = await pick("grinning", ".custom-emoji-picker .custom-emoji-group + .custom-emoji-group .emoji-choice:not([hidden])");
   check("and a Unicode emoji", JSON.stringify(glyph) === JSON.stringify({ glyph: "😀" }), glyph);
+
+  // A real Enter: a button picks on it the way the browser does, with no code of ours.
+  const enter = async () => {
+    for (const type of ["keyDown", "keyUp"]) {
+      await page.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: type === "keyDown" ? "\r" : undefined });
+    }
+    await quiet();
+  };
+  await page.ev(() => void (window.picked = pickEmoji(document.querySelector(".composer-input"))));
+  await quiet();
+  await page.send("Input.insertText", { text: "grinning" });
+  await quiet();
+  await enter();
+  const focused = await page.ev(() => [
+    document.querySelector(".custom-emoji-picker")?.isConnected,
+    document.activeElement === document.querySelector(".custom-emoji-picker .emoji-choice:not([hidden])"),
+    document.activeElement?.getAttribute("aria-label"),
+  ]);
+  check("Enter in the search goes to the first result and picks nothing", focused[0] === true && focused[1] === true, focused);
+  await enter();
+  const chosen = await page.ev(() => window.picked);
+  check("Enter on a result picks it", JSON.stringify(chosen) === JSON.stringify({ glyph: "😀" }), chosen);
 
   // Add to my emoji: the message with :party:, which the pack has not got.
   mock.take();

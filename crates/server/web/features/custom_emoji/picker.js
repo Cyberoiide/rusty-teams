@@ -78,10 +78,11 @@ export function pickEmoji(anchor) {
     }
 
     search.addEventListener("input", filter);
+    // Enter goes to the first result, not picks it: a reaction is sent only on a press of its button.
     search.addEventListener("keydown", (event) => {
       if (event.key !== "Enter") return;
       event.preventDefault();
-      body.querySelector(".emoji-choice:not([hidden])")?.click();
+      body.querySelector(".emoji-choice:not([hidden])")?.focus();
     });
     drawCustom();
     const close = popup(anchor, body, () => resolve(picked));

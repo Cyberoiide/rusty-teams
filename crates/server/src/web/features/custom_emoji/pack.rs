@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
+/// The type and size of a picture, read from its bytes: PNG, JPEG, GIF or WebP.
+pub(super) use teams_core::image_size::{ImageInfo as Art, sniff};
 
 /// The Unicode emoji: glyph, shortcodes, keywords.
 const EMOJI_TABLE: &str = include_str!("../../../../../app/assets/emoji/emoji-en.tsv");
@@ -63,86 +65,6 @@ pub(super) fn name_problem(name: &str) -> Option<&'static str> {
         Some(SHORTCODE)
     } else {
         None
-    }
-}
-
-/// The type and size of a picture, read from its bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Art {
-    pub(super) content_type: &'static str,
-    pub(super) width: u32,
-    pub(super) height: u32,
-}
-
-fn be16(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from(u16::from_be_bytes(
-        bytes.get(at..at + 2)?.try_into().ok()?,
-    )))
-}
-
-fn le16(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from(u16::from_le_bytes(
-        bytes.get(at..at + 2)?.try_into().ok()?,
-    )))
-}
-
-fn le24(bytes: &[u8], at: usize) -> Option<u32> {
-    let three = bytes.get(at..at + 3)?;
-    Some(u32::from_le_bytes([three[0], three[1], three[2], 0]))
-}
-
-/// PNG, JPEG, GIF or WebP, whatever the sender said it was.
-pub(super) fn sniff(bytes: &[u8]) -> Option<Art> {
-    let art = |content_type, width, height| {
-        Some(Art {
-            content_type,
-            width,
-            height,
-        })
-    };
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") {
-        let size = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-        return art("image/png", size(16)?, size(20)?);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return art("image/gif", le16(bytes, 6)?, le16(bytes, 8)?);
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        return jpeg_size(bytes).and_then(|(width, height)| art("image/jpeg", width, height));
-    }
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        let (width, height) = match bytes.get(12..16)? {
-            b"VP8 " if bytes.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => {
-                (le16(bytes, 26)? & 0x3fff, le16(bytes, 28)? & 0x3fff)
-            }
-            b"VP8L" if bytes.get(20) == Some(&0x2f) => {
-                let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
-                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
-            }
-            b"VP8X" => (le24(bytes, 24)? + 1, le24(bytes, 27)? + 1),
-            _ => return None,
-        };
-        return art("image/webp", width, height);
-    }
-    None
-}
-
-/// From the first frame header.
-fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut at = 2;
-    loop {
-        if *bytes.get(at)? != 0xff {
-            return None;
-        }
-        let marker = *bytes.get(at + 1)?;
-        match marker {
-            0xff => at += 1,
-            0x01 | 0xd0..=0xd7 => at += 2,
-            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
-                return Some((be16(bytes, at + 7)?, be16(bytes, at + 5)?));
-            }
-            _ => at += 2 + usize::try_from(be16(bytes, at + 2)?).ok()?,
-        }
     }
 }
 
@@ -258,15 +180,6 @@ pub(super) mod tests {
         assert_eq!(sniff(b"GIF89a\x10\x00\x20\x00"), art("image/gif", 16, 32));
         let jpeg = b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08\x00\x30\x00\x40\x03";
         assert_eq!(sniff(jpeg), art("image/jpeg", 64, 48));
-        let riff = |chunk: &[u8]| [b"RIFF\0\0\0\0WEBP".as_slice(), chunk].concat();
-        let lossy = riff(b"VP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x40\x00\x30\x00");
-        assert_eq!(sniff(&lossy), art("image/webp", 64, 48));
-        // 64 x 48 as 14-bit sizes less one.
-        let bits: u32 = 63 | (47 << 14);
-        let lossless = riff(&[b"VP8L\0\0\0\0\x2f".as_slice(), &bits.to_le_bytes()].concat());
-        assert_eq!(sniff(&lossless), art("image/webp", 64, 48));
-        let extended = riff(b"VP8X\0\0\0\0\0\0\0\0\x3f\0\0\x2f\0\0");
-        assert_eq!(sniff(&extended), art("image/webp", 64, 48));
         assert_eq!(sniff(b"<svg/>"), None);
         assert_eq!(
             check_art(&png(512, 512, MAX_ART_BYTES)).map(|art| art.width),

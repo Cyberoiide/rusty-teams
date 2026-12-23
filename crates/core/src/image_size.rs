@@ -1,3 +1,5 @@
+/// The type and size of a picture, read from its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageInfo {
     pub content_type: &'static str,
     pub width: u32,
@@ -6,8 +8,12 @@ pub struct ImageInfo {
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+/// PNG, GIF, JPEG or WebP, whatever the sender said it was.
 pub fn sniff(bytes: &[u8]) -> Option<ImageInfo> {
-    png(bytes).or_else(|| gif(bytes)).or_else(|| jpeg(bytes))
+    png(bytes)
+        .or_else(|| gif(bytes))
+        .or_else(|| jpeg(bytes))
+        .or_else(|| webp(bytes))
 }
 
 fn be32(bytes: &[u8]) -> u32 {
@@ -15,7 +21,7 @@ fn be32(bytes: &[u8]) -> u32 {
 }
 
 fn png(bytes: &[u8]) -> Option<ImageInfo> {
-    if bytes.len() < 24 || !bytes.starts_with(PNG_SIGNATURE) {
+    if bytes.len() < 24 || !bytes.starts_with(PNG_SIGNATURE) || &bytes[12..16] != b"IHDR" {
         return None;
     }
     Some(ImageInfo {
@@ -74,6 +80,40 @@ fn jpeg(bytes: &[u8]) -> Option<ImageInfo> {
     None
 }
 
+fn le16(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from(u16::from_le_bytes(
+        bytes.get(at..at + 2)?.try_into().ok()?,
+    )))
+}
+
+fn le24(bytes: &[u8], at: usize) -> Option<u32> {
+    let three = bytes.get(at..at + 3)?;
+    Some(u32::from_le_bytes([three[0], three[1], three[2], 0]))
+}
+
+/// Lossy (`VP8 `), lossless (`VP8L`) or extended (`VP8X`).
+fn webp(bytes: &[u8]) -> Option<ImageInfo> {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return None;
+    }
+    let (width, height) = match bytes.get(12..16)? {
+        b"VP8 " if bytes.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => {
+            (le16(bytes, 26)? & 0x3fff, le16(bytes, 28)? & 0x3fff)
+        }
+        b"VP8L" if bytes.get(20) == Some(&0x2f) => {
+            let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+            ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+        }
+        b"VP8X" => (le24(bytes, 24)? + 1, le24(bytes, 27)? + 1),
+        _ => return None,
+    };
+    Some(ImageInfo {
+        content_type: "image/webp",
+        width,
+        height,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +149,22 @@ mod tests {
             (info.content_type, info.width, info.height),
             ("image/jpeg", 128, 64)
         );
+    }
+
+    #[test]
+    fn reads_webp_size() {
+        let size =
+            |bytes: &[u8]| sniff(bytes).map(|info| (info.content_type, info.width, info.height));
+        let riff = |chunk: &[u8]| [b"RIFF\0\0\0\0WEBP".as_slice(), chunk].concat();
+        let lossy = riff(b"VP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x40\x00\x30\x00");
+        assert_eq!(size(&lossy), Some(("image/webp", 64, 48)));
+        // 64 x 48 as 14-bit sizes less one.
+        let bits: u32 = 63 | (47 << 14);
+        let lossless = riff(&[b"VP8L\0\0\0\0\x2f".as_slice(), &bits.to_le_bytes()].concat());
+        assert_eq!(size(&lossless), Some(("image/webp", 64, 48)));
+        let extended = riff(b"VP8X\0\0\0\0\0\0\0\0\x3f\0\0\x2f\0\0");
+        assert_eq!(size(&extended), Some(("image/webp", 64, 48)));
+        assert_eq!(size(&riff(b"VP8Q")), None);
     }
 
     #[test]

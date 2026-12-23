@@ -12,7 +12,8 @@ const EDGE = 8;
 const QUERY = /(?:^|\s):([^\s:]{0,64})$/;
 
 let list = null;
-// `{ composer, start, end, query, matches, highlighted }` while the list is open.
+// `{ composer, start, end, query, matches, highlighted, moved }` while the list is open. `moved`:
+// an arrow key went through the list.
 let open = null;
 const watched = new WeakSet();
 
@@ -114,7 +115,13 @@ async function update(composer) {
   const now = queryAt(composer.input);
   if (!now || now.start !== at.start || now.end !== at.end || document.activeElement !== composer.input) return;
   const same = open && open.composer === composer && open.start === at.start && open.query === at.query;
-  open = { composer, ...at, matches: matches(at.query, table), highlighted: same ? open.highlighted : 0 };
+  open = {
+    composer,
+    ...at,
+    matches: matches(at.query, table),
+    highlighted: same ? open.highlighted : 0,
+    moved: same && open.moved,
+  };
   if (open.matches.length === 0) return close();
   open.highlighted = Math.min(open.highlighted, open.matches.length - 1);
   draw();
@@ -139,8 +146,14 @@ function keydown(event) {
   if (step) {
     const count = open.matches.length;
     open.highlighted = (open.highlighted + step + count) % count;
+    open.moved = true;
     draw();
   } else if (event.key === "Tab" || event.key === "Enter") {
+    // A lone `:` ends many a sentence ("Voici :"): Enter sends it, Tab does what it does.
+    if (!open.query && !open.moved) {
+      close();
+      return false;
+    }
     pick();
   } else if (event.key === "Escape") {
     close();
