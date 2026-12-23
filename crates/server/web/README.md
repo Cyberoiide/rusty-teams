@@ -84,6 +84,8 @@ import { app, handlers, headerTabs, live, messageActions, rail, views } from "..
 
 **`api(method, path, body)`**: JSON in and out; an upload sends its bytes as base64 in the JSON. Errors have `status` and `code`.
 
+**People search** for any feature (chat-list serves it): `GET /api/people?q=<text>` (1 to 100 characters) gives `{ "people": [{ "id", "name", "mail", "title" }] }`, at most 20: the people of stored chats first, then the directory's when Teams is signed in. `mail` and `title` may be `null`; `id` is the user id that `POST /api/chats` and the members routes take.
+
 **`ui.js`**: `menu(anchor, [{ label, icon, run, danger, checked, disabled }, null, { node }])`, `popup(anchor, node, onClose)`, `dialog({ title, body, actions: [{ label, primary, danger, disabled, run }], small, onClose })`, `await confirm({ title, text, action, danger })` (its button does nothing for 400 ms after it opens), `toast(text, { label, run })`, `await pickChats({ title, action, max, search: async (text) => rows })` (rows or `null`), `onLongPress(node, open)`. An anchor is an element or `{ x, y }`.
 
 **`pickEmoji(anchor)`** of `features/custom_emoji/picker.js` gives `{ glyph }`, `{ custom: name }` or `null`.
