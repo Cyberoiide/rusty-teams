@@ -424,10 +424,12 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     refresh,
     catchUp,
     reveal,
-    // After "mark as unread": the page would mark the chat read again at once.
-    keepUnread() {
-      keptUnread = true;
+    // After "mark as unread": the page would mark the chat read again at once. `false` when
+    // that did not work.
+    keepUnread(kept = true) {
+      keptUnread = kept;
       lastRead = null;
+      if (!kept) markRead();
     },
     // After a new chat list.
     listed() {
