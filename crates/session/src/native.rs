@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::app::{App, is_on_origin};
+use crate::public_host::{PublicResolver, is_public_target, public_client};
 use crate::request::{ApiResponse, Method, Request};
 use crate::scope::Scope;
 use crate::session::Session;
@@ -46,6 +47,8 @@ struct HeldToken {
 /// Sends requests from Rust; the app tab is asked only for an access token, which stays in memory until shortly before it expires.
 pub(crate) struct NativeHttp {
     client: reqwest::Client,
+    /// For `public_only` requests: public addresses and checked redirects.
+    public: reqwest::Client,
     tokens: Mutex<HashMap<TokenKey, HeldToken>>,
     /// One lookup per scope at a time: callers that miss together share its answer.
     lookups: Mutex<HashMap<TokenKey, Arc<tokio::sync::Mutex<()>>>>,
@@ -53,6 +56,9 @@ pub(crate) struct NativeHttp {
     /// it share the failure instead of each running a full lookup in turn.
     failed: Mutex<HashMap<TokenKey, (Instant, bool)>>,
     max_bytes: u64,
+    /// Answers the next requests instead of the network.
+    #[cfg(test)]
+    pub(crate) scripted: Mutex<std::collections::VecDeque<ApiResponse>>,
 }
 
 impl NativeHttp {
@@ -64,12 +70,16 @@ impl NativeHttp {
             .connector_layer(TimedConnectLayer)
             .build()
             .ok()?;
+        let public = public_client(timeout, PublicResolver).ok()?;
         Some(NativeHttp {
             client,
+            public,
             tokens: Mutex::new(HashMap::new()),
             lookups: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             max_bytes,
+            #[cfg(test)]
+            scripted: Mutex::default(),
         })
     }
 
@@ -221,7 +231,11 @@ impl NativeHttp {
             }
             answers.extend(join_all(pending).await);
         }
-        if answers.iter().any(|answer| answer.status == 401) {
+        let token_refused = requests
+            .iter()
+            .zip(&answers)
+            .any(|(request, answer)| answer.status == 401 && !request.public_only);
+        if token_refused {
             self.forget(scope);
         }
         Some(answers)
@@ -266,6 +280,10 @@ impl NativeHttp {
     }
 
     async fn execute(&self, request: &Request, credential: Option<&(App, String)>) -> ApiResponse {
+        #[cfg(test)]
+        if let Some(answer) = self.scripted.lock().unwrap().pop_front() {
+            return answer;
+        }
         match self.exchange(request, credential).await {
             Ok(response) => response,
             Err(error) => ApiResponse {
@@ -281,7 +299,16 @@ impl NativeHttp {
         request: &Request,
         credential: Option<&(App, String)>,
     ) -> reqwest::Result<ApiResponse> {
-        let mut builder = self.client.request(method(request.method), &request.url);
+        let client = if request.public_only {
+            let allowed = reqwest::Url::parse(&request.url).is_ok_and(|url| is_public_target(&url));
+            if !allowed {
+                return Ok(refused_not_public());
+            }
+            &self.public
+        } else {
+            &self.client
+        };
+        let mut builder = client.request(method(request.method), &request.url);
         let mut has_content_type = false;
         for (name, value) in &request.headers {
             has_content_type |= name.eq_ignore_ascii_case("content-type");
@@ -379,13 +406,26 @@ pub fn ensure_crypto_provider() {
     }
 }
 
+/// The answer to a `public_only` request that may not be sent.
+pub(crate) fn refused_not_public() -> ApiResponse {
+    ApiResponse {
+        status: 0,
+        body: Value::String("refused: only a public https host may answer this".to_owned()),
+        retry_after: None,
+    }
+}
+
 /// Page-only: websocket exchanges, tokens spliced into bodies, and app-origin calls that may rely on its cookies.
+/// An anonymous request needs no cookies, and its URL may be spelled in any way a parser accepts.
 fn eligible(request: &Request) -> bool {
     request.signalr.is_none()
         && request.augloop.is_none()
         && request.body_tokens.is_empty()
-        && request.url.starts_with("https://")
-        && !needs_page_cookies(&request.url)
+        && if request.anonymous {
+            reqwest::Url::parse(&request.url).is_ok_and(|url| url.scheme() == "https")
+        } else {
+            request.url.starts_with("https://") && !needs_page_cookies(&request.url)
+        }
 }
 
 fn needs_page_cookies(url: &str) -> bool {
@@ -498,6 +538,84 @@ mod tests {
         let answer = http.exchange(&Request::delete(&url), None).await.unwrap();
         assert_eq!(answer.status, 200);
         assert!(server.await.unwrap().contains("content-length: 0"));
+    }
+
+    /// Names nothing, so no test request leaves this machine.
+    struct NoAddress;
+
+    impl reqwest::dns::Resolve for NoAddress {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async { Err("no address".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_spelling_of_a_public_only_url_reaches_the_page() {
+        let tab = crate::test_tab::ScriptedTab::answering(Vec::new());
+        let config = crate::session::SessionConfig::default();
+        let session = Session::with_transport(tab.clone(), config).await.unwrap();
+        let mut http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        http.public = public_client(Duration::from_secs(5), NoAddress).unwrap();
+        for url in [
+            "HTTPS://evil.example/a.png",
+            "https:/evil.example/a.png",
+            "https:\\\\evil.example/a.png",
+            " https://evil.example/a.png",
+            "https://teams.cloud.microsoft/v2/",
+        ] {
+            let request = public_only(url);
+            let answers = http
+                .run(&session, &[&request], &Scope::graph("x"), false)
+                .await;
+            assert_eq!(answers.expect(url)[0].status, 0, "{url}");
+        }
+        assert!(tab.expressions().is_empty());
+    }
+
+    fn public_only(url: &str) -> Request {
+        Request {
+            public_only: true,
+            ..Request::anonymous_binary_get(url, Vec::new())
+        }
+    }
+
+    /// File transfers may go through a proxy or a network with private addresses.
+    #[tokio::test]
+    async fn a_file_transfer_uses_the_normal_client_without_a_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = vec![0; 4096];
+                let read = socket.read(&mut head).await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                heads.push(String::from_utf8_lossy(&head[..read]).to_lowercase());
+            }
+            heads
+        });
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let credential = (App::Teams, "secret".to_owned());
+        // The strict client refuses this address.
+        let refused = http.execute(&public_only(&url), None).await;
+        assert_eq!(refused.status, 0);
+        for request in [
+            Request::anonymous_binary_get(&url, Vec::new()),
+            Request::anonymous_bytes(Method::Put, &url, Vec::new(), "b2s=".to_owned()),
+        ] {
+            let answer = http.execute(&request, Some(&credential)).await;
+            assert_eq!(answer.status, 200, "{:?}", answer.body);
+        }
+        for head in server.await.unwrap() {
+            assert!(!head.contains("authorization"), "{head}");
+        }
     }
 
     #[test]

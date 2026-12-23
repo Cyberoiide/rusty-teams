@@ -38,6 +38,14 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
         "server/web/features/message_actions/message_actions.js",
         "message link the page copies",
     ),
+    (
+        "server/web/features/message_content/card.js",
+        "host check of the message link the page opens",
+    ),
+    (
+        "server/src/web/features/message_content/demo.rs",
+        "demo data",
+    ),
     ("core/src/call_event.rs", "recording link host check"),
     ("core/src/external_image.rs", "GIF host check"),
     ("app-call-model/src/agenda.rs", "demo join link"),

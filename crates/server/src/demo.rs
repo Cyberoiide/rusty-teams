@@ -13,7 +13,7 @@ pub const ME: (&str, &str) = (ME_ID, ME_NAME);
 const GAP_MINUTES: i64 = 7;
 pub const NO_REACTIONS: &str = "[]";
 /// Drawn for every picture of a demo message: the demo URLs lead nowhere.
-const PLACEHOLDER_IMAGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270"><rect width="480" height="270" fill="#5b5fc7"/><path d="M40 230 L160 120 L240 180 L320 90 L440 230 Z" fill="#ffffff" fill-opacity="0.5"/></svg>"##;
+pub const PLACEHOLDER_IMAGE: &[u8] = include_bytes!("demo-picture.png");
 const IMAGE_CACHE_BYTES: u64 = 1 << 20;
 
 /// One message: sender, HTML body, reactions as stored JSON.
@@ -302,8 +302,8 @@ pub fn save_messages(store: &Store, messages: &[MessageRecord]) -> store::Result
         store.put_image(
             &ImageRecord {
                 key: image.key().to_owned(),
-                bytes: PLACEHOLDER_IMAGE.as_bytes().to_vec(),
-                content_type: "image/svg+xml".to_owned(),
+                bytes: PLACEHOLDER_IMAGE.to_vec(),
+                content_type: "image/png".to_owned(),
                 fetched_at: Utc::now(),
             },
             IMAGE_CACHE_BYTES,
