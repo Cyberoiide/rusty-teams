@@ -1198,6 +1198,7 @@ impl Remote for Handle {
             send_at,
             html: html.to_owned(),
             delivery_state: None,
+            has_files: false,
         })
     }
 
@@ -1215,6 +1216,7 @@ impl Remote for Handle {
                     send_at: *send_at,
                     html: html.clone(),
                     delivery_state: None,
+                    has_files: false,
                 },
             )
             .collect())

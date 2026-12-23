@@ -52,6 +52,7 @@ fn demo_draft(inner_thread_id: &str, html: &str, send_at: DateTime<Utc>) -> Sche
         send_at,
         html: html.to_owned(),
         delivery_state: None,
+        has_files: false,
     }
 }
 
