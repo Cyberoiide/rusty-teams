@@ -181,6 +181,9 @@ export function toast(text, action) {
     node.append(button);
   }
   document.body.append(node);
+  // Above an open dialog, which would hide it.
+  node.popover = "manual";
+  node.showPopover?.();
   setTimeout(() => node.remove(), TOAST_MS);
 }
 
