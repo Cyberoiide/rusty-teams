@@ -199,6 +199,10 @@ export default async function ({ mock, page, check, quiet, start, openChat, clos
   await quiet();
   is("a chat the list shows muted: no sound", await played(), []);
   await banners();
+  notify("call", "c3");
+  await quiet();
+  is("but a call from it rings, as in Teams", await played(), [LENGTHS.call]);
+  await banners();
 
   // The banner.
   notify("message", "c2", { title: "Mara Lindqvist", body: "Is the room free at three?" });
