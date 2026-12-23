@@ -1,28 +1,45 @@
-//! The chat list: `GET /api/sidebar` and its sections.
+//! The chat list: `GET /api/sidebar` and its sections, and what the list does with a chat:
+//! create, change, leave, members, sections, search, presence, own status, quick views.
 //!
 //! Hooks of every feature are in `mod.rs`; crates/server/web/README.md shows them.
 
+mod chats;
+mod quick;
+mod search;
+mod status;
+
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::State;
-use axum::response::Response;
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
+use chatsvc::{
+    ForcedAvailability, HistoryShare, PresenceStatus, PresenceUpdate, RealtimeEvent, StatusNote,
+    TrouterEndpoint,
+};
 use serde_json::{Value, json};
-use store::{ChatRecord, FolderRecord, Store};
-use teams_core::ChatSection;
+use store::{ChatRecord, FolderRecord, MemberRecord, MessageImportance, Store};
+use teams_core::{BoxFuture, ChatSection, CoreEvent, FolderChange, Presence, Result, SavedMessage};
 
 use super::for_engines;
-use crate::web::WebState;
-use crate::web::api::{failed, json, time};
+use crate::web::api::{changed, failed, json, time, write_failed};
 use crate::web::spans::segment;
+use crate::web::teams::lock;
+use crate::web::{Change, WebState};
 
 const FACES: usize = 2;
 const FAVORITES: &str = "Favorites";
 const OTHER_CHATS: &str = "Other chats";
 const MUTED: &str = "Muted";
 const OTHERS_ID: &str = "others";
+/// The `kind` of each section for the page; folder is one the user made.
+const FAVORITES_KIND: &str = "favorites";
+const FOLDER_KIND: &str = "folder";
+const OTHERS_KIND: &str = "others";
+const MUTED_KIND: &str = "muted";
 const MUTED_ID: &str = "muted_chats";
 const DELETED: &str = "Message deleted";
 
@@ -30,18 +47,314 @@ pub struct Feature;
 
 impl super::Feature for Feature {
     fn routes(&self) -> Router<Arc<WebState>> {
-        Router::new().route("/api/sidebar", get(sidebar))
+        Router::new()
+            .route("/api/sidebar", get(sidebar))
+            .route("/api/search", get(search::search))
+            .route("/api/people", get(search::people_route))
+            .route("/api/chats", post(chats::create))
+            .route("/api/chats/older", get(chats::older))
+            .route("/api/chats/{id}", patch(chats::change).delete(chats::leave))
+            .route(
+                "/api/chats/{id}/members",
+                get(chats::members).post(chats::add_members),
+            )
+            .route(
+                "/api/chats/{id}/members/{user}",
+                axum::routing::delete(chats::remove_member),
+            )
+            .route("/api/folders", post(chats::create_folder))
+            .route(
+                "/api/folders/{folder}",
+                patch(chats::rename_folder).delete(chats::delete_folder),
+            )
+            .route(
+                "/api/folders/{folder}/chats/{id}",
+                put(chats::move_chat).delete(chats::unfile_chat),
+            )
+            .route("/api/presence", get(status::presence))
+            .route("/api/status/own", get(status::own).put(status::set_own))
+            .route("/api/saved", get(quick::saved))
+            .route("/api/mentions", get(quick::mentions))
+    }
+
+    fn demo(&self, state: &Arc<WebState>) -> store::Result<()> {
+        crate::demo::add_chat(&state.store, &quick::MEETING)?;
+        Ok(())
+    }
+
+    fn start(&self, state: &Arc<WebState>) {
+        let Some(teams) = teams(state) else {
+            return;
+        };
+        let partners = unwatched_partners(state);
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(problem) = teams.refresh_own_status().await {
+                log::debug!("own status not read: {}", crate::loggable(&problem));
+            }
+            watch(&state, &*teams, partners).await;
+        });
+    }
+
+    fn realtime(&self, state: &Arc<WebState>, event: &RealtimeEvent) {
+        let Some(teams) = teams(state) else {
+            return;
+        };
+        match event {
+            RealtimeEvent::Presence(updates) => {
+                teams.apply_presence(updates);
+                if teams.concerns_me(updates) {
+                    tokio::spawn(async move {
+                        let _ = teams.refresh_own_status().await;
+                    });
+                }
+            }
+            RealtimeEvent::Endpoint(endpoint) => {
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move {
+                    if let Err(problem) = teams.presence_endpoint(endpoint).await {
+                        log::debug!("presence not subscribed: {}", crate::loggable(&problem));
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn core_event(&self, state: &Arc<WebState>, event: &CoreEvent) {
+        match event {
+            CoreEvent::PresenceChanged | CoreEvent::PresenceStatusChanged(_) => {
+                changed(
+                    state,
+                    Change::Event {
+                        kind: "presence",
+                        data: json!({}),
+                    },
+                );
+            }
+            CoreEvent::SidebarChanged => {
+                let Some(teams) = teams(state) else {
+                    return;
+                };
+                let partners = unwatched_partners(state);
+                if !partners.is_empty() {
+                    let state = state.clone();
+                    tokio::spawn(async move { watch(&state, &*teams, partners).await });
+                }
+            }
+            _ => {}
+        }
     }
 }
 
 /// The engine calls of this feature.
-pub trait Calls: Send + Sync {}
-for_engines!(impl Calls {});
+pub trait Calls: Send + Sync {
+    fn create_one_on_one<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Result<String>>;
+    fn create_group<'a>(
+        &'a self,
+        users: &'a [String],
+        topic: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String>>;
+    fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<graph::User>>>;
+    fn set_chat_muted<'a>(&'a self, chat: &'a str, muted: bool) -> BoxFuture<'a, Result<()>>;
+    fn hide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn unhide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn rename_chat<'a>(&'a self, chat: &'a str, topic: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn leave_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn add_chat_members<'a>(
+        &'a self,
+        chat: &'a str,
+        people: &'a [MemberRecord],
+        share: HistoryShare,
+    ) -> BoxFuture<'a, Result<()>>;
+    fn remove_chat_member<'a>(&'a self, chat: &'a str, user: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn change_folders(&self, change: FolderChange) -> BoxFuture<'_, Result<()>>;
+    fn move_to_folder<'a>(&'a self, chat: &'a str, folder: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn remove_from_folder<'a>(
+        &'a self,
+        chat: &'a str,
+        folder: &'a str,
+    ) -> BoxFuture<'a, Result<()>>;
+    fn refresh_own_status(&self) -> BoxFuture<'_, Result<PresenceStatus>>;
+    fn set_own_availability(&self, forced: Option<ForcedAvailability>)
+    -> BoxFuture<'_, Result<()>>;
+    fn set_own_status_note(&self, note: Option<StatusNote>) -> BoxFuture<'_, Result<()>>;
+    fn presence(&self, user: &str) -> Option<Presence>;
+    fn refresh_presence<'a>(&'a self, users: &'a [String]) -> BoxFuture<'a, Result<()>>;
+    fn watch_presence<'a>(&'a self, users: &'a [String]) -> BoxFuture<'a, Result<()>>;
+    fn apply_presence(&self, updates: &[PresenceUpdate]);
+    fn concerns_me(&self, updates: &[PresenceUpdate]) -> bool;
+    fn presence_endpoint(&self, endpoint: TrouterEndpoint) -> BoxFuture<'_, Result<()>>;
+    fn list_saved(&self) -> BoxFuture<'_, Result<Vec<SavedMessage>>>;
+    fn load_older_chats(&self) -> BoxFuture<'_, Result<usize>>;
+    fn has_older_chats(&self) -> bool;
+}
+
+for_engines!(impl Calls {
+    fn create_one_on_one<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(self.create_one_on_one(user))
+    }
+    fn create_group<'a>(
+        &'a self,
+        users: &'a [String],
+        topic: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(self.create_group(users, topic))
+    }
+    fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<graph::User>>> {
+        Box::pin(self.search_people(query))
+    }
+    fn set_chat_muted<'a>(&'a self, chat: &'a str, muted: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.set_chat_muted(chat, muted))
+    }
+    fn hide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.hide_chat(chat))
+    }
+    fn unhide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.unhide_chat(chat))
+    }
+    fn rename_chat<'a>(&'a self, chat: &'a str, topic: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.rename_chat(chat, topic))
+    }
+    fn leave_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.leave_chat(chat))
+    }
+    fn add_chat_members<'a>(
+        &'a self,
+        chat: &'a str,
+        people: &'a [MemberRecord],
+        share: HistoryShare,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.add_chat_members(chat, people, share))
+    }
+    fn remove_chat_member<'a>(
+        &'a self,
+        chat: &'a str,
+        user: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.remove_chat_member(chat, user))
+    }
+    fn change_folders(&self, change: FolderChange) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.change_folders(change))
+    }
+    fn move_to_folder<'a>(&'a self, chat: &'a str, folder: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.move_to_folder(chat, folder, None))
+    }
+    fn remove_from_folder<'a>(
+        &'a self,
+        chat: &'a str,
+        folder: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.remove_from_folder(chat, folder))
+    }
+    fn refresh_own_status(&self) -> BoxFuture<'_, Result<PresenceStatus>> {
+        Box::pin(self.refresh_own_status())
+    }
+    fn set_own_availability(
+        &self,
+        forced: Option<ForcedAvailability>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.set_own_availability(forced))
+    }
+    fn set_own_status_note(&self, note: Option<StatusNote>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.set_own_status_note(note))
+    }
+    fn presence(&self, user: &str) -> Option<Presence> {
+        self.presence(user)
+    }
+    fn refresh_presence<'a>(&'a self, users: &'a [String]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.refresh_presence(users))
+    }
+    fn watch_presence<'a>(&'a self, users: &'a [String]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.watch_presence(users))
+    }
+    fn apply_presence(&self, updates: &[PresenceUpdate]) {
+        self.apply_presence(updates)
+    }
+    fn concerns_me(&self, updates: &[PresenceUpdate]) -> bool {
+        self.concerns_me(updates)
+    }
+    fn presence_endpoint(&self, endpoint: TrouterEndpoint) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.presence_endpoint(endpoint))
+    }
+    fn list_saved(&self) -> BoxFuture<'_, Result<Vec<SavedMessage>>> {
+        Box::pin(self.list_saved())
+    }
+    fn load_older_chats(&self) -> BoxFuture<'_, Result<usize>> {
+        Box::pin(self.load_older_chats())
+    }
+    fn has_older_chats(&self) -> bool {
+        self.has_older_chats()
+    }
+});
 
 /// The engine; `None` before sign-in and in demo mode.
-#[allow(dead_code)]
 fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
     Some(state.engine.get()?.clone())
+}
+
+/// The answer to a write that changes the list: 204, and open pages fetch the list again.
+fn listed(state: &WebState, what: &str, result: Result<()>) -> Response {
+    match result {
+        Ok(()) => {
+            changed(state, Change::List);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(problem) => write_failed(what, &problem),
+    }
+}
+
+/// The partners whose presence is watched, so a list change asks Teams only for new ones.
+#[derive(Default)]
+struct Watched(Mutex<HashSet<String>>);
+
+fn unwatched_partners(state: &WebState) -> Vec<String> {
+    let watched = state.ext::<Watched>();
+    let mut watched = lock(&watched.0);
+    partners(&state.store)
+        .into_iter()
+        .filter(|user| watched.insert(user.clone()))
+        .collect()
+}
+
+async fn watch(state: &WebState, teams: &dyn Calls, users: Vec<String>) {
+    if users.is_empty() {
+        return;
+    }
+    if let Err(problem) = teams.watch_presence(&users).await {
+        log::debug!("presence not watched: {}", crate::loggable(&problem));
+        // The engine forgot them too: the next list change tries again.
+        let watched = state.ext::<Watched>();
+        let mut watched = lock(&watched.0);
+        for user in &users {
+            watched.remove(user);
+        }
+    }
+    if let Err(problem) = teams.refresh_presence(&users).await {
+        log::debug!("presence not read: {}", crate::loggable(&problem));
+    }
+}
+
+/// The other person of every stored one-on-one chat.
+fn partners(store: &Store) -> Vec<String> {
+    let me = store.meta("me_user_id").ok().flatten();
+    let Ok(sidebar) = store.sidebar() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    sidebar
+        .chats
+        .iter()
+        .filter_map(|chat| partner(chat, me.as_deref()))
+        .filter(|user| seen.insert(user.clone()))
+        .collect()
+}
+
+fn partner(chat: &ChatRecord, me: Option<&str>) -> Option<String> {
+    if !chat.kind.eq_ignore_ascii_case("oneOnOne") {
+        return None;
+    }
+    others(chat, me).find_map(|member| member.user_id.clone())
 }
 
 /// `GET /api/sidebar`
@@ -53,15 +366,22 @@ async fn sidebar(State(state): State<Arc<WebState>>) -> Response {
     };
     let me = store.meta("me_user_id").ok().flatten();
     let muted_section = teams_core::stored_section_settings(store).enabled(ChatSection::Muted);
+    let more = teams(&state).is_some_and(|teams| teams.has_older_chats());
     let sections: Vec<Value> = sections(&sidebar.chats, &folders, muted_section)
         .into_iter()
         .map(|section| {
             let chats: Vec<Value> = section
                 .chats
                 .iter()
-                .map(|chat| chat_row(chat, me.as_deref()))
+                .map(|chat| chat_row(store, chat, me.as_deref()))
                 .collect();
-            json!({"id": section.id, "title": section.title, "chats": chats})
+            json!({
+                "id": section.id,
+                "title": section.title,
+                "kind": section.kind,
+                "more": more && section.kind == OTHERS_KIND,
+                "chats": chats,
+            })
         })
         .collect();
     json(json!({ "sections": sections }))
@@ -95,6 +415,7 @@ fn folder_kind(kind: &str) -> FolderKind {
 struct Section<'a> {
     id: String,
     title: String,
+    kind: &'static str,
     chats: Vec<&'a ChatRecord>,
 }
 
@@ -126,9 +447,12 @@ fn sections<'a>(
     let mut built: Vec<Option<Section>> = folders
         .iter()
         .map(|folder| {
-            let title = match folder_kind(&folder.kind) {
-                FolderKind::Favorites if folder.name.trim().is_empty() => FAVORITES.to_owned(),
-                FolderKind::Favorites | FolderKind::UserCreated => folder.name.clone(),
+            let (title, kind) = match folder_kind(&folder.kind) {
+                FolderKind::Favorites if folder.name.trim().is_empty() => {
+                    (FAVORITES.to_owned(), FAVORITES_KIND)
+                }
+                FolderKind::Favorites => (folder.name.clone(), FAVORITES_KIND),
+                FolderKind::UserCreated => (folder.name.clone(), FOLDER_KIND),
                 FolderKind::Recent | FolderKind::Meeting | FolderKind::Muted => return None,
             };
             let chats = folder
@@ -140,6 +464,7 @@ fn sections<'a>(
             Some(Section {
                 id: folder.id.clone(),
                 title,
+                kind,
                 chats,
             })
         })
@@ -157,11 +482,13 @@ fn sections<'a>(
     let mut others = Some(Section {
         id: folder_id(FolderKind::Recent, OTHERS_ID),
         title: OTHER_CHATS.to_owned(),
+        kind: OTHERS_KIND,
         chats: rest,
     });
     let mut muted = (!muted.is_empty()).then(|| Section {
         id: folder_id(FolderKind::Muted, MUTED_ID),
         title: MUTED.to_owned(),
+        kind: MUTED_KIND,
         chats: muted,
     });
     let mut sections = Vec::new();
@@ -200,7 +527,7 @@ fn picture_key(chat: &ChatRecord) -> Option<String> {
 }
 
 /// The avatar keys of the faces and group pictures in the chat list, and my own.
-pub fn face_ids(store: &Store) -> Result<Vec<String>, store::Error> {
+pub fn face_ids(store: &Store) -> store::Result<Vec<String>> {
     let me = store.meta("me_user_id")?;
     let mut ids = Vec::new();
     for chat in store.sidebar()?.chats {
@@ -217,8 +544,30 @@ pub fn face_ids(store: &Store) -> Result<Vec<String>, store::Error> {
     Ok(ids)
 }
 
+/// Cached messages from others after the last read, at least 1 when unread, and the importance
+/// of the last one: `SyncEngine::unread_count` and `unread_importance` over the store alone.
+fn unread(store: &Store, chat: &ChatRecord, me: Option<&str>) -> (usize, &'static str) {
+    if !chat.unread {
+        return (0, "normal");
+    }
+    let me = me.unwrap_or_default();
+    let count = store
+        .count_messages_after(&chat.id, chat.last_read_at, me)
+        .unwrap_or(0)
+        .max(1);
+    let importance = store
+        .unread_last_message_importance(&chat.id, chat.last_read_at, me)
+        .unwrap_or_default();
+    let importance = match importance {
+        MessageImportance::Normal => "normal",
+        MessageImportance::High => "high",
+        MessageImportance::Urgent => "urgent",
+    };
+    (count, importance)
+}
+
 /// One chat-list row, with the preview rules of `preview_for` in `sidebar_model.rs`.
-fn chat_row(chat: &ChatRecord, me: Option<&str>) -> Value {
+fn chat_row(store: &Store, chat: &ChatRecord, me: Option<&str>) -> Value {
     let sender_id = chat
         .last_message_sender_id
         .as_deref()
@@ -250,6 +599,7 @@ fn chat_row(chat: &ChatRecord, me: Option<&str>) -> Value {
         .map(|member| json!({"id": member.user_id, "name": member.display_name}))
         .collect();
     let picture = picture_key(chat).map(|key| format!("/api/avatars/{}", segment(&key)));
+    let (unread_count, importance) = unread(store, chat, me);
     json!({
         "id": chat.id,
         "title": chat.display_title(),
@@ -262,6 +612,10 @@ fn chat_row(chat: &ChatRecord, me: Option<&str>) -> Value {
         "muted": chat.muted,
         "members": members,
         "picture": picture,
+        "unread_count": unread_count,
+        "importance": importance,
+        "partner": partner(chat, me),
+        "member_count": chat.members.len(),
     })
 }
 
@@ -310,6 +664,66 @@ mod tests {
             .unwrap();
         assert_eq!(lea["own_preview"], true);
         assert_eq!(lea["preview_sender"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn rows_carry_unread_counts_importance_and_partners() {
+        let store = demo_store();
+        let priya = "19:demo-priya@unq.gbl.spaces";
+        let mut urgent = store
+            .messages(priya, None, 5)
+            .unwrap()
+            .into_iter()
+            .max_by_key(|message| message.created_at)
+            .unwrap();
+        urgent.importance = MessageImportance::Urgent;
+        store.upsert_messages(&[urgent]).unwrap();
+        let (addr, cookie) = start(store).await;
+        let sidebar = get_json(addr, "/api/sidebar", &cookie).await;
+        let sections = sidebar["sections"].as_array().unwrap();
+        let kinds: Vec<&str> = sections
+            .iter()
+            .map(|section| section["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["favorites", "folder", "others"]);
+        assert!(sections.iter().all(|section| section["more"] == false));
+        let rows: Vec<&Value> = sections
+            .iter()
+            .flat_map(|section| section["chats"].as_array().unwrap())
+            .collect();
+        let row = |title: &str| *rows.iter().find(|row| row["title"] == title).unwrap();
+        let atlas = row("Atlas core team");
+        assert_eq!(
+            (
+                &atlas["unread_count"],
+                &atlas["importance"],
+                &atlas["partner"]
+            ),
+            (&json!(3), &json!("normal"), &Value::Null)
+        );
+        assert_eq!(atlas["member_count"], 4);
+        let priya = row("Priya Nair");
+        assert_eq!(priya["unread_count"], 2);
+        assert_eq!(priya["importance"], "urgent");
+        assert_eq!(priya["partner"], "demo-priya");
+        let lunch = row("Lunch crew");
+        assert_eq!(
+            (&lunch["unread_count"], &lunch["importance"]),
+            (&json!(0), &json!("normal"))
+        );
+    }
+
+    #[test]
+    fn partners_are_the_other_person_of_one_on_one_chats() {
+        let found = partners(&demo_store());
+        for partner in ["demo-jonas", "demo-lea", "demo-mara", "demo-priya"] {
+            assert_eq!(
+                found.iter().filter(|id| *id == partner).count(),
+                1,
+                "{partner}"
+            );
+        }
+        assert!(!found.contains(&"demo-me".to_owned()));
     }
 
     fn chat(id: &str, muted: bool) -> ChatRecord {
@@ -398,6 +812,11 @@ mod tests {
             .map(|section| section.title)
             .collect();
         assert_eq!(titles, ["Muted", "fav", "Other chats", "work"]);
+        let kinds: Vec<&str> = sections(&chats, &folders, true)
+            .into_iter()
+            .map(|section| section.kind)
+            .collect();
+        assert_eq!(kinds, ["muted", "favorites", "others", "folder"]);
     }
 
     #[test]
