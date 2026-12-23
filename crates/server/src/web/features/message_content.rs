@@ -136,7 +136,7 @@ fn file_kind(kind: FileKind) -> &'static str {
     }
 }
 
-fn files(record: &MessageRecord) -> Value {
+pub(super) fn files(record: &MessageRecord) -> Value {
     let files: Vec<Value> = teams_core::files(record)
         .iter()
         .map(|file| {

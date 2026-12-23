@@ -434,7 +434,7 @@ fn demo_mentions(chat: &str, q: &str) -> Value {
 }
 
 /// Teams HTML as the plain text a page shows.
-fn plain_text(html: &str) -> String {
+pub(super) fn plain_text(html: &str) -> String {
     Draft::from_spans(&html_to_spans(html))
         .trimmed()
         .plain_text()
@@ -470,7 +470,7 @@ fn compose_action(action: &str, prompt: Option<&str>) -> Option<ComposeAction> {
 
 /// Copilot answers without a licence as it does for a refused token: HTTP 401 or 403, or an
 /// "Unauthorized" error in its socket answer (`compose_copilot::failure_reason`).
-fn copilot_refused(problem: &teams_core::Error) -> bool {
+pub(super) fn copilot_refused(problem: &teams_core::Error) -> bool {
     use teams_core::Error;
     match problem {
         Error::Graph(graph::Error::Session(session::Error::Api { status, .. })) => {

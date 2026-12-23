@@ -41,7 +41,7 @@ const httpsHref = (url) => {
   return href && href.startsWith("https:") ? href : null;
 };
 
-function fileCard(file) {
+export function fileCard(file) {
   const kind = KINDS[file.kind] ? file.kind : "other";
   const [label, words] = KINDS[kind];
   const subtitle = typeof file.size === "number" ? `${words} · ${sizeLabel(file.size)}` : words;
