@@ -73,9 +73,12 @@ fn clean_emails(addresses: &[String], limit: usize) -> Result<Vec<String>, Strin
     Ok(cleaned)
 }
 
+/// The attendees and the window an availability lookup asks for.
+type AvailabilityRequest = (Vec<String>, DateTime<Utc>, DateTime<Utc>);
+
 pub fn availability_request(
     params: &FindAvailabilityParams,
-) -> Result<(Vec<String>, DateTime<Utc>, DateTime<Utc>), String> {
+) -> Result<AvailabilityRequest, String> {
     if params.end <= params.start {
         return Err("end must be after start".to_owned());
     }

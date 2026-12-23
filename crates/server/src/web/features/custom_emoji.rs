@@ -668,9 +668,14 @@ fn parse_key(key: &str) -> Option<(Option<String>, Option<&str>)> {
 /// emoji, blank text and line breaks, counting the emoji.
 fn mark_art(spans: &mut Value, emoji: &mut usize) -> bool {
     match spans {
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(true, |only, item| mark_art(item, emoji) && only),
+        // Every item is marked, also after one that is not an emoji.
+        Value::Array(items) => {
+            let mut only = true;
+            for item in items {
+                only &= mark_art(item, emoji);
+            }
+            only
+        }
         Value::Object(span) => {
             let kind = span.get("t").and_then(Value::as_str).unwrap_or_default();
             match kind {

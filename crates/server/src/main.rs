@@ -1,3 +1,6 @@
+// A handler's error is the `Response` it answers with, as axum handlers return it.
+#![allow(clippy::result_large_err)]
+
 mod deliver;
 mod demo;
 mod signin;
@@ -602,7 +605,7 @@ mod tests {
         let import = Arguments::try_parse_from(["teams-server", "import-emoji", "lite.sqlite"]);
         assert!(matches!(
             import.unwrap().command,
-            Some(Command::ImportEmoji { file }) if file == PathBuf::from("lite.sqlite")
+            Some(Command::ImportEmoji { file }) if file == std::path::Path::new("lite.sqlite")
         ));
     }
 

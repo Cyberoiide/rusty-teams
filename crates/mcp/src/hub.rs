@@ -2705,7 +2705,7 @@ mod tests {
         let (hub, _ui, store) = hub_with(open_policy());
         react(&hub, "c1", "m1");
         let second = react(&hub, "c1", "m1");
-        assert_eq!(hub.pending_reactions("c1"), [second.clone()]);
+        assert_eq!(hub.pending_reactions("c1"), std::slice::from_ref(&second));
         assert_eq!(store.pending_agent_reactions().unwrap().len(), 1);
         assert!(matches!(
             hub.lock().events[0].kind,
@@ -2791,7 +2791,10 @@ mod tests {
         let (sender, mut receiver) = unbounded_channel();
         let restored = AgentHub::new(store, open_policy(), sender);
         restored.restore_pending().unwrap();
-        assert_eq!(restored.pending_reactions("c1"), [reaction.clone()]);
+        assert_eq!(
+            restored.pending_reactions("c1"),
+            std::slice::from_ref(&reaction)
+        );
         assert_eq!(
             receiver.try_recv().unwrap(),
             UiEvent::ReactionProposalChanged(reaction)

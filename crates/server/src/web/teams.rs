@@ -260,7 +260,10 @@ impl From<Result<String>> for Sent {
 
 /// The sends the page named, by chat and id, with their answers.
 #[derive(Default)]
-pub struct Sends(Mutex<VecDeque<((String, String), watch::Receiver<Option<Sent>>)>>);
+pub struct Sends(Mutex<VecDeque<NamedSend>>);
+
+/// `(chat, id)` and the answer of that send.
+type NamedSend = ((String, String), watch::Receiver<Option<Sent>>);
 
 /// Runs `work` once, in its own task: a phone that drops the connection does not cancel it.
 /// Browsers repeat a POST by themselves when a kept-alive connection breaks before the answer. The

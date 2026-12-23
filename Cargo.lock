@@ -363,7 +363,6 @@ dependencies = [
  "chatsvc",
  "chrono",
  "gpui-kit",
- "image",
  "log",
  "mcp",
  "serde",

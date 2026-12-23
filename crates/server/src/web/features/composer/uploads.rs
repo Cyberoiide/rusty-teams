@@ -385,7 +385,7 @@ mod tests {
         assert!(fits(10, 90, 100));
         assert!(!fits(11, 90, 100));
         assert!(!fits(usize::MAX, 1, usize::MAX));
-        assert!(BODY_LIMIT > MAX_UPLOAD_BYTES / 3 * 4);
+        const { assert!(BODY_LIMIT > MAX_UPLOAD_BYTES / 3 * 4) };
     }
 
     #[test]

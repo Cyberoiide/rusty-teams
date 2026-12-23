@@ -625,6 +625,32 @@ async fn wait_for_image(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>
     .await;
 }
 
+fn new_event(draft: MeetingDraft, names: Vec<Option<String>>) -> NewEvent {
+    NewEvent {
+        subject: draft.subject,
+        start: draft.start,
+        end: draft.end,
+        local_start: draft.start.naive_utc(),
+        local_end: draft.end.naive_utc(),
+        time_zone_name: None,
+        day_shift: 0,
+        attendees: draft
+            .attendees
+            .into_iter()
+            .zip(names.into_iter().chain(std::iter::repeat(None)))
+            .map(|(address, name)| Attendee {
+                name: name.unwrap_or_else(|| address.clone()),
+                address,
+            })
+            .collect(),
+        repeat: Repeat::Never,
+        details: draft.description,
+        show_as: ShowAs::Busy,
+        rooms: Vec::new(),
+        location: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -807,7 +833,9 @@ mod tests {
             &["Ada".to_owned(), "Bo".to_owned()],
             false,
         );
-        assert_eq!(both, [vec![0..4], vec![9..12]]);
+        #[allow(clippy::single_range_in_vec_init)] // one mention is one range
+        let expected = [vec![0..4], vec![9..12]];
+        assert_eq!(both, expected);
     }
 
     #[test]
@@ -822,31 +850,5 @@ mod tests {
             .unwrap();
         assert_eq!(source.image_dimensions(&png), Some((3, 2)));
         assert_eq!(source.image_dimensions(b"nope"), None);
-    }
-}
-
-fn new_event(draft: MeetingDraft, names: Vec<Option<String>>) -> NewEvent {
-    NewEvent {
-        subject: draft.subject,
-        start: draft.start,
-        end: draft.end,
-        local_start: draft.start.naive_utc(),
-        local_end: draft.end.naive_utc(),
-        time_zone_name: None,
-        day_shift: 0,
-        attendees: draft
-            .attendees
-            .into_iter()
-            .zip(names.into_iter().chain(std::iter::repeat(None)))
-            .map(|(address, name)| Attendee {
-                name: name.unwrap_or_else(|| address.clone()),
-                address,
-            })
-            .collect(),
-        repeat: Repeat::Never,
-        details: draft.description,
-        show_as: ShowAs::Busy,
-        rooms: Vec::new(),
-        location: None,
     }
 }
