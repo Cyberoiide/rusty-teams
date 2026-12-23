@@ -23,7 +23,8 @@ composerButtons.push({
     const moved = PHONE.matches
       ? shown(composerButtons, composer)
           .filter((entry) => entry.id !== "plus" && !buttonOf(composer, entry.id)?.hidden)
-          .map((entry) => ({ label: entry.label, icon: String(entry.icon).endsWith("_color") ? null : entry.icon, run: () => guard(() => entry.run(composer, button)) }))
+          .map((entry) => ({ label: entry.label, // A menu masks its icons: a colour logo becomes one blot, so it gets a plain glyph.
+          icon: String(entry.icon).endsWith("_color") ? "edit_note" : entry.icon, run: () => guard(() => entry.run(composer, button)) }))
       : [];
     menu(button, [...moved, ...(moved.length > 0 ? [null] : []), { label: "Schedule message", icon: "schedule_send", run: () => openSchedule(composer) }]);
   },

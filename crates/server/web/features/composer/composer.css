@@ -409,6 +409,7 @@
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
+  align-content: start;
   gap: 6px;
   align-content: start;
 }
@@ -638,9 +639,9 @@
     height: 40px;
   }
 
+  /* The two 40 px buttons leave a name room only on a full line. */
   .composer-chip-file {
-    width: calc(50% - 4px);
-    min-width: 160px;
+    width: 100%;
   }
 
   .composer-chip-picture {
