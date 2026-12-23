@@ -131,7 +131,10 @@ export function newChat(people = []) {
   const name = textInput("Group name (optional)");
   let buttons = [];
   const field = peopleField(update);
-  const sender = postOnce("The chat may have been created. If it is not there, close this and start again.");
+  const sender = postOnce(
+    "The chat may have been created. If it is not there, close this and start again.",
+    "The chat may have been created. Check the chat list before you start it again.",
+  );
 
   function update() {
     const count = field.picked().length;

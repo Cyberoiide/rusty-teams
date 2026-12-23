@@ -10,7 +10,10 @@ export function routes(mock) {
   mock.route("GET", "/api/status/own", () => ({ body: OWN }));
 }
 
-export default async function ({ mock, page, check, quiet, hold, start, count }) {
+export default async function ({ mock, page, check, quiet: settle, hold, start, count }) {
+  // Calls a check holds back on purpose, for every wait of the helpers below.
+  let holding = 0;
+  const quiet = (held = 0) => settle(Math.max(held, holding));
   mock.chats.c1.row = { partner: "u1", importance: "urgent", unread_count: 120, member_count: 2 };
   mock.chats.g1 = chat("g1", "Garden Group", (i) => text(`garden ${i}`), {
     kind: "group",
@@ -358,11 +361,31 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
       await click();
     }
     await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).close());
+    // Opened again for the same while it runs: it waits on the one under way.
+    holding = 1;
+    await closeAll();
+    await open();
+    await click();
+    await quiet();
+    const waits = await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).querySelector(".dialog-button.primary").disabled);
+    await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).close());
+    holding = 0;
     answer.release({ status: 504, body: { error: "maybe sent" } });
     await quiet();
     const toast = await ev(() => document.querySelector(".toast:popover-open")?.textContent);
     const posts = mock.take().filter((call) => call.line.startsWith("POST ")).length;
-    check(`closed while it runs, "${button}" still warns, and ran once`, toast?.startsWith(words) && posts === 1, [toast, posts]);
+    check(
+      `closed while it runs, "${button}" still warns for a closed dialog, and ran once when started again`,
+      toast?.startsWith(words) && !toast.includes("close this") && posts === 1 && waits === true,
+      [toast, posts, waits],
+    );
+    // Settled: the next try is a request of its own.
+    await open();
+    mock.take();
+    await click();
+    await quiet();
+    const after = mock.take().filter((call) => call.line.startsWith("POST ")).length;
+    check(`after the answer, "${button}" sends again`, after === 1, after);
     undo();
     await closeAll();
   };
