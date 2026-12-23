@@ -50,6 +50,11 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
         "server/src/web/features/composer/fun.rs",
         "GIF host check, demo data",
     ),
+    (
+        "server/web/features/calendar/event.js",
+        "host check of the meeting link the page opens",
+    ),
+    ("server/src/web/features/calendar/demo.rs", "demo join link"),
     ("core/src/call_event.rs", "recording link host check"),
     ("core/src/external_image.rs", "GIF host check"),
     ("app-call-model/src/agenda.rs", "demo join link"),
