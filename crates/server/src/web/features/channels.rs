@@ -1089,11 +1089,12 @@ mod tests {
             "{}",
             stored["m9001"].body_html
         );
-        let (status, _) = write(addr, "POST", &path, &cookie, r#"{"text":"hi"}"#).await;
+        let (status, _) = write(addr, "POST", &path, &cookie, r#"{"text":"hi","id":"two"}"#).await;
         assert!(status.starts_with("HTTP/1.1 201"), "{status}");
         assert!(fake.calls().iter().any(|call| call == "post subject=None"));
         let unknown = "/api/channels/nope/posts";
-        let (status, _) = write(addr, "POST", unknown, &cookie, r#"{"text":"hi"}"#).await;
+        let hi = r#"{"text":"hi","id":"three"}"#;
+        let (status, _) = write(addr, "POST", unknown, &cookie, hi).await;
         assert!(status.starts_with("HTTP/1.1 404"), "{status}");
     }
 

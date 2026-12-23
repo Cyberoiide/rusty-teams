@@ -790,7 +790,14 @@ mod tests {
         let fake = Arc::new(crate::web::fake::Fake::default());
         let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
         // The fake engine has no folder source: no clear answer, not a crash.
-        let made = write(addr, "POST", "/api/folders", &cookie, r#"{"name":"Work"}"#).await;
+        let made = write(
+            addr,
+            "POST",
+            "/api/folders",
+            &cookie,
+            r#"{"name":"Work","id":"f1"}"#,
+        )
+        .await;
         assert_eq!(status(&made), "504");
         let older = get_json(addr, "/api/chats/older", &cookie).await;
         assert_eq!(older, json!({"loaded": 0, "more": false}));

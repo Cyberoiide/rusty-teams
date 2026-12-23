@@ -316,10 +316,10 @@ mod tests {
     const DEMO: &str = "/api/chats/demo-1/uploads";
 
     pub fn body(kind: &str, name: &str, bytes: &[u8]) -> String {
-        format!(
+        crate::web::testing::with_id(&format!(
             r#"{{"kind":"{kind}","name":"{name}","data":"{}"}}"#,
             STANDARD.encode(bytes)
-        )
+        ))
     }
 
     fn upload_id(answer: &str) -> String {

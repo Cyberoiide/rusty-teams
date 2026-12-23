@@ -107,6 +107,8 @@ pub enum Failure {
     Teams,
     /// A mention of the message finds no place in its text.
     Mentions,
+    /// A write without the `id` that tells a repeat from a new write.
+    NoId,
 }
 
 impl From<&Error> for Failure {
@@ -256,33 +258,36 @@ impl From<Result<String>> for Sent {
     }
 }
 
-/// The sends the page named, with their answers.
+/// The sends the page named, by chat and id, with their answers.
 #[derive(Default)]
-pub struct Sends(Mutex<VecDeque<(String, watch::Receiver<Option<Sent>>)>>);
+pub struct Sends(Mutex<VecDeque<((String, String), watch::Receiver<Option<Sent>>)>>);
 
 /// Runs `work` once, in its own task: a phone that drops the connection does not cancel it.
 /// Browsers repeat a POST by themselves when a kept-alive connection breaks before the answer. The
-/// page names each send with an `id`, and a repeated one gets the answer of the first; its own
-/// `work` is dropped, so nothing may happen outside it. Open pages are told that `chat` changed, unless it is `""`.
+/// page names each send with an `id`, and a repeat in the same `chat` gets the answer of the first;
+/// its own `work` is dropped, so nothing may happen outside it. Without an `id` nothing runs.
+/// Open pages are told that `chat` changed, unless it is `""`.
 pub async fn send_once(
     state: &Arc<WebState>,
     chat: &str,
     id: Option<String>,
     work: impl Future<Output = Sent> + Send + 'static,
 ) -> Sent {
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return Sent::No(Failure::NoId);
+    };
+    let key = (chat.to_owned(), id);
     let mut answer = {
         let mut sends = lock(&state.sends.0);
-        let known = sends.iter().find(|(seen, _)| Some(seen) == id.as_ref());
+        let known = sends.iter().find(|(seen, _)| *seen == key);
         match known.map(|(_, answer)| answer.clone()) {
             Some(answer) => answer,
             None => {
                 let (tell, answer) = watch::channel(None);
-                if let Some(id) = id {
-                    if sends.len() == RECENT_SENDS {
-                        sends.pop_front();
-                    }
-                    sends.push_back((id, answer.clone()));
+                if sends.len() == RECENT_SENDS {
+                    sends.pop_front();
                 }
+                sends.push_back((key, answer.clone()));
                 let (state, chat) = (state.clone(), chat.to_owned());
                 tokio::spawn(async move {
                     let sent = work.await;
@@ -320,12 +325,36 @@ mod tests {
         let mut changes = state.changes.subscribe();
         let made = || async { Sent::Yes { id: "x".to_owned() } };
         assert!(matches!(
-            send_once(&state, "", None, made()).await,
+            send_once(&state, "", Some("1".to_owned()), made()).await,
             Sent::Yes { .. }
         ));
         assert!(changes.try_recv().is_err());
-        send_once(&state, "c", None, made()).await;
+        send_once(&state, "c", Some("1".to_owned()), made()).await;
         assert!(matches!(changes.try_recv(), Ok(Change::Chat(chat)) if chat == "c"));
+    }
+
+    /// A repeat is the same id in the same chat; a write without an id never runs.
+    #[tokio::test]
+    async fn a_send_runs_once_per_chat_and_id() {
+        let state =
+            crate::web::testing::state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let made = || {
+            let runs = runs.clone();
+            async move {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Sent::Yes { id: "x".to_owned() }
+            }
+        };
+        for chat in ["a", "a", "b"] {
+            send_once(&state, chat, Some("1".to_owned()), made()).await;
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        for id in [None, Some(String::new())] {
+            let sent = send_once(&state, "a", id, made()).await;
+            assert_eq!(sent, Sent::No(Failure::NoId));
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

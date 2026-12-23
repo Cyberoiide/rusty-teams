@@ -700,7 +700,7 @@ async fn forward(
     if targets.is_empty() || targets.len() > MAX_FORWARD_TARGETS || distinct.len() < targets.len() {
         return error(StatusCode::BAD_REQUEST, "targets");
     }
-    if id.as_ref().is_some_and(|id| id.len() > MAX_SEND_ID_BYTES) {
+    if id.as_ref().is_none_or(|id| id.len() > MAX_SEND_ID_BYTES) {
         return error(StatusCode::BAD_REQUEST, "id");
     }
     if let Err(answer) = stored(&state, &chat_id, &message_id) {
@@ -1451,7 +1451,8 @@ mod tests {
             ("PUT", "/pin", "", "503"),
             ("POST", "/unread", "", "503"),
         ] {
-            let (got, _) = write(addr, method, &format!("{message}{path}"), &cookie, body).await;
+            let body = crate::web::testing::with_id(body);
+            let (got, _) = write(addr, method, &format!("{message}{path}"), &cookie, &body).await;
             assert!(
                 got.starts_with(&format!("HTTP/1.1 {status}")),
                 "{method} {path}: {got}"
@@ -1540,9 +1541,9 @@ mod tests {
         let (addr, cookie, _store, fake) = live().await;
         let path = format!("{LIVE}/messages/m2/reply");
         let body = |text: &str| {
-            format!(
+            crate::web::testing::with_id(&format!(
                 r#"{{"text":"{text}","mentions":[{{"kind":"user","id":"user-ada","text":"Ada"}}]}}"#
-            )
+            ))
         };
         let (got, answer) = write(addr, "POST", &path, &cookie, &body("**@Ada **")).await;
         assert!(got.starts_with("HTTP/1.1 400"), "{got}");
