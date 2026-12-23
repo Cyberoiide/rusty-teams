@@ -6,6 +6,7 @@ pub mod msal_key;
 mod native;
 mod page_script;
 pub mod personal_account;
+mod public_host;
 mod request;
 mod request_count;
 mod scope;
@@ -24,6 +25,7 @@ pub use events::{TabChannel, TabCommand, TabControl, TabEvent, TabEvents};
 pub use native::ensure_crypto_provider;
 pub use page_script::token_acquirer_script;
 pub use personal_account::is_consumer_token_refused;
+pub use public_host::is_public_address;
 pub use request::{
     ApiResponse, AugloopExchange, AugloopStage, BodyToken, Method, Request, SignalrExchange,
 };

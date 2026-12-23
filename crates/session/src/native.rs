@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::app::{App, is_on_origin};
+use crate::public_host::{PublicResolver, anonymous_client, is_anonymous_target};
 use crate::request::{ApiResponse, Method, Request};
 use crate::scope::Scope;
 use crate::session::Session;
@@ -46,6 +47,8 @@ struct HeldToken {
 /// Sends requests from Rust; the app tab is asked only for an access token, which stays in memory until shortly before it expires.
 pub(crate) struct NativeHttp {
     client: reqwest::Client,
+    /// For anonymous requests only: public addresses and checked redirects.
+    anonymous: reqwest::Client,
     tokens: Mutex<HashMap<TokenKey, HeldToken>>,
     /// One lookup per scope at a time: callers that miss together share its answer.
     lookups: Mutex<HashMap<TokenKey, Arc<tokio::sync::Mutex<()>>>>,
@@ -64,8 +67,10 @@ impl NativeHttp {
             .connector_layer(TimedConnectLayer)
             .build()
             .ok()?;
+        let anonymous = anonymous_client(timeout, PublicResolver).ok()?;
         Some(NativeHttp {
             client,
+            anonymous,
             tokens: Mutex::new(HashMap::new()),
             lookups: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
@@ -281,7 +286,23 @@ impl NativeHttp {
         request: &Request,
         credential: Option<&(App, String)>,
     ) -> reqwest::Result<ApiResponse> {
-        let mut builder = self.client.request(method(request.method), &request.url);
+        let client = if request.anonymous {
+            let allowed =
+                reqwest::Url::parse(&request.url).is_ok_and(|url| is_anonymous_target(&url));
+            if !allowed {
+                return Ok(ApiResponse {
+                    status: 0,
+                    body: Value::String(
+                        "refused: not a host anonymous requests may reach".to_owned(),
+                    ),
+                    retry_after: None,
+                });
+            }
+            &self.anonymous
+        } else {
+            &self.client
+        };
+        let mut builder = client.request(method(request.method), &request.url);
         let mut has_content_type = false;
         for (name, value) in &request.headers {
             has_content_type |= name.eq_ignore_ascii_case("content-type");
