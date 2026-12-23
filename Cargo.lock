@@ -4326,6 +4326,7 @@ version = "0.10.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "log",
  "percent-encoding",
  "serde",
  "serde_json",

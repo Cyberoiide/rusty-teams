@@ -130,10 +130,24 @@ impl Graph {
                     ))
                 })
                 .collect();
-            let answers = self.session().batch(&requests, &scope).await?;
+            // A failed batch costs only the subfolders, never the folder list.
+            let answers = match self.session().batch(&requests, &scope).await {
+                Ok(answers) => answers,
+                Err(problem) => {
+                    match problem {
+                        session::Error::Api { status, .. } => {
+                            log::warn!("mail subfolders: Graph answered {status}")
+                        }
+                        _ => log::warn!("mail subfolders: Graph session failed"),
+                    }
+                    continue;
+                }
+            };
             for (id, answer) in chunk.iter().zip(answers) {
                 if answer.is_success() {
                     children.push(((*id).to_owned(), answer.body));
+                } else {
+                    log::warn!("mail subfolders: Graph answered {}", answer.status);
                 }
             }
         }
