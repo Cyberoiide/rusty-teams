@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use teams_core::{Draft, ScheduledDraft, html_to_spans};
 
+use super::super::custom_emoji;
 use super::{Calls, MAX_TEXT_CHARS, plain_text, teams};
 use crate::web::WebState;
 use crate::web::api::{error, json, not_found, refused, sent_answer, time, write_failed};
@@ -104,7 +105,10 @@ struct Scheduled {
 }
 
 /// The text as it goes out, or the answer to a body that is not one.
-fn read(body: &Bytes) -> std::result::Result<(String, Option<DateTime<Utc>>, Scheduled), Response> {
+fn read(
+    state: &WebState,
+    body: &Bytes,
+) -> std::result::Result<(String, Option<DateTime<Utc>>, Scheduled), Response> {
     let Ok(scheduled) = serde_json::from_slice::<Scheduled>(body) else {
         return Err(error(StatusCode::BAD_REQUEST, "text"));
     };
@@ -130,7 +134,12 @@ fn read(body: &Bytes) -> std::result::Result<(String, Option<DateTime<Utc>>, Sch
         return Err(error(StatusCode::BAD_REQUEST, "id"));
     }
     let html = send_html(&Draft::from_markdown(text).to_html());
-    Ok((html, at, scheduled))
+    // A scheduled draft names no AMS objects, so the others could not see the pictures.
+    match custom_emoji::has_codes(state, &html) {
+        Ok(false) => Ok((html, at, scheduled)),
+        Ok(true) => Err(error(StatusCode::BAD_REQUEST, "custom emoji")),
+        Err(failure) => Err(sent_answer(Sent::No(failure))),
+    }
 }
 
 /// `POST /api/chats/{id}/scheduled` `{ "text", "at", "id" }` → 201 `{"id"}`.
@@ -139,7 +148,7 @@ pub async fn create(
     Path(chat_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (html, at, scheduled) = match read(&body) {
+    let (html, at, scheduled) = match read(&state, &body) {
         Ok(read) => read,
         Err(answer) => return answer,
     };
@@ -177,7 +186,7 @@ pub async fn edit(
     Path((chat_id, draft_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let (html, at, _) = match read(&body) {
+    let (html, at, _) = match read(&state, &body) {
         Ok(read) => read,
         Err(answer) => return answer,
     };

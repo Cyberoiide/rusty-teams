@@ -13,7 +13,11 @@ const MAX_ROWS = 8;
 const TOUCH = window.matchMedia("(pointer: coarse)");
 const KEPT_KEY = "rt.drafts";
 const NOT_SENT = "Not sent. Try again.";
-const BAD_MENTION = "Not sent: a mention could not be placed. Pick it again.";
+// What to change, for a send that would fail again as it is, by the server's error code.
+export const SAID = {
+  mentions: "Not sent: a mention could not be placed. Remove the formatting around it, or its @.",
+  "custom emoji": "Custom emoji cannot go in a scheduled message.",
+};
 const SIGNED_OUT = "Not sent: Teams is not signed in.";
 const MAYBE_SENT = "This may have been sent. Check the chat before sending again. ";
 // The server's error codes that say the message went nowhere (web/api.rs, send_message, and the
@@ -26,6 +30,7 @@ const NOT_SENT_CODES = new Set([
   "uploads",
   "objects",
   "mentions",
+  "custom emoji",
   "at",
   "too big",
   "picture",
@@ -284,7 +289,7 @@ export function createComposer({
       const never = neverLeft(error);
       code = error.code ?? null;
       outcome = never ? "not sent" : "maybe sent";
-      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : code === "mentions" ? BAD_MENTION : NOT_SENT);
+      if (never || edits(mode)) problems.set(target, error.status === 503 ? SIGNED_OUT : SAID[code] || NOT_SENT);
       // An edit that is saved twice is the same edit, so it always comes back to be tried again.
       if (edits(mode)) {
         if (!modes.has(target)) modes.set(target, { ...mode, text });

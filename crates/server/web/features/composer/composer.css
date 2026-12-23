@@ -515,6 +515,10 @@
   font-weight: 600;
 }
 
+.composer-scheduled {
+  display: contents;
+}
+
 .composer-scheduled-line {
   flex: none;
   align-self: center;

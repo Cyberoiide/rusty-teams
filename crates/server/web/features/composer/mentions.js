@@ -26,6 +26,8 @@ const pickedIn = (key) => picks.get(key)?.list || [];
 const WORD = /[\p{L}\p{N}]/u;
 // What may stand before an `@` that opens a mention (core/src/mentions.rs `opens_mention`).
 const OPENS = /[\s([{"'<,:;]/;
+// The `:` that ends an emoji's `:name:` goes with it.
+const EMOJI_BEFORE = /:[a-z0-9][a-z0-9_+-]{0,63}:$/;
 // Code and links, where the server names nobody.
 const UNNAMED = /```[\s\S]*?(?:```|$)|`[^`\n]+`|\[[^\]\n]*\]\([^)\n]*\)/g;
 
@@ -71,8 +73,8 @@ export function mentionsIn(composer) {
   return pickedIn(composer.key)
     .filter((pick) => {
       // The marks of bold, italic and strikethrough are gone when the server looks.
-      const before = text.slice(0, pick.start).replace(/[*_~]+$/, "").at(-1);
-      const opens = before === undefined || OPENS.test(before);
+      const before = text.slice(0, pick.start).replace(/[*_~]+$/, "");
+      const opens = before === "" || (OPENS.test(before.at(-1)) && !EMOJI_BEFORE.test(before));
       return opens && stands(text, pick) && !unnamed.some(([start, end]) => start <= pick.start && pick.start < end);
     })
     .sort((a, b) => a.start - b.start);

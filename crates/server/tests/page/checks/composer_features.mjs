@@ -362,6 +362,23 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const lines = [await box(), (await sendIds())?.join()];
   check("bold over two lines keeps the mention of each", lines.join("|") === "**@Ann Other** \n**@Ben Sample** |u1,u2", lines);
 
+  // The picture of a `:name:` takes its closing colon along; another colon opens a mention.
+  const glue = async (before) => {
+    await type("@an");
+    await pickRow(0);
+    await page.ev((text) => {
+      const input = document.querySelector(".composer-input");
+      input.setRangeText(text, 0, 0, "end");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, before);
+    return notify();
+  };
+  const glued = [await glue(":party:"), await glue("to:")];
+  check("a mention glued to an emoji code is not promised", glued.join("|") === "|Will notify: Ann Other", glued);
+  await type("one\u2028two");
+  await boldFirst(7);
+  check("Bold takes a line separator", (await box()) === "**one\u2028two**", await box());
+
   // The server is the last guard: a refused mention keeps text, picks and chips.
   await paste("kept.txt", "kept", "text/plain");
   await quiet();
@@ -379,7 +396,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const complete = sends(mock.take())[0]?.body;
   check(
     "a refused mention keeps text, picks and chips, and says so",
-    refused.join("|") === "@Ann Other |1|Will notify: Ann Other|Not sent: a mention could not be placed. Pick it again." && !deleted && complete?.mentions?.length === 1 && complete.uploads?.length === 1,
+    refused.join("|") === "@Ann Other |1|Will notify: Ann Other|Not sent: a mention could not be placed. Remove the formatting around it, or its @." && !deleted && complete?.mentions?.length === 1 && complete.uploads?.length === 1,
     [refused, deleted, complete],
   );
 
@@ -468,14 +485,19 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   check("the local time goes out with its offset", zones.join() === "2026-12-24T09:00:00+05:30,2026-07-04T18:30:05-04:00", zones);
 
   const scheduled = [];
-  mock.route("GET", "/api/chats/c1/scheduled", () => ({ body: scheduled }));
+  let unreadable = 0;
+  mock.route("GET", "/api/chats/c1/scheduled", () => (unreadable-- > 0 ? { status: 502, body: { error: "teams" } } : { body: scheduled }));
   const scheduleIds = [];
   mock.route("POST", "/api/chats/c1/scheduled", ({ body }) => {
     scheduleIds.push(body.id);
     // The first try surely fails: the server would answer that id with the failure again.
     if (scheduleIds.length === 1) return { status: 502, body: { error: "not sent" } };
     // The second dies in the proxy: Teams may have it.
-    if (scheduleIds.length === 2) return { status: 502, body: "<html>Bad gateway</html>" };
+    if (scheduleIds.length === 2) {
+      scheduled.push({ id: "s0", at: body.at, text: body.text, editable: true });
+      unreadable = 1;
+      return { status: 502, body: "<html>Bad gateway</html>" };
+    }
     scheduled.push({ id: "s1", at: body.at, text: body.text, editable: true });
     scheduled.push({ id: "s2", at: body.at, text: "made in Teams, with a table", editable: false });
     return { status: 201, body: { id: "s1" } };
@@ -521,8 +543,27 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
     cut.join("|") === "false|see you tomorrow|This may already be scheduled. Check the list before trying again." && mock.take().some((call) => call.line === "GET /api/chats/c1/scheduled"),
     cut,
   );
+  const lineSays = () => page.ev(() => document.querySelector(".composer-scheduled").textContent);
+  const unread = await lineSays();
+  await click(".composer-scheduled-unread button");
+  await quiet();
+  const read = await lineSays();
+  check("a list that could not be read says so, and Try again shows the message", unread === "Scheduled messages could not be loadedTry again" && read === "1 scheduled message", [unread, read]);
+  unreadable = 1;
+  await page.ev(async () => (await import("/features/composer/schedule.js")).refreshScheduled());
+  const both = await lineSays();
+  check("a later failure keeps the messages known", both === "1 scheduled messageScheduled messages could not be loadedTry again", both);
+  scheduled.splice(0);
+
+  // An emoji of the pack: the server refuses it, the dialog and the text stay.
+  const undoEmoji = mock.route("POST", "/api/chats/c1/scheduled", () => ({ status: 400, body: { error: "custom emoji" } }));
   await rightClick();
   await setTime();
+  await click(".dialog-button.primary");
+  await quiet();
+  const emoji = [await page.ev(() => document.querySelector(".composer-schedule-problem")?.textContent), await box()];
+  check("a custom emoji is refused with its reason and the text stays", emoji.join("|") === "Custom emoji cannot go in a scheduled message.|see you tomorrow", emoji);
+  undoEmoji();
   await click(".dialog-button.primary");
   await quiet();
   const posted = mock.take().filter((call) => call.line === "POST /api/chats/c1/scheduled").at(-1)?.body || {};
@@ -536,6 +577,16 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await click(".composer-scheduled-line");
   const editing = await page.ev(() => [document.querySelectorAll(".composer-scheduled-edit").length, document.querySelector(".composer-scheduled-elsewhere")?.textContent]);
   check("only a plain scheduled message has Edit; another says to edit it in Teams", editing.join() === "1,Edit this in Teams", editing);
+  await click(".composer-scheduled-edit");
+  const undoEdit = mock.route("PATCH", "/api/chats/c1/scheduled/s1", () => ({ status: 400, body: { error: "custom emoji" } }));
+  await type("now :party:");
+  await enter();
+  await quiet();
+  undoEdit();
+  const edited = [await box(), await page.ev(() => document.querySelector(".composer-problem").textContent)];
+  check("so is one in an edit", edited.join("|") === "now :party:|Custom emoji cannot go in a scheduled message.", edited);
+  await click(".mode-close");
+  await click(".composer-scheduled-line");
   await click(".composer-scheduled-delete");
   // A confirm takes no click in its first moments (ui.js).
   await page.ev(() => new Promise((resolve) => setTimeout(resolve, 500)));

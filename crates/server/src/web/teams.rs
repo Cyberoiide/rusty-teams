@@ -105,6 +105,8 @@ pub enum Failure {
     NotSignedIn,
     UnknownChat,
     Teams,
+    /// A mention of the message finds no place in its text.
+    Mentions,
 }
 
 impl From<&Error> for Failure {

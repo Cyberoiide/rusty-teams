@@ -262,11 +262,19 @@ async fn send_message(
     let work = {
         let (state, chat_id, ids) = (state.clone(), chat_id.clone(), message.uploads);
         async move {
+            let (html, ams) = match custom_emoji::outgoing_html(&state, &chat_id, html).await {
+                Ok(out) => out,
+                Err(failure) => return Sent::No(failure),
+            };
+            // Before the uploads are taken: the page keeps its chips after this answer.
+            if !placed(&html, &mentions) {
+                return Sent::No(Failure::Mentions);
+            }
             // A repeat of a send whose answer is forgotten finds its uploads gone: not sent again.
             let Some(taken) = uploads::take(&state, &chat_id, &ids) else {
                 return Sent::No(Failure::Teams);
             };
-            let sent = send_with(&state, &*teams, &chat_id, html, &mentions, &taken).await;
+            let sent = send_with(&*teams, &chat_id, &html, &mentions, ams, &taken).await;
             if matches!(sent, Sent::No(_)) {
                 uploads::forget(&state, &*teams, &ids, taken).await;
             }
@@ -278,11 +286,11 @@ async fn send_message(
 
 /// Shares the files with the chat, then sends. Nothing is posted when a share fails.
 async fn send_with(
-    state: &Arc<WebState>,
     teams: &dyn Calls,
     chat: &str,
-    html: String,
+    html: &str,
     mentions: &[MentionInput],
+    ams: Vec<String>,
     taken: &uploads::Taken,
 ) -> Sent {
     let mut files = Vec::new();
@@ -303,20 +311,13 @@ async fn send_with(
         }
         files.push(reference);
     }
-    let (html, ams) = match custom_emoji::outgoing_html(state, chat, html).await {
-        Ok(out) => out,
-        Err(failure) => return Sent::No(failure),
-    };
-    if !placed(&html, mentions) {
-        return Sent::No(Failure::Teams);
-    }
     let extras = MessageExtras {
         ams_references: ams,
         images: taken.pictures.clone(),
         files,
         ..MessageExtras::default()
     };
-    let sent = teams.send(chat, &html, mentions, &extras).await;
+    let sent = teams.send(chat, html, mentions, &extras).await;
     Sent::from(sent.map(|message| message.message_id))
 }
 

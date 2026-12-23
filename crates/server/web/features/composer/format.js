@@ -26,7 +26,7 @@ function selection(composer) {
 function wrap(composer, mark) {
   const { start, end, text } = selection(composer);
   if (text.trim() === "") return edit(composer, end, end, mark + mark, [mark.length, mark.length]);
-  const lines = text.split("\n").map((line) => line.match(/^(\s*(?:(?:[-*>]|#+|\d+\.)\s+)*)(.*?)(\s*)$/).slice(1));
+  const lines = text.split("\n").map((line) => line.match(/^(\s*(?:(?:[-*>]|#+|\d+\.)\s+)*)(.*?)(\s*)$/s).slice(1));
   const marked = lines.map(([lead, words, tail]) => lead + (words && mark + words + mark) + tail).join("\n");
   const first = lines[0][0].length + mark.length;
   edit(composer, start, end, marked, lines.length > 1 ? [0, marked.length] : [first, first + lines[0][1].length]);

@@ -3,7 +3,7 @@
 // desktop's presets and a day and time. The server gets the local time with its offset. A line
 // over the box counts the chat's scheduled messages and lists them, to edit or delete.
 import { api, sendId } from "../../api.js";
-import { neverLeft } from "../../composer.js";
+import { SAID, neverLeft } from "../../composer.js";
 import { el, icon } from "../../dom.js";
 import { app, composerParts, strips } from "../../registry.js";
 import { confirm, dialog, onLongPress, toast } from "../../ui.js";
@@ -21,6 +21,8 @@ const MAX_DAYS_AHEAD = 7;
 const DAY_MS = 86400000;
 // A scheduled message that went out leaves the list a little after its time.
 const DUE_SLACK_MS = 5000;
+// A list that could not be read is read again after this long.
+const RETRY_MS = 30000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const TITLE = "Schedule message";
@@ -32,6 +34,7 @@ const BLOCKED = {
   mentions: "Can't schedule messages with mentions yet",
   replies: "Can't schedule replies yet",
 };
+const UNREAD = "Scheduled messages could not be loaded";
 const MAYBE = "This may already be scheduled. Check the list before trying again.";
 const PAST = "That time has passed.";
 const TOO_FAR = "Teams schedules up to 7 days ahead.";
@@ -176,6 +179,10 @@ export function openSchedule(composer) {
             // A new id each try: the server answers a known id with its first answer.
             await api("POST", chatPath(composer, "/scheduled"), { text, at: localRfc3339(at), id: sendId() });
           } catch (error) {
+            if (error.code === "custom emoji") {
+              problem.textContent = SAID[error.code];
+              return false;
+            }
             if (neverLeft(error)) throw error;
             // Teams may have it: another try here could schedule it twice. The text stays.
             app.failed(error);
@@ -195,6 +202,8 @@ export function openSchedule(composer) {
 // The line over the box: the open chat's scheduled messages.
 let line = null;
 let listed = [];
+// The last read failed: `listed` may lack some.
+let unread = false;
 let lineChat = null;
 let asked = 0;
 let dueTimer = null;
@@ -210,10 +219,19 @@ export async function refreshScheduled() {
     try {
       found = await api("GET", `/api/chats/${encodeURIComponent(chat)}/scheduled`);
     } catch (error) {
-      if (error.status !== 404) app.failed(error);
+      if (error.status !== 404) {
+        app.failed(error);
+        if (mine !== asked) return;
+        // Not an empty list: after an unclear answer the user looks here before trying again.
+        unread = true;
+        drawLine();
+        dueTimer = setTimeout(() => line.isConnected && refreshScheduled(), RETRY_MS);
+        return;
+      }
     }
   }
   if (mine !== asked) return;
+  unread = false;
   listed = Array.isArray(found) ? found : [];
   drawLine();
   if (listDialog) listDialog.draw();
@@ -222,9 +240,15 @@ export async function refreshScheduled() {
 }
 
 function drawLine() {
-  line.hidden = listed.length === 0;
   const count = listed.length === 1 ? "1 scheduled message" : `${listed.length} scheduled messages`;
-  line.replaceChildren(icon("schedule_send", 16), el("span", "composer-scheduled-count", count));
+  const said = [];
+  if (listed.length > 0) said.push(textButton("composer-scheduled-line", [icon("schedule_send", 16), el("span", "composer-scheduled-count", count)], openList));
+  if (unread) {
+    const problem = el("div", "composer-scheduled-line composer-scheduled-unread", el("span", null, UNREAD), textButton("notice-action", "Try again", refreshScheduled));
+    problem.setAttribute("role", "status");
+    said.push(problem);
+  }
+  line.replaceChildren(...said);
 }
 
 const scheduledPath = (item, chat) => `/api/chats/${encodeURIComponent(chat)}/scheduled/${encodeURIComponent(item.id)}`;
@@ -296,10 +320,7 @@ strips.push({
   id: "scheduled",
   place: "bottom",
   create() {
-    line = el("button", "composer-scheduled-line");
-    line.type = "button";
-    line.hidden = true;
-    line.addEventListener("click", openList);
+    line = el("div", "composer-scheduled");
     return {
       element: line,
       setChat(chat) {
@@ -307,6 +328,7 @@ strips.push({
         if (id === lineChat) return;
         lineChat = id;
         listed = [];
+        unread = false;
         drawLine();
         refreshScheduled();
       },
