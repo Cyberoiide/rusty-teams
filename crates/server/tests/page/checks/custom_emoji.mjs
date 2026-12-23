@@ -187,10 +187,13 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   const row116 = `[...document.querySelectorAll(".msg-row")].find((row) => row.querySelector(".body")?.textContent.startsWith("pack 116"))`;
   const pill116 = () => page.ev(`(() => { const pill = ${row116}.querySelector(".reaction.mine"); const art = pill?.querySelector("img.custom-emoji-reaction"); return [art?.alt, art?.getAttribute("src"), pill?.disabled]; })()`);
   mock.take();
-  await page.ev(`${row116}.querySelector(".message-tools button[aria-label='React']").click()`);
-  await quiet();
-  await click(".custom-emoji-picker .emoji-choice[aria-label=':check:']");
-  await quiet();
+  const reactWithCheck = async () => {
+    await page.ev(`${row116}.querySelector(".message-tools button[aria-label='React']").click()`);
+    await quiet();
+    await click(".custom-emoji-picker .emoji-choice[aria-label=':check:']");
+    await quiet();
+  };
+  await reactWithCheck();
   const reacted = calls("PUT /api/chats/c4/messages/m116/custom-reactions");
   const body = reacted[0]?.body || {};
   check(
@@ -204,6 +207,23 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   await quiet();
   const undone = calls("DELETE /api/chats/c4/messages/m116/custom-reactions");
   check("a tap on it takes the reaction back", undone.length === 1 && undone[0].body.key === mine.emoji && !(await pill116())[0], undone);
+  await reactWithCheck();
+  mock.take();
+  await reactWithCheck();
+  const again = mock.take().filter((call) => /^(PUT|DELETE) /.test(call.line));
+  check(
+    "picked a second time, it is taken back",
+    again.length === 1 && again[0].line === "DELETE /api/chats/c4/messages/m116/custom-reactions" && again[0].body.key === mine.emoji,
+    again,
+  );
+  const said = [];
+  for (const answer of [{ status: 502, body: { error: "not sent" } }, { status: 504, body: { error: "maybe sent" } }, { status: 502, body: "proxy" }, { drop: true }]) {
+    const back = mock.route("PUT", "/api/chats/c4/messages/m116/custom-reactions", () => answer);
+    await reactWithCheck();
+    said.push(await page.ev(() => [...document.querySelectorAll(".toast")].at(-1)?.textContent.slice(0, 13)));
+    back();
+  }
+  check("only a reaction that surely failed asks to try again", said.join() === "That did not ,Maybe reacted,Maybe reacted,Maybe reacted", said);
 
   // Add to my emoji: the message with :party:, which the pack has not got.
   mock.take();

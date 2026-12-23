@@ -32,14 +32,48 @@ fn png(bytes: &[u8]) -> Option<ImageInfo> {
 }
 
 fn gif(bytes: &[u8]) -> Option<ImageInfo> {
-    if bytes.len() < 10 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         return None;
     }
+    // Browsers grow the screen to hold a first frame that is larger.
+    let (right, bottom) = gif_first_frame(bytes).unwrap_or_default();
     Some(ImageInfo {
         content_type: "image/gif",
-        width: u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
-        height: u32::from(u16::from_le_bytes([bytes[8], bytes[9]])),
+        width: le16(bytes, 6)?.max(right),
+        height: le16(bytes, 8)?.max(bottom),
     })
+}
+
+/// Where the first frame of a GIF ends, from the left and from the top.
+fn gif_first_frame(bytes: &[u8]) -> Option<(u32, u32)> {
+    let flags = *bytes.get(10)?;
+    let mut at = 13;
+    if flags & 0x80 != 0 {
+        at += 3usize << ((flags & 7) + 1);
+    }
+    loop {
+        match *bytes.get(at)? {
+            b',' => {
+                return Some((
+                    le16(bytes, at + 1)? + le16(bytes, at + 5)?,
+                    le16(bytes, at + 3)? + le16(bytes, at + 7)?,
+                ));
+            }
+            // An extension: its label, then blocks that start with their length, up to an empty one.
+            b'!' => {
+                at += 2;
+                loop {
+                    let length = usize::from(*bytes.get(at)?);
+                    at += 1 + length;
+                    if length == 0 {
+                        break;
+                    }
+                }
+            }
+            b';' => return None,
+            _ => at += 1,
+        }
+    }
 }
 
 fn jpeg(bytes: &[u8]) -> Option<ImageInfo> {
@@ -141,6 +175,26 @@ mod tests {
             (info.content_type, info.width, info.height),
             ("image/gif", 16, 32)
         );
+    }
+
+    #[test]
+    fn a_gif_is_as_large_as_its_first_frame() {
+        // A 16 x 16 screen with a colour table of two, an extension that holds a `,`, then a frame
+        // of 3000 x 3000 at (5, 7).
+        let mut bytes = b"GIF89a\x10\0\x10\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        bytes.extend(b"!\xf9\x04,,,,\0");
+        let frame = bytes.len();
+        bytes.extend(b",\x05\0\x07\0\xb8\x0b\xb8\x0b\0\x02\x02D\x01\0;");
+        let size = |bytes: &[u8]| sniff(bytes).map(|info| (info.width, info.height));
+        assert_eq!(size(&bytes), Some((3005, 3007)));
+        // Cut off anywhere before the frame is told: the screen.
+        for end in 10..frame + 9 {
+            assert_eq!(size(&bytes[..end]), Some((16, 16)), "{end}");
+        }
+        assert_eq!(size(&bytes[..9]), None);
+        // A frame within the screen does not shrink it.
+        bytes[6..10].copy_from_slice(b"\0\x10\0\x10");
+        assert_eq!(size(&bytes), Some((4096, 4096)));
     }
 
     #[test]

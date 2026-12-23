@@ -148,11 +148,18 @@ for_engines!(impl Calls {
         on: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if on {
-                self.set_reaction(chat, message, key).await
-            } else {
-                self.unset_reaction(chat, message, key).await
+            if !on {
+                return self.unset_reaction(chat, message, key).await;
             }
+            self.post_reaction(chat, message, key).await?;
+            // The reaction is set. An error here would have the user react a second time.
+            if let Err(problem) = self.refresh_message(chat, message).await {
+                log::warn!(
+                    "message not read after a custom reaction: {}",
+                    crate::loggable(&problem)
+                );
+            }
+            Ok(())
         })
     }
     fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>> {

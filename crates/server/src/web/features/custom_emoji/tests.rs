@@ -529,6 +529,29 @@ async fn a_custom_reaction_goes_round_through_teams() {
     );
 }
 
+/// The reaction is set and only reading the message back fails: no reason to try again.
+#[tokio::test]
+async fn a_reaction_that_cannot_be_read_back_is_set() {
+    let (fake, state, addr, cookie) = live().await;
+    add_art(&state, "party", &png(8, 8, 30));
+    let message = json!({
+        "id": "m0001",
+        "messageType": "message",
+        "createdDateTime": "2026-10-06T08:01:00Z",
+        "from": {"user": {"id": "user-ada", "displayName": "Ada Example"}},
+        "body": {"contentType": "html", "content": "<p>hi</p>"},
+    });
+    fake.set_chat_messages(vec![serde_json::from_value(message).unwrap()]);
+    post(addr, &cookie, "sync", "").await;
+    fake.set_chat_messages(Vec::new());
+    let path = format!("{LIVE}/messages/m0001/custom-reactions");
+    let (status, _) = write(addr, "PUT", &path, &cookie, r#"{"name":"party","id":"r1"}"#).await;
+    assert!(status.starts_with("HTTP/1.1 204"), "{status}");
+    let calls = fake.calls();
+    let set = calls.iter().filter(|call| call.starts_with("set_reaction"));
+    assert_eq!(set.count(), 1, "{calls:?}");
+}
+
 /// `:name:` in a quote reply and in an edit goes out as the picture too.
 #[tokio::test]
 async fn replies_and_edits_carry_the_pictures() {
