@@ -1,8 +1,13 @@
-// The chat list island (crates/app/src/views/sidebar.rs): "Chat" header, Unread / Chats filter
-// pills, collapsible sections, one row per chat.
+// The chat list island (crates/app/src/views/sidebar.rs): "Chat" header with New chat, Unread /
+// Chats / Meeting chats filter pills, collapsible sections, one row per chat, older chats at the
+// end. The menus and dialogs are in features/chat_list/.
+import { api } from "./api.js";
 import { chatAvatar } from "./avatar.js";
 import { chatHref, el, icon, keyedChildren } from "./dom.js";
-import { chatMenu, handlers, shown, sidebarSections } from "./registry.js";
+import { sectionMenu } from "./features/chat_list/menu.js";
+import { newChat } from "./features/chat_list/people.js";
+import { setSections } from "./features/chat_list/shared.js";
+import { app, chatMenu, guard, handlers, rail, shown, sidebarSections } from "./registry.js";
 import { listTime } from "./time.js";
 import { menu, onLongPress } from "./ui.js";
 
@@ -11,7 +16,10 @@ const AVATAR_SIZE = 36;
 const FILTERS = [
   ["unread", "Unread", (chat) => chat.unread],
   ["chats", "Chats", (chat) => (chat.kind || "").toLowerCase() !== "meeting"],
+  ["meetings", "Meeting chats", (chat) => (chat.kind || "").toLowerCase() === "meeting"],
 ];
+const IMPORTANCE = { high: "priority_high", urgent: "notification_important_fill" };
+const IMPORTANCE_SIZE = 16;
 
 function loadCollapsed() {
   try {
@@ -28,18 +36,34 @@ function previewText(chat) {
   return chat.preview;
 }
 
+const of = (value, chat) => (typeof value === "function" ? value(chat) : value);
+
 function openMenu(chat, anchor) {
   const items = shown(chatMenu, chat);
   if (items.length === 0) return;
   menu(
     anchor,
     items.map((item) => ({
-      label: typeof item.label === "function" ? item.label(chat) : item.label,
-      icon: item.icon,
+      label: guard(() => of(item.label, chat), ""),
+      icon: guard(() => of(item.icon, chat)),
       danger: item.danger,
-      run: () => item.run(chat, anchor),
+      run: () => guard(() => item.run(chat, anchor)),
     })),
   );
+}
+
+function moreButton(chat) {
+  const button = el("button", "chat-list-more", icon("more_horiz", 16));
+  button.type = "button";
+  button.title = "More options";
+  button.setAttribute("aria-label", "More options");
+  button.addEventListener("click", (event) => {
+    // Not the link around it.
+    event.preventDefault();
+    event.stopPropagation();
+    openMenu(chat, button);
+  });
+  return button;
 }
 
 function row(chat, selected) {
@@ -48,16 +72,24 @@ function row(chat, selected) {
   const time = el("span", "chat-time", listTime(chat.at));
   const preview = el("span", "chat-preview", previewText(chat));
   const marker = unread ? el("span", chat.muted ? "unread-dot muted" : "unread-dot") : null;
+  const important = unread && IMPORTANCE[chat.importance];
   const node = el(
     "a",
-    "chat-row",
+    chat.partner ? "chat-row one-on-one" : "chat-row",
     chatAvatar(chat, AVATAR_SIZE),
     el(
       "span",
       "chat-lines",
       el("span", "chat-title-line", name, time),
-      el("span", "chat-preview-line", preview, marker),
+      el(
+        "span",
+        "chat-preview-line",
+        preview,
+        important ? el("span", "chat-list-importance", icon(important, IMPORTANCE_SIZE)) : null,
+        marker,
+      ),
     ),
+    chatMenu.length > 0 ? moreButton(chat) : null,
   );
   node.href = chatHref(chat.id);
   node.classList.toggle("selected", selected);
@@ -76,10 +108,21 @@ function row(chat, selected) {
 
 // `ownAvatar` is that of the signed-in user, or `null`; the phone layout shows it in the header,
 // where the title bar was.
+function headerButton(glyph, label, run, className = "chat-list-header-button") {
+  const button = el("button", className, icon(glyph, 16));
+  button.type = "button";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", () => guard(run));
+  return button;
+}
+
 export function createSidebar(ownAvatar) {
   const collapsed = loadCollapsed();
   let filter = null;
   let last = { sections: [], openId: null };
+  let badge = 0;
+  let loadingOlder = false;
 
   const pills = el("div", "filter-pills");
   const notice = el("div", "sidebar-notice");
@@ -95,10 +138,14 @@ export function createSidebar(ownAvatar) {
       "page-header",
       ownAvatar,
       el("h1", "page-title", "Chat"),
+      handlers.openSearch
+        ? headerButton("search", "Search", () => handlers.openSearch(), "chat-list-header-button chat-list-phone")
+        : null,
+      headerButton("edit", "New chat", () => newChat()),
     ),
     el("div", "filter-bar", pills),
     notice,
-    ...shown(sidebarSections).map((section) => section.create()),
+    ...shown(sidebarSections).map((section) => guard(() => section.create())),
     list,
   );
 
@@ -124,7 +171,53 @@ export function createSidebar(ownAvatar) {
     header.type = "button";
     header.setAttribute("aria-expanded", String(!isCollapsed));
     header.addEventListener("click", () => toggle(section.id));
+    if (section.kind === "folder") {
+      const open = (point) => sectionMenu(section, point);
+      onLongPress(header, open);
+      header.addEventListener("contextmenu", (event) => {
+        if (event.pointerType === "touch") return;
+        event.preventDefault();
+        open({ x: event.clientX, y: event.clientY });
+      });
+    }
     return header;
+  }
+
+  // At the end of the list while Teams has older chats: in view, it loads them.
+  function olderChats() {
+    const node = el("div", "chat-list-older", "Loading older chats");
+    const watch = new IntersectionObserver(
+      async ([entry]) => {
+        if (!entry.isIntersecting || loadingOlder) return;
+        loadingOlder = true;
+        try {
+          const { loaded, more } = await api("GET", "/api/chats/older");
+          app.refreshList();
+          // Still in view: observing again tells so, and the next ones load.
+          if (more && loaded > 0) {
+            watch.unobserve(node);
+            watch.observe(node);
+          }
+        } catch (error) {
+          app.failed(error);
+        } finally {
+          loadingOlder = false;
+        }
+      },
+      { root: list },
+    );
+    watch.observe(node);
+    return node;
+  }
+
+  // The rail's Chat badge: unread chats that are not muted.
+  function drawBadge(sections) {
+    const count = sections.flatMap((section) => section.chats).filter((chat) => chat.unread && !chat.muted).length;
+    const entry = rail.find(({ id }) => id === "chat");
+    if (count === badge || !entry) return;
+    badge = count;
+    entry.badge = () => badge;
+    app.drawRail();
   }
 
   function draw() {
@@ -144,7 +237,7 @@ export function createSidebar(ownAvatar) {
       const unreadChats = isCollapsed ? chats.filter((chat) => chat.unread).length : 0;
       items.push({
         id: `section ${section.id}`,
-        shown: [section.title, isCollapsed, unreadChats],
+        shown: [section.title, section.kind, isCollapsed, unreadChats],
         build: () => sectionHeader(section, isCollapsed, unreadChats),
       });
       if (isCollapsed) continue;
@@ -160,7 +253,9 @@ export function createSidebar(ownAvatar) {
         });
       }
     }
+    if (sections.some((section) => section.more)) items.push({ id: "older", shown: null, build: olderChats });
     listItems.draw(items);
+    drawBadge(sections);
   }
 
   function filterPill(id, label, active) {
@@ -183,6 +278,7 @@ export function createSidebar(ownAvatar) {
     },
     render(sections, openId) {
       last = { ...last, sections, openId };
+      setSections(sections);
       draw();
     },
     select(openId) {
