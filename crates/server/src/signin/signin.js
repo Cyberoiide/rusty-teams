@@ -39,7 +39,8 @@ function connect() {
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if (message.type === 'status') {
-      statusLine.textContent = message.signed_in ? 'Signed in' : 'Sign in below';
+      // While the server loads Teams again for a silent sign-in, no login is shown.
+      statusLine.textContent = message.signed_in ? 'Signed in' : message.repairing ? 'Signing in' : 'Sign in below';
       if (message.signed_in) screen.removeAttribute('src');
     } else if (message.type === 'frame') {
       screen.src = 'data:image/jpeg;base64,' + message.data;

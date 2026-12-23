@@ -10,6 +10,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -19,7 +20,8 @@ use serde_json::{Value, json};
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Runtime;
-use input::{ClientMessage, cdp_command};
+use crate::web::features::signin_embed::{self, SignIn};
+use input::{ClientMessage, cdp_command, device_metrics};
 
 const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = include_str!("signin.js");
@@ -63,11 +65,16 @@ async fn script() -> Response {
         .into_response()
 }
 
-async fn websocket(State(runtime): State<Arc<Runtime>>, upgrade: WebSocketUpgrade) -> Response {
+async fn websocket(
+    State(runtime): State<Arc<Runtime>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let by_cookie = signin_embed::opens_by_cookie(&runtime.web, &headers);
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve(socket, runtime))
+        .on_upgrade(move |socket| serve(socket, runtime, by_cookie))
 }
 
 /// The login tab to show: the newest login page, else the Teams tab.
@@ -78,8 +85,9 @@ pub fn pick_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
         .or_else(|| tabs.iter().find(|tab| tab.app == Some(browser::App::Teams)))
 }
 
-async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
-    if !authenticate(&mut socket, &runtime.web_token).await {
+/// `by_cookie`: the web app's own page, signed in already; else the token comes first.
+async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
+    if !by_cookie && !authenticate(&mut socket, &runtime.web_token).await {
         let close = CloseFrame {
             code: UNAUTHORIZED,
             reason: "unauthorized".into(),
@@ -87,15 +95,27 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
         let _ = socket.send(Message::Close(Some(close))).await;
         return;
     }
+    let sign_in = runtime.web.ext::<SignIn>();
+    let _viewer = sign_in.join();
+    if !runtime.browser.teams_sign_in_ready().await {
+        signin_embed::repair_for_viewer(&runtime);
+    }
+    // The size the page asked the login to be drawn at, for a phone.
+    let mut metrics = None;
     let mut ticker = tokio::time::interval(STATUS_EVERY);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Each pass waits for a tick, so a lost tab or a closed pipe is retried after a pause.
-    while wait_tick(&mut socket, &mut ticker).await {
+    while wait_tick(&mut socket, &mut ticker, &mut metrics).await {
         let signed_in = runtime.browser.teams_sign_in_ready().await;
-        if send(&mut socket, status_message(signed_in)).await.is_err() {
+        let repairing = sign_in.repairing();
+        if send(&mut socket, status_message(signed_in, repairing))
+            .await
+            .is_err()
+        {
             return;
         }
-        if signed_in {
+        // While Teams loads again for a silent sign-in, the page says so and shows no login.
+        if signed_in || repairing {
             continue;
         }
         let (Some(pipe), Some(target)) = (
@@ -104,7 +124,12 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>) {
         ) else {
             continue;
         };
-        if !cast(&mut socket, &runtime.browser, &mut ticker, &pipe, &target).await {
+        let cast = Cast {
+            browser: &runtime.browser,
+            pipe: &pipe,
+            target: &target,
+        };
+        if !cast.run(&mut socket, &mut ticker, &mut metrics).await {
             return;
         }
     }
@@ -122,15 +147,36 @@ async fn authenticate(socket: &mut WebSocket, token: &str) -> bool {
     }
 }
 
-/// Waits for the next status tick, dropping page messages meanwhile. False once the socket closed.
-async fn wait_tick(socket: &mut WebSocket, ticker: &mut Interval) -> bool {
+/// Waits for the next status tick, dropping page messages meanwhile but the size it asks for.
+/// False once the socket closed.
+async fn wait_tick(
+    socket: &mut WebSocket,
+    ticker: &mut Interval,
+    metrics: &mut Option<Value>,
+) -> bool {
     loop {
         tokio::select! {
             _ = ticker.tick() => return true,
-            message = socket.recv() => if !is_open(&message) {
-                return false;
-            },
+            message = socket.recv() => {
+                if !is_open(&message) {
+                    return false;
+                }
+                if let Some(asked) = viewport(&message) {
+                    *metrics = asked;
+                }
+            }
         }
+    }
+}
+
+/// For a `viewport` message: the device metrics it asks for, `None` inside for the browser's own.
+fn viewport(message: &Option<Result<Message, axum::Error>>) -> Option<Option<Value>> {
+    let Some(Ok(Message::Text(text))) = message else {
+        return None;
+    };
+    match serde_json::from_str::<ClientMessage>(text.as_str()) {
+        Ok(ClientMessage::Viewport { width, height }) => Some(device_metrics(width, height)),
+        _ => None,
     }
 }
 
@@ -138,114 +184,215 @@ fn is_open(message: &Option<Result<Message, axum::Error>>) -> bool {
     matches!(message, Some(Ok(message)) if !matches!(message, Message::Close(_)))
 }
 
+/// What a silent sign-in loads again.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reload<'a> {
+    /// The tab the sign-in page would show, in place: no tab is added.
+    Tab(&'a str),
+    /// No login and no Teams tab at all: Teams is opened.
+    OpenTeams,
+}
+
+pub fn reload_plan(tabs: &[browser::Tab]) -> Reload<'_> {
+    match pick_tab(tabs) {
+        Some(tab) => Reload::Tab(&tab.id),
+        None => Reload::OpenTeams,
+    }
+}
+
+/// Loads the login again for a silent sign-in, by [`reload_plan`].
+pub async fn reload_login(browser: &Browser) {
+    let Ok(tabs) = browser.tabs().await else {
+        return;
+    };
+    match reload_plan(&tabs) {
+        Reload::Tab(target) => {
+            // No pipe: teams-server refuses to start without one (`require_pipe`), nothing to try.
+            let Some(pipe) = browser.pipe() else { return };
+            let attached = call(
+                &pipe,
+                "Target.attachToTarget",
+                json!({ "targetId": target, "flatten": true }),
+                None,
+            )
+            .await;
+            let Some(session) = attached
+                .as_ref()
+                .and_then(|answer| answer.get("sessionId"))
+                .and_then(Value::as_str)
+            else {
+                return;
+            };
+            call(
+                &pipe,
+                "Page.reload",
+                json!({ "ignoreCache": false }),
+                Some(session),
+            )
+            .await;
+            call(
+                &pipe,
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+                None,
+            )
+            .await;
+        }
+        Reload::OpenTeams => {
+            if let Err(error) = browser.wake(browser::App::Teams).await {
+                log::warn!("opening Teams for sign-in: {error}");
+            }
+        }
+    }
+}
+
 async fn current_target(browser: &Browser) -> Option<String> {
     let tabs = browser.tabs().await.ok()?;
     pick_tab(&tabs).map(|tab| tab.id.clone())
 }
 
-/// Streams `target` until the tab goes away, a newer tab should be shown, or Teams is signed in.
-/// False once the socket closed.
-async fn cast(
-    socket: &mut WebSocket,
-    browser: &Browser,
-    ticker: &mut Interval,
-    pipe: &PipeConnection,
-    target: &str,
-) -> bool {
-    let attached = call(
-        pipe,
-        "Target.attachToTarget",
-        json!({ "targetId": target, "flatten": true }),
-        None,
-    )
-    .await;
-    let Some(session) = attached
-        .as_ref()
-        .and_then(|answer| answer.get("sessionId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
-        return true;
-    };
-    let mut events = pipe.subscribe_session(&session);
-    let open = match call(
-        pipe,
-        "Page.startScreencast",
-        json!({"format": "jpeg", "quality": 60, "maxWidth": 1280, "maxHeight": 900}),
-        Some(&session),
-    )
-    .await
-    {
-        Some(_) => stream(socket, browser, ticker, pipe, target, &session, &mut events).await,
-        None => true,
-    };
-    if !pipe.is_closed() {
-        call(pipe, "Page.stopScreencast", json!({}), Some(&session)).await;
-    }
-    pipe.forget_session(&session);
-    if !pipe.is_closed() {
-        call(
+/// One tab streamed to one page.
+struct Cast<'a> {
+    browser: &'a Browser,
+    pipe: &'a PipeConnection,
+    target: &'a str,
+}
+
+impl Cast<'_> {
+    /// Streams `target` until the tab goes away, a newer tab should be shown, or Teams is signed
+    /// in. The tab is drawn at the size `metrics` asks for while it streams. False once the
+    /// socket closed.
+    async fn run(
+        &self,
+        socket: &mut WebSocket,
+        ticker: &mut Interval,
+        metrics: &mut Option<Value>,
+    ) -> bool {
+        let pipe = self.pipe;
+        let attached = call(
             pipe,
-            "Target.detachFromTarget",
-            json!({ "sessionId": session }),
+            "Target.attachToTarget",
+            json!({ "targetId": self.target, "flatten": true }),
             None,
         )
         .await;
-    }
-    open
-}
-
-async fn stream(
-    socket: &mut WebSocket,
-    browser: &Browser,
-    ticker: &mut Interval,
-    pipe: &PipeConnection,
-    target: &str,
-    session: &str,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-) -> bool {
-    // Until the first frame there is no image to point at; mouse input waits for it.
-    let mut scale = f64::NAN;
-    loop {
-        tokio::select! {
-            event = events.recv() => {
-                // The tab went away, its session detached, or the pipe closed.
-                let Some(event) = event else { return true };
-                if event.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
-                    continue;
-                }
-                let Some(frame) = event.get("params").and_then(read_frame) else { continue };
-                if let Some(frame_scale) = frame.scale {
-                    scale = frame_scale;
-                }
-                if send(socket, frame.message).await.is_err() {
-                    return false;
-                }
-                call(pipe, "Page.screencastFrameAck", json!({ "sessionId": frame.ack }), Some(session)).await;
-            }
-            message = socket.recv() => {
-                if !is_open(&message) {
-                    return false;
-                }
-                // A non-text message, bad JSON, or input `cdp_command` refuses is dropped without a
-                // trace. A message over the size limit is a socket error and ends the stream above.
-                let Some(Ok(Message::Text(text))) = message else { continue };
-                let Ok(message) = serde_json::from_str::<ClientMessage>(text.as_str()) else { continue };
-                if let Some((method, params)) = cdp_command(&message, scale) {
-                    call(pipe, method, params, Some(session)).await;
-                }
-            }
-            _ = ticker.tick() => {
-                let signed_in = browser.teams_sign_in_ready().await;
-                if send(socket, status_message(signed_in)).await.is_err() {
-                    return false;
-                }
-                // A failed tab listing is no reason to restart: a closed tab ends `events`.
-                let moved = current_target(browser)
+        let Some(session) = attached
+            .as_ref()
+            .and_then(|answer| answer.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return true;
+        };
+        let mut events = pipe.subscribe_session(&session);
+        if let Some(metrics) = metrics.clone() {
+            call(
+                pipe,
+                "Emulation.setDeviceMetricsOverride",
+                metrics,
+                Some(&session),
+            )
+            .await;
+        }
+        let open = match call(
+            pipe,
+            "Page.startScreencast",
+            json!({"format": "jpeg", "quality": 60, "maxWidth": 1280, "maxHeight": 900}),
+            Some(&session),
+        )
+        .await
+        {
+            Some(_) => {
+                self.stream(socket, ticker, &session, &mut events, metrics)
                     .await
-                    .is_some_and(|picked| picked != target);
-                if signed_in || moved {
-                    return true;
+            }
+            None => true,
+        };
+        if !pipe.is_closed() {
+            // The tab is drawn at its own size again for whoever uses it next.
+            call(
+                pipe,
+                "Emulation.clearDeviceMetricsOverride",
+                json!({}),
+                Some(&session),
+            )
+            .await;
+            call(pipe, "Page.stopScreencast", json!({}), Some(&session)).await;
+        }
+        pipe.forget_session(&session);
+        if !pipe.is_closed() {
+            call(
+                pipe,
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+                None,
+            )
+            .await;
+        }
+        open
+    }
+
+    async fn stream(
+        &self,
+        socket: &mut WebSocket,
+        ticker: &mut Interval,
+        session: &str,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        metrics: &mut Option<Value>,
+    ) -> bool {
+        let (browser, pipe) = (self.browser, self.pipe);
+        // Until the first frame there is no image to point at; mouse input waits for it.
+        let mut scale = f64::NAN;
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    // The tab went away, its session detached, or the pipe closed.
+                    let Some(event) = event else { return true };
+                    if event.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
+                        continue;
+                    }
+                    let Some(frame) = event.get("params").and_then(read_frame) else { continue };
+                    if let Some(frame_scale) = frame.scale {
+                        scale = frame_scale;
+                    }
+                    if send(socket, frame.message).await.is_err() {
+                        return false;
+                    }
+                    call(pipe, "Page.screencastFrameAck", json!({ "sessionId": frame.ack }), Some(session)).await;
+                }
+                message = socket.recv() => {
+                    if !is_open(&message) {
+                        return false;
+                    }
+                    if let Some(asked) = viewport(&message) {
+                        let command = match &asked {
+                            Some(asked) => ("Emulation.setDeviceMetricsOverride", asked.clone()),
+                            None => ("Emulation.clearDeviceMetricsOverride", json!({})),
+                        };
+                        *metrics = asked;
+                        call(pipe, command.0, command.1, Some(session)).await;
+                        continue;
+                    }
+                    // A non-text message, bad JSON, or input `cdp_command` refuses is dropped without a
+                    // trace. A message over the size limit is a socket error and ends the stream above.
+                    let Some(Ok(Message::Text(text))) = message else { continue };
+                    let Ok(message) = serde_json::from_str::<ClientMessage>(text.as_str()) else { continue };
+                    if let Some((method, params)) = cdp_command(&message, scale) {
+                        call(pipe, method, params, Some(session)).await;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let signed_in = browser.teams_sign_in_ready().await;
+                    if send(socket, status_message(signed_in, false)).await.is_err() {
+                        return false;
+                    }
+                    // A failed tab listing is no reason to restart: a closed tab ends `events`.
+                    let moved = current_target(browser)
+                        .await
+                        .is_some_and(|picked| picked != self.target);
+                    if signed_in || moved {
+                        return true;
+                    }
                 }
             }
         }
@@ -278,8 +425,9 @@ async fn bounded<E>(send: impl std::future::Future<Output = Result<(), E>>) -> R
     }
 }
 
-fn status_message(signed_in: bool) -> String {
-    json!({"type": "status", "signed_in": signed_in}).to_string()
+/// `repairing`: Teams loads again for a silent sign-in, and no login is shown meanwhile.
+fn status_message(signed_in: bool, repairing: bool) -> String {
+    json!({"type": "status", "signed_in": signed_in, "repairing": repairing}).to_string()
 }
 
 struct Frame {
@@ -383,6 +531,17 @@ mod tests {
         assert!(pick_tab(&[tab("OTHER", None, false)]).is_none());
     }
 
+    #[test]
+    fn a_repair_reloads_the_login_tab_and_opens_none() {
+        // Signed out, the Teams tab has moved to the login: no tab is Teams any more.
+        let tabs = [tab("LOGIN", None, true), tab("OTHER", None, false)];
+        assert_eq!(reload_plan(&tabs), Reload::Tab("LOGIN"));
+        let tabs = [tab("TEAMS", Some(browser::App::Teams), false)];
+        assert_eq!(reload_plan(&tabs), Reload::Tab("TEAMS"));
+        assert_eq!(reload_plan(&[tab("OTHER", None, false)]), Reload::OpenTeams);
+        assert_eq!(reload_plan(&[]), Reload::OpenTeams);
+    }
+
     /// A JPEG header with a quantization table, then a baseline start of frame of 640x480.
     fn jpeg(width: u16) -> Vec<u8> {
         let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00];
@@ -434,8 +593,8 @@ mod tests {
     #[test]
     fn status_names_sign_in() {
         assert_eq!(
-            serde_json::from_str::<Value>(&status_message(true)).unwrap(),
-            json!({"type": "status", "signed_in": true})
+            serde_json::from_str::<Value>(&status_message(true, false)).unwrap(),
+            json!({"type": "status", "signed_in": true, "repairing": false})
         );
     }
 
@@ -519,7 +678,9 @@ mod tests {
             .expect("a message")
             .unwrap();
         let status: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-        assert_eq!(status, json!({"type": "status", "signed_in": false}));
+        // The test browser never signs in; the page's own repair runs meanwhile.
+        assert_eq!(status["type"], "status");
+        assert_eq!(status["signed_in"], false);
     }
 
     async fn get(addr: std::net::SocketAddr, path: &str) -> String {

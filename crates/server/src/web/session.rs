@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rand::RngCore;
@@ -92,27 +92,31 @@ pub async fn sign_in(State(state): State<Arc<WebState>>, body: axum::body::Bytes
     }
 }
 
+/// True when `headers` carry this server's session cookie. Also the sign-in socket's check.
+pub(crate) fn has_cookie(store: &Store, headers: &HeaderMap) -> Result<bool, store::Error> {
+    let key = key(store)?;
+    Ok(headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
+        .any(|presented| bool::from(presented.as_bytes().ct_eq(key.as_bytes()))))
+}
+
 /// The layer for every `/api/*` route except `POST /api/session`.
 pub async fn require_session(
     State(state): State<Arc<WebState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let key = match key(&state.store) {
-        Ok(key) => key,
+    let signed_in = match has_cookie(&state.store, request.headers()) {
+        Ok(signed_in) => signed_in,
         Err(error) => {
             log::error!("web session key: {error}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let signed_in = request
-        .headers()
-        .get_all(COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
-        .any(|presented| bool::from(presented.as_bytes().ct_eq(key.as_bytes())));
     if !signed_in {
         return sign_in_first();
     }
