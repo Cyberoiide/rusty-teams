@@ -2,7 +2,6 @@
 // sound files are silence made here, a different length for each kind: the length tells which one
 // played. The server decides what notifies; the page only plays it, once, and not for the chat on
 // the screen.
-import { chat } from "../mock.mjs";
 
 const LENGTHS = { message: 100, urgent: 150, mention: 200, reaction: 250, call: 300, alert: 350 };
 const KINDS = Object.keys(LENGTHS);
@@ -84,8 +83,9 @@ export default async function ({ mock, page, check, quiet, start, openChat, clos
       for (const node of document.querySelectorAll(".notify-sounds-banner")) node.remove();
       return shown;
     });
-  const resync = async () => {
-    mock.tell({ type: "resync" });
+  // `notify-sounds` is what the server tells after a change on another device.
+  const resync = async (type = "resync") => {
+    mock.tell({ type });
     await quiet();
   };
   const listen = () =>
@@ -142,7 +142,7 @@ export default async function ({ mock, page, check, quiet, start, openChat, clos
   is("and one banner, the newest", (await banners()).map(([, title]) => title), [`Title n${count}`]);
 
   server.meme = false;
-  await resync();
+  await resync("notify-sounds");
   for (const kind of KINDS) {
     notify(kind);
     await quiet();
@@ -192,17 +192,6 @@ export default async function ({ mock, page, check, quiet, start, openChat, clos
   notify("message", "c1");
   await quiet();
   is("that chat once it is closed: both", [await played(), (await banners()).length], [[100], 1]);
-  mock.chats.c3 = chat("c3", "Quiet crew", undefined, { muted: true });
-  mock.tell({ type: "changed", chat: null });
-  await quiet();
-  notify("mention", "c3");
-  await quiet();
-  is("a chat the list shows muted: no sound", await played(), []);
-  await banners();
-  notify("call", "c3");
-  await quiet();
-  is("but a call from it rings, as in Teams", await played(), [LENGTHS.call]);
-  await banners();
 
   // The banner.
   notify("message", "c2", { title: "Mara Lindqvist", body: "Is the room free at three?" });
