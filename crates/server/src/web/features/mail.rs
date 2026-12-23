@@ -255,11 +255,16 @@ async fn body(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
 }
 
 fn body_document(mail: &MailMessage) -> String {
-    if mail.html {
-        return format!("{BASE}{}", inert(&mail.body));
-    }
-    let text: String = mail
-        .body
+    let plain;
+    let body = if !mail.html {
+        &mail.body
+    } else if let Some(html) = inert(&mail.body) {
+        return format!("{BASE}{html}");
+    } else {
+        plain = store::plain_text(&mail.body);
+        &plain
+    };
+    let text: String = body
         .chars()
         .map(|c| match c {
             '&' => "&amp;".to_owned(),
@@ -313,14 +318,32 @@ async fn attachment(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
 
 /// Elements that fetch, navigate, submit or set the base of links even in the sandbox, as some
 /// browser may: they go, whatever the CSP would do.
-const STRIPPED: [&str; 11] = [
+/// `math`, `svg`, `noscript` and the other raw-text or foreign parts go too: the browser's own
+/// parse of them can turn text back into markup (mutation XSS).
+const STRIPPED: [&str; 17] = [
     "meta", "link", "base", "iframe", "frame", "frameset", "object", "embed", "form", "script",
-    "portal",
+    "portal", "math", "svg", "noscript", "noembed", "noframes", "template",
 ];
+/// `inert` again on its own output finds nothing more by then, or the mail is shown as text.
+const INERT_ROUNDS: usize = 3;
 const STRIPPED_ATTRIBUTES: [&str; 3] = ["srcset", "imagesrcset", "ping"];
 
+/// [`inert_once`] until its output stops changing; `None` when it still changes after
+/// [`INERT_ROUNDS`], as a serialisation that parses into something else would.
+fn inert(html: &str) -> Option<String> {
+    let mut out = inert_once(html);
+    for _ in 0..INERT_ROUNDS {
+        let next = inert_once(&out);
+        if next == out {
+            return Some(out);
+        }
+        out = next;
+    }
+    None
+}
+
 /// The mail's HTML without [`STRIPPED`] elements and attributes, parsed as a browser would.
-fn inert(html: &str) -> String {
+fn inert_once(html: &str) -> String {
     let mut document = scraper::Html::parse_document(html);
     let ids: Vec<_> = document.tree.nodes().map(|node| node.id()).collect();
     for id in ids {
@@ -336,7 +359,10 @@ fn inert(html: &str) -> String {
         }
         element.attrs = std::mem::take(&mut element.attrs)
             .into_iter()
-            .filter(|(name, _)| !STRIPPED_ATTRIBUTES.contains(&&*name.local))
+            // The serialiser leaves `<` and `>` in values as they are: markup there never draws.
+            .filter(|(name, value)| {
+                !STRIPPED_ATTRIBUTES.contains(&&*name.local) && !value.contains(['<', '>'])
+            })
             .collect();
     }
     document.html()
@@ -382,6 +408,8 @@ const DEMO_HOSTILE: &str = r#"<html><head>
 <object data="/api/mail-hostile/object"></object>
 <embed src="/api/mail-hostile/embed">
 <p><a href="https://example.com/" ping="/api/mail-hostile/ping">Read our help page</a></p>
+<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;/mglyph&gt;&lt;link rel=prefetch href=/api/mail-hostile/mxss&gt;">
+<noscript><p title="</noscript><link rel=stylesheet href=/api/mail-hostile/noscript>"></noscript>
 </body></html>"#;
 
 fn demo_folders() -> Vec<MailFolder> {
@@ -703,6 +731,10 @@ mod tests {
             "mail-hostile/refresh",
             "dns-prefetch",
             "tracker.example/\"",
+            "mail-hostile/mxss",
+            "mail-hostile/noscript",
+            "<math",
+            "<noscript",
         ] {
             assert!(!mail.contains(gone), "{gone}: {mail}");
         }
@@ -717,15 +749,68 @@ mod tests {
         );
     }
 
+    /// Served as the body is: nothing that fetches or sets the base survives a second parse.
+    fn served(html: &str) -> String {
+        let mail = MailMessage {
+            html: true,
+            body: html.to_owned(),
+            ..MailMessage::default()
+        };
+        body_document(&mail).to_ascii_lowercase()
+    }
+
+    #[test]
+    fn markup_hidden_in_text_does_not_come_back() {
+        let payloads = [
+            r#"<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;/mglyph&gt;&lt;link rel=dns-prefetch href=//opened.tracker.example&gt;">"#,
+            r#"<svg><style><img title="</style><link rel=prefetch href=/x><meta http-equiv=refresh content=0>"></style></svg>"#,
+            r#"<svg></p><style><a id="</style><iframe src=/x></iframe><base href=//tracker.example/>">"#,
+            r#"<noscript><p title="</noscript><link rel=stylesheet href=/x><iframe src=/y>"></noscript>"#,
+            r#"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)><link href=/z>"#,
+        ];
+        for payload in payloads {
+            let body = served(payload);
+            let body = body.strip_prefix(BASE).unwrap();
+            for gone in [
+                "<link",
+                "<meta",
+                "<iframe",
+                "<base",
+                "<svg",
+                "<math",
+                "<noscript",
+            ] {
+                assert!(!body.contains(gone), "{gone} in {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_mail_is_escaped_and_stable_html_converges() {
+        let mail = MailMessage {
+            html: false,
+            body: "<b>x</b>".to_owned(),
+            ..MailMessage::default()
+        };
+        assert!(body_document(&mail).contains("&lt;b&gt;x&lt;/b&gt;"));
+        assert!(inert("<p>stable</p>").is_some());
+    }
+
     #[test]
     fn inert_keeps_a_plain_mail_whole() {
-        let html = inert("<p>Hi <b>there</b></p><table><tr><td>1</td></tr></table>");
+        let html = inert(r#"<a href="https://example.com/" title="a <b> c">x</a>"#).unwrap();
+        assert!(
+            html.contains(r#"<a href="https://example.com/">x</a>"#),
+            "{html}"
+        );
+        let html = inert("<p>Hi <b>there</b></p><table><tr><td>1</td></tr></table>").unwrap();
         assert!(
             html.contains("<p>Hi <b>there</b></p>") && html.contains("<td>1</td>"),
             "{html}"
         );
         let html =
-            inert(r#"<p><img src="data:x" srcset="a 2x" alt="pic"></p><form><input></form>"#);
+            inert(r#"<p><img src="data:x" srcset="a 2x" alt="pic"></p><form><input></form>"#)
+                .unwrap();
         assert!(
             html.contains(r#"src="data:x""#)
                 && html.contains(r#"alt="pic""#)
