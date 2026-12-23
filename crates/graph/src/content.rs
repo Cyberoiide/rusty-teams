@@ -24,14 +24,22 @@ impl Graph {
         decode_binary(url, answer)
     }
 
-    /// Anonymous binary GET of a public image URL (GIF or sticker CDN), run inside the page.
+    /// Anonymous binary GET of a public image URL (GIF or sticker CDN, a card's picture). The URL
+    /// comes from a message, so it never reaches a private host or the page.
     pub async fn download_external_image(&self, url: &str) -> Result<Photo> {
-        let request = Request::anonymous_binary_get(url, Vec::new());
+        let request = external_image_request(url);
         let answer = self
             .media_session()
             .send(request, &Scope::graph(EXTERNAL_IMAGE_SCOPE))
             .await?;
         decode_binary(url, answer)
+    }
+}
+
+fn external_image_request(url: &str) -> Request {
+    Request {
+        public_only: true,
+        ..Request::anonymous_binary_get(url, Vec::new())
     }
 }
 
@@ -49,6 +57,12 @@ pub fn hosted_content_scope(url: &str) -> Option<Scope> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_from_a_message_stays_public() {
+        let request = external_image_request("https://cdn.example.com/a.png");
+        assert!(request.public_only && request.anonymous && request.binary);
+    }
 
     #[test]
     fn scope_follows_the_conversation_kind() {

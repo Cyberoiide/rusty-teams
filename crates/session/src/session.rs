@@ -404,6 +404,14 @@ impl Session {
         {
             return Ok((results, Path::Native));
         }
+        // The page checks neither addresses nor redirects, and has the account's cookies.
+        if requests.iter().any(|request| request.public_only) {
+            let refused = requests
+                .iter()
+                .map(|_| crate::native::refused_not_public())
+                .collect();
+            return Ok((refused, Path::Native));
+        }
         if let Some(trace) = trace::current() {
             trace.set_phase(Phase::Page);
         }
@@ -867,6 +875,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answers[0].status, 0);
+    }
+
+    /// Without the native client (`TEAMS_PAGE_FETCH`, or it could not be built), and with it for a
+    /// URL it does not take.
+    #[tokio::test]
+    async fn a_public_only_request_never_falls_back_to_the_page() {
+        for (native_http, url) in [
+            (false, "https://evil.example/a.png"),
+            (false, "HTTPS://evil.example/a.png"),
+            (false, "https:/evil.example/a.png"),
+            (false, "https:\\\\evil.example/a.png"),
+            (false, " https://evil.example/a.png"),
+            (false, "https://teams.cloud.microsoft/v2/"),
+            (false, "http://evil.example/a.png"),
+            (true, "http://evil.example/a.png"),
+            (true, "http://teams.cloud.microsoft/v2/"),
+            (true, "not a url"),
+        ] {
+            let tab = ScriptedTab::answering(vec![page_result(200, None)]);
+            let config = SessionConfig {
+                native_http,
+                ..SessionConfig::default()
+            };
+            let session = Session::with_transport(tab.clone(), config).await.unwrap();
+            let request = Request {
+                public_only: true,
+                ..Request::anonymous_binary_get(url, Vec::new())
+            };
+            let answers = session.batch(&[request], &Scope::graph("x")).await.unwrap();
+            assert_eq!(answers[0].status, 0, "{url}");
+            assert!(tab.expressions().is_empty(), "{url}");
+        }
     }
 
     #[tokio::test]

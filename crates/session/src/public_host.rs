@@ -1,4 +1,4 @@
-//! Anonymous requests go to any host a message names (a bot card's picture, a GIF): they must not
+//! `public_only` requests go to any host a message names (a bot card's picture, a GIF): they must not
 //! reach this machine or its network, also not by a redirect or a name that points inside.
 
 use std::net::IpAddr;
@@ -13,8 +13,9 @@ use crate::trace::{TimedConnectLayer, TimedResolver};
 const MAX_REDIRECTS: usize = 5;
 
 /// Whether `address` is on the public internet: not loopback, private, link-local, unique-local,
-/// shared, benchmarking, IETF protocol, NAT64, multicast or unspecified.
-pub fn is_public_address(address: IpAddr) -> bool {
+/// shared, benchmarking, IETF protocol, reserved, multicast or unspecified. A NAT64 address is
+/// judged by the IPv4 address in it.
+pub(crate) fn is_public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => {
             let [a, b, c, _] = v4.octets();
@@ -22,9 +23,10 @@ pub fn is_public_address(address: IpAddr) -> bool {
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
-                || v4.is_broadcast()
                 || v4.is_multicast()
                 || a == 0
+                // Reserved 240.0.0.0/4 (RFC 1112), broadcast included.
+                || a >= 240
                 // Shared address space (RFC 6598).
                 || (a == 100 && (64..128).contains(&b))
                 // Benchmarking (RFC 2544).
@@ -35,23 +37,29 @@ pub fn is_public_address(address: IpAddr) -> bool {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => is_public_address(IpAddr::V4(v4)),
             None => {
-                let [first, second, ..] = v6.segments();
+                let [first, second, middle @ .., high, low] = v6.segments();
+                // NAT64 (RFC 6052): what a name resolves to on a network with IPv6 only.
+                if (first, second, middle) == (0x64, 0xff9b, [0; 4]) {
+                    let [a, b] = high.to_be_bytes();
+                    let [c, d] = low.to_be_bytes();
+                    return is_public_address(IpAddr::from([a, b, c, d]));
+                }
                 !(v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
                     // Unique local fc00::/7 and link-local fe80::/10.
                     || (first & 0xfe00) == 0xfc00
                     || (first & 0xffc0) == 0xfe80
-                    // NAT64 64:ff9b::/96 reaches IPv4 addresses, private ones too.
+                    // Local-use NAT64 (RFC 8215) and the rest of that block.
                     || (first == 0x64 && second == 0xff9b))
             }
         },
     }
 }
 
-/// Where an anonymous request may go: `https` to a domain name. An address literal skips the
+/// Where a `public_only` request may go: `https` to a domain name. An address literal skips the
 /// resolver, so it is refused here.
-pub(crate) fn is_anonymous_target(url: &reqwest::Url) -> bool {
+pub(crate) fn is_public_target(url: &reqwest::Url) -> bool {
     url.scheme() == "https" && url.domain().is_some()
 }
 
@@ -78,15 +86,17 @@ impl Resolve for PublicResolver {
 fn redirect(attempt: Attempt) -> reqwest::redirect::Action {
     if attempt.previous().len() > MAX_REDIRECTS {
         attempt.error("too many redirects")
-    } else if is_anonymous_target(attempt.url()) {
+    } else if is_public_target(attempt.url()) {
         attempt.follow()
     } else {
-        attempt.error("redirect to a host anonymous requests may not reach")
+        attempt.error("redirect to a host that is not public")
     }
 }
 
-/// The client of anonymous requests. `resolver` is [`PublicResolver`] but in tests.
-pub(crate) fn anonymous_client<R: Resolve + 'static>(
+/// The client of `public_only` requests. `resolver` is [`PublicResolver`] but in tests.
+/// Behind an HTTPS proxy the proxy resolves the name of the target, so the address check does not
+/// protect there: it only sees the proxy's own name, and refuses a proxy with a private address.
+pub(crate) fn public_client<R: Resolve + 'static>(
     timeout: Duration,
     resolver: R,
 ) -> reqwest::Result<reqwest::Client> {
@@ -124,17 +134,27 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
             "64:ff9b::a00:5",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::808:808",
         ] {
             assert!(!is_public_address(address.parse().unwrap()), "{address}");
         }
-        for address in ["93.184.215.14", "8.8.8.8", "198.20.0.1", "2606:4700::1111"] {
+        for address in [
+            "93.184.215.14",
+            "8.8.8.8",
+            "198.20.0.1",
+            "2606:4700::1111",
+            "64:ff9b::808:808",
+        ] {
             assert!(is_public_address(address.parse().unwrap()), "{address}");
         }
     }
 
     #[test]
-    fn anonymous_requests_go_to_https_names_only() {
+    fn public_requests_go_to_https_names_only() {
         for (url, allowed) in [
             ("https://cdn.example.com/a.png", true),
             ("http://cdn.example.com/a.png", false),
@@ -142,7 +162,7 @@ mod tests {
             ("https://[::1]/a.png", false),
         ] {
             let url = reqwest::Url::parse(url).unwrap();
-            assert_eq!(is_anonymous_target(&url), allowed, "{url}");
+            assert_eq!(is_public_target(&url), allowed, "{url}");
         }
     }
 
@@ -191,7 +211,7 @@ mod tests {
             |addr| format!("https://localhost:{}/meta", addr.port()),
         ] {
             let (addr, count) = redirecting(location).await;
-            let client = anonymous_client(Duration::from_secs(5), Pinned(addr)).unwrap();
+            let client = public_client(Duration::from_secs(5), Pinned(addr)).unwrap();
             let url = format!("http://public.test:{}/a.png", addr.port());
             let answer = client.get(&url).send().await;
             assert!(answer.is_err(), "{answer:?}");
@@ -201,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_with_only_inside_addresses_is_not_reached() {
-        let client = anonymous_client(Duration::from_secs(5), PublicResolver).unwrap();
+        let client = public_client(Duration::from_secs(5), PublicResolver).unwrap();
         assert!(client.get("https://localhost/a.png").send().await.is_err());
     }
 }
