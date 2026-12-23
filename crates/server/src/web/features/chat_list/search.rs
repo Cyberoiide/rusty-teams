@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
@@ -20,6 +21,10 @@ const SEARCH_CHATS: usize = 8;
 const SEARCH_PEOPLE: usize = 8;
 const SEARCH_MESSAGES: usize = 20;
 const PEOPLE: usize = 20;
+/// The directory can take a minute, for a new token. Search has chats and messages to show
+/// meanwhile; the people search has little without it.
+const SEARCH_WAIT: Duration = Duration::from_secs(2);
+const PEOPLE_WAIT: Duration = Duration::from_secs(10);
 
 /// `q` trimmed, with 1..=`max` characters.
 fn text_of(uri: &Uri, max: usize) -> Option<String> {
@@ -86,7 +91,7 @@ pub(super) async fn search(State(state): State<Arc<WebState>>, uri: Uri) -> Resp
             }))
         })
         .collect();
-    let people = people(&state, &text, SEARCH_PEOPLE).await;
+    let people = people(&state, &text, SEARCH_PEOPLE, SEARCH_WAIT).await;
     json(json!({"chats": chats, "people": people, "messages": messages}))
 }
 
@@ -95,7 +100,7 @@ pub(super) async fn people_route(State(state): State<Arc<WebState>>, uri: Uri) -
     let Some(text) = text_of(&uri, MAX_PEOPLE_CHARS) else {
         return error(StatusCode::BAD_REQUEST, "q");
     };
-    json(json!({"people": people(&state, &text, PEOPLE).await}))
+    json(json!({"people": people(&state, &text, PEOPLE, PEOPLE_WAIT).await}))
 }
 
 fn person(id: &str, name: &str, mail: Option<&str>, title: Option<&str>) -> Value {
@@ -103,8 +108,9 @@ fn person(id: &str, name: &str, mail: Option<&str>, title: Option<&str>) -> Valu
 }
 
 /// The members of stored chats whose name holds `text`, then the directory's, at most `max`, each
-/// once, never me. A directory that fails leaves the store's.
-async fn people(state: &WebState, text: &str, max: usize) -> Vec<Value> {
+/// once, never me. The directory gives the store's people their mail and title, which tell two of
+/// one name apart. One that fails, or takes longer than `wait`, leaves the store's as they are.
+async fn people(state: &WebState, text: &str, max: usize, wait: Duration) -> Vec<Value> {
     let needle = text.to_lowercase();
     let me = state.store.meta("me_user_id").ok().flatten();
     let mut seen: HashSet<String> = me.into_iter().collect();
@@ -121,21 +127,32 @@ async fn people(state: &WebState, text: &str, max: usize) -> Vec<Value> {
             found.push(person(id, &member.display_name, None, None));
         }
     }
-    let directory = teams(state).filter(|_| found.len() < max);
-    if let Some(teams) = directory {
-        match teams.search_people(text).await {
-            Ok(users) => {
+    if let Some(teams) = teams(state) {
+        // In its own task: it goes on after the wait, and the engine keeps its answer for the next
+        // search of the same text.
+        let query = text.to_owned();
+        let asked = tokio::spawn(async move { teams.search_people(&query).await });
+        match tokio::time::timeout(wait, asked).await {
+            Ok(Ok(Ok(users))) => {
                 for user in users {
                     let mail = user.mail.as_deref().or(user.user_principal_name.as_deref());
                     let Some(name) = user.display_name.as_deref().or(mail) else {
                         continue;
                     };
+                    let title = user.job_title.as_deref();
                     if seen.insert(user.id.clone()) {
-                        found.push(person(&user.id, name, mail, user.job_title.as_deref()));
+                        found.push(person(&user.id, name, mail, title));
+                    } else if let Some(known) = found.iter_mut().find(|row| row["id"] == user.id) {
+                        known["mail"] = json!(mail);
+                        known["title"] = json!(title);
                     }
                 }
             }
-            Err(problem) => log::debug!("directory search failed: {}", crate::loggable(&problem)),
+            Ok(Ok(Err(problem))) => {
+                log::debug!("directory search failed: {}", crate::loggable(&problem));
+            }
+            Ok(Err(_)) => log::debug!("directory search ended"),
+            Err(_) => log::debug!("directory search is slow"),
         }
     }
     found.truncate(max);
@@ -231,7 +248,7 @@ mod tests {
         assert_eq!(
             found["people"],
             json!([
-                {"id": "user-ada", "name": "Ada Example", "mail": null, "title": null},
+                {"id": "user-ada", "name": "Ada Example", "mail": "ada@example.com", "title": "Engineer"},
                 {"id": "user-adam", "name": "Adam Example", "mail": "adam@example.com", "title": "Engineer"},
             ])
         );

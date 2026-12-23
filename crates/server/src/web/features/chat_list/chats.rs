@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use store::{ChatRecord, MemberRecord};
 use teams_core::FolderChange;
 
-use super::{listed, teams};
+use super::{listed, one_on_one_with, teams};
 use crate::web::api::{
     changed, error, failed, json, not_found, refused, sent_answer, write_failed,
 };
@@ -60,8 +60,9 @@ struct NewChat {
     id: Option<String>,
 }
 
-/// `POST /api/chats` `{"people", "topic"?, "id"}`: a one-on-one chat (Teams gives the one there is),
-/// or a group.
+/// `POST /api/chats` `{"people", "topic"?, "id"}`: a one-on-one chat, or a group. The one-on-one
+/// chat the store has is given as it is: what Teams answers for it would replace its row with one
+/// that has no preview, time or unread messages.
 pub(super) async fn create(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
     let Ok(NewChat {
         people,
@@ -88,6 +89,13 @@ pub(super) async fn create(State(state): State<Arc<WebState>>, body: Bytes) -> R
     };
     if !send_id_ok(id.as_ref()) {
         return bad("id");
+    }
+    if let [person] = &people[..] {
+        match one_on_one_with(&state.store, person) {
+            Ok(Some(id)) => return sent_answer(Sent::Yes { id }),
+            Ok(None) => {}
+            Err(problem) => return failed(problem),
+        }
     }
     let Some(teams) = teams(&state) else {
         return refused(Failure::NotSignedIn);
@@ -315,12 +323,32 @@ async fn folders(state: &WebState, what: &str, change: FolderChange) -> Response
     listed(state, what, teams.change_folders(change).await)
 }
 
-/// `POST /api/folders` `{"name"}`
+#[derive(Deserialize)]
+struct NewFolder {
+    name: String,
+    id: Option<String>,
+}
+
+/// `POST /api/folders` `{"name", "id"}`: 201 with an empty id, as Teams does not say which one is
+/// new.
 pub(super) async fn create_folder(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
-    let Some(name) = name_of(&body) else {
+    let Ok(NewFolder { name, id }) = serde_json::from_slice(&body) else {
         return bad("name");
     };
-    folders(&state, "create section", FolderChange::Create { name }).await
+    let Some(name) = folder_name(&name) else {
+        return bad("name");
+    };
+    if !send_id_ok(id.as_ref()) {
+        return bad("id");
+    }
+    let Some(teams) = teams(&state) else {
+        return refused(Failure::NotSignedIn);
+    };
+    let work = async move {
+        let made = teams.change_folders(FolderChange::Create { name }).await;
+        Sent::from(made.map(|()| String::new()))
+    };
+    sent_answer(send_once(&state, "", id, work).await)
 }
 
 /// `PATCH /api/folders/{folder}` `{"name"}`
@@ -606,6 +634,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_one_on_one_there_is_stays_as_it_is() {
+        let fake = Arc::new(crate::web::fake::Fake::default());
+        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
+        let member = |id: &str| MemberRecord {
+            user_id: Some(id.to_owned()),
+            display_name: id.to_owned(),
+        };
+        let ada = ChatRecord {
+            id: "19:ada@unq.gbl.spaces".to_owned(),
+            kind: "oneOnOne".to_owned(),
+            last_message_preview: Some("See you there".to_owned()),
+            unread: true,
+            members: vec![member("user-ada"), member(ME)],
+            ..ChatRecord::default()
+        };
+        store.upsert_chats(std::slice::from_ref(&ada)).unwrap();
+        let before = store.chat(&ada.id).unwrap();
+        let body = r#"{"people":["user-ada"],"id":"a"}"#;
+        let made = write(addr, "POST", "/api/chats", &cookie, body).await;
+        assert_eq!(status(&made), "201");
+        assert_eq!(made.1, json!({"id": ada.id}).to_string());
+        assert_eq!(store.chat(&ada.id).unwrap(), before);
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("one_on_one"))
+        );
+    }
+
+    #[tokio::test]
     async fn a_chat_is_muted_hidden_unhidden_and_left() {
         let fake = Arc::new(crate::web::fake::Fake::default());
         let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
@@ -689,9 +748,9 @@ mod tests {
     async fn sections_need_a_folder_source_and_older_chats_end() {
         let fake = Arc::new(crate::web::fake::Fake::default());
         let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
-        // The fake engine has no folder source: Teams' refusal, not a crash.
+        // The fake engine has no folder source: no clear answer, not a crash.
         let made = write(addr, "POST", "/api/folders", &cookie, r#"{"name":"Work"}"#).await;
-        assert_eq!(status(&made), "502");
+        assert_eq!(status(&made), "504");
         let older = get_json(addr, "/api/chats/older", &cookie).await;
         assert_eq!(older, json!({"loaded": 0, "more": false}));
     }

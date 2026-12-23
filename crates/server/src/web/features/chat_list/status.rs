@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use teams_core::{Activity, Availability, Presence};
 
-use super::{partners, teams};
+use super::{Calls, people, teams};
 use crate::web::WebState;
 use crate::web::api::{error, json, refused, time, write_failed};
 use crate::web::teams::Failure;
@@ -44,6 +44,17 @@ fn dot(presence: Presence) -> &'static str {
     }
 }
 
+/// The dot of everyone in `people` the engine knows.
+pub(super) fn dots(state: &WebState, teams: &dyn Calls) -> Map<String, Value> {
+    people(&state.store)
+        .into_iter()
+        .filter_map(|user| {
+            let dot = dot(teams.presence(&user)?);
+            Some((user, json!(dot)))
+        })
+        .collect()
+}
+
 /// `GET /api/presence`: the partners of the one-on-one chats and me, from what the engine knows.
 pub(super) async fn presence(State(state): State<Arc<WebState>>) -> Response {
     if state.demo {
@@ -53,16 +64,8 @@ pub(super) async fn presence(State(state): State<Arc<WebState>>) -> Response {
             .collect();
         return json(Value::Object(dots));
     }
-    let mut dots = Map::new();
-    if let Some(teams) = teams(&state) {
-        let me = state.store.meta("me_user_id").ok().flatten();
-        for user in partners(&state.store).into_iter().chain(me) {
-            if let Some(presence) = teams.presence(&user) {
-                dots.insert(user, json!(dot(presence)));
-            }
-        }
-    }
-    json(Value::Object(dots))
+    let dots = teams(&state).map(|teams| dots(&state, &*teams));
+    json(Value::Object(dots.unwrap_or_default()))
 }
 
 fn own_json(status: &PresenceStatus) -> Value {
@@ -293,11 +296,9 @@ mod tests {
         assert!(notes[2].as_ref().unwrap().show_when_messaged);
     }
 
-    /// `start` watches the partners, an endpoint subscribes them, a pushed presence shows.
-    #[tokio::test]
-    async fn presence_is_watched_and_pushed() {
-        let fake = Arc::new(Fake::default());
-        let engine = chat_engine(&fake, SyncConfig::default()).await;
+    /// The web app over a fake Teams, with one one-on-one chat, with Ada.
+    async fn with_ada(fake: &Arc<Fake>) -> Arc<WebState> {
+        let engine = chat_engine(fake, SyncConfig::default()).await;
         let store = engine.store().clone();
         store
             .upsert_chats(&[ChatRecord {
@@ -318,6 +319,14 @@ mod tests {
             .unwrap();
         let state = state_on(store);
         assert!(state.engine.set(Arc::new(engine)).is_ok());
+        state
+    }
+
+    /// `start` watches the partners, an endpoint subscribes them, a pushed presence shows.
+    #[tokio::test]
+    async fn presence_is_watched_and_pushed() {
+        let fake = Arc::new(Fake::default());
+        let state = with_ada(&fake).await;
         let mut changes = state.changes.subscribe();
         let feature = super::super::Feature;
         feature.start(&state);
@@ -326,8 +335,8 @@ mod tests {
             trouter_uri: "https://trouter.invalid/1".to_owned(),
         };
         let wait = std::time::Duration::from_millis(20);
-        // `start` remembers the partners at once, before its own task runs.
-        assert!(super::super::unwatched_partners(&state).is_empty());
+        // `start` remembers the people at once, before its own task runs.
+        assert!(super::super::unwatched_people(&state).is_empty());
         for _ in 0..100 {
             feature.realtime(&state, &RealtimeEvent::Endpoint(endpoint.clone()));
             if !fake.presence_subscriptions.lock().unwrap().is_empty() {
@@ -336,7 +345,8 @@ mod tests {
             tokio::time::sleep(wait).await;
         }
         let subscribed = fake.presence_subscriptions.lock().unwrap().clone();
-        assert_eq!(subscribed[0].1, ["user-ada"]);
+        assert!(subscribed[0].1.contains(&"user-ada".to_owned()));
+        assert!(subscribed[0].1.contains(&crate::web::fake::ME.to_owned()));
         let update = PresenceUpdate {
             user_id: "user-ada".to_owned(),
             availability: "DoNotDisturb".to_owned(),
@@ -350,9 +360,53 @@ mod tests {
                 _ => continue,
             }
         };
-        assert_eq!(told, ("presence", json!({})));
+        assert_eq!(told.0, "presence");
+        assert_eq!(told.1["user-ada"], "dnd");
+        // The same again is no news.
+        while changes.try_recv().is_ok() {}
+        feature.core_event(&state, &teams_core::CoreEvent::PresenceChanged);
+        assert!(changes.try_recv().is_err());
         let (addr, cookie) = serve(state).await;
         let dots = get_json(addr, "/api/presence", &cookie).await;
         assert_eq!(dots["user-ada"], "dnd");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn presence_is_renewed_and_read_again_while_a_page_is_open() {
+        let fake = Arc::new(Fake::default());
+        let state = with_ada(&fake).await;
+        let teams = super::super::teams(&state).unwrap();
+        let endpoint = TrouterEndpoint {
+            endpoint_id: "endpoint-1".to_owned(),
+            trouter_uri: "https://trouter.invalid/1".to_owned(),
+        };
+        teams.presence_endpoint(endpoint).await.unwrap();
+        teams
+            .watch_presence(&["user-ada".to_owned()])
+            .await
+            .unwrap();
+        fake.presence_answers.lock().unwrap().push(graph::Presence {
+            user_id: "user-ada".to_owned(),
+            availability: "Busy".to_owned(),
+            activity: None,
+        });
+        let minutes =
+            |minutes: u64| tokio::time::sleep(std::time::Duration::from_secs(minutes * 60));
+        tokio::spawn(super::super::keep_presence(state.clone(), teams.clone()));
+        minutes(29).await;
+        assert_eq!(teams.presence("user-ada"), None, "no page is open");
+        assert_eq!(fake.presence_subscriptions.lock().unwrap().len(), 1);
+        let mut page = state.changes.subscribe();
+        minutes(3).await;
+        assert_eq!(fake.presence_subscriptions.lock().unwrap().len(), 2);
+        let crate::web::Change::Event { kind, data } = page.try_recv().unwrap() else {
+            panic!("not an event");
+        };
+        assert_eq!((kind, &data["user-ada"]), ("presence", &json!("busy")));
+        // Then every five minutes, not every minute.
+        assert!(page.try_recv().is_err());
+        minutes(5).await;
+        assert!(page.try_recv().is_ok());
+        assert!(page.try_recv().is_err());
     }
 }

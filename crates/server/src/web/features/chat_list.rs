@@ -10,6 +10,7 @@ mod status;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
@@ -20,9 +21,10 @@ use chatsvc::{
     ForcedAvailability, HistoryShare, PresenceStatus, PresenceUpdate, RealtimeEvent, StatusNote,
     TrouterEndpoint,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use store::{ChatRecord, FolderRecord, MemberRecord, MessageImportance, Store};
 use teams_core::{BoxFuture, ChatSection, CoreEvent, FolderChange, Presence, Result, SavedMessage};
+use tokio::time::Instant;
 
 use super::for_engines;
 use crate::web::api::{changed, failed, json, time, write_failed};
@@ -42,6 +44,13 @@ const OTHERS_KIND: &str = "others";
 const MUTED_KIND: &str = "muted";
 const MUTED_ID: &str = "muted_chats";
 const DELETED: &str = "Message deleted";
+/// How often `keep_presence` looks at what is due.
+const PRESENCE_TICK: Duration = Duration::from_secs(60);
+/// `PUSHED_PRESENCE_MAX_AGE` in `crates/app-state/src/data.rs`.
+const PRESENCE_READ: Duration = Duration::from_secs(5 * 60);
+/// `PRESENCE_RESUBSCRIBE` in `crates/app-state/src/backend.rs`.
+const PRESENCE_RENEW: Duration = Duration::from_secs(30 * 60);
+const PRESENCE_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
 pub struct Feature;
 
@@ -86,13 +95,14 @@ impl super::Feature for Feature {
         let Some(teams) = teams(state) else {
             return;
         };
-        let partners = unwatched_partners(state);
+        let people = unwatched_people(state);
+        tokio::spawn(keep_presence(state.clone(), teams.clone()));
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(problem) = teams.refresh_own_status().await {
                 log::debug!("own status not read: {}", crate::loggable(&problem));
             }
-            watch(&state, &*teams, partners).await;
+            watch(&state, &*teams, people).await;
         });
     }
 
@@ -124,22 +134,16 @@ impl super::Feature for Feature {
     fn core_event(&self, state: &Arc<WebState>, event: &CoreEvent) {
         match event {
             CoreEvent::PresenceChanged | CoreEvent::PresenceStatusChanged(_) => {
-                changed(
-                    state,
-                    Change::Event {
-                        kind: "presence",
-                        data: json!({}),
-                    },
-                );
+                tell_dots(state, false);
             }
             CoreEvent::SidebarChanged => {
                 let Some(teams) = teams(state) else {
                     return;
                 };
-                let partners = unwatched_partners(state);
-                if !partners.is_empty() {
+                let people = unwatched_people(state);
+                if !people.is_empty() {
                     let state = state.clone();
-                    tokio::spawn(async move { watch(&state, &*teams, partners).await });
+                    tokio::spawn(async move { watch(&state, &*teams, people).await });
                 }
             }
             _ => {}
@@ -185,6 +189,7 @@ pub trait Calls: Send + Sync {
     fn apply_presence(&self, updates: &[PresenceUpdate]);
     fn concerns_me(&self, updates: &[PresenceUpdate]) -> bool;
     fn presence_endpoint(&self, endpoint: TrouterEndpoint) -> BoxFuture<'_, Result<()>>;
+    fn resubscribe_presence(&self) -> BoxFuture<'_, Result<()>>;
     fn list_saved(&self) -> BoxFuture<'_, Result<Vec<SavedMessage>>>;
     fn load_older_chats(&self) -> BoxFuture<'_, Result<usize>>;
     fn has_older_chats(&self) -> bool;
@@ -277,6 +282,9 @@ for_engines!(impl Calls {
     fn presence_endpoint(&self, endpoint: TrouterEndpoint) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.presence_endpoint(endpoint))
     }
+    fn resubscribe_presence(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.resubscribe_presence())
+    }
     fn list_saved(&self) -> BoxFuture<'_, Result<Vec<SavedMessage>>> {
         Box::pin(self.list_saved())
     }
@@ -304,14 +312,14 @@ fn listed(state: &WebState, what: &str, result: Result<()>) -> Response {
     }
 }
 
-/// The partners whose presence is watched, so a list change asks Teams only for new ones.
+/// The people whose presence is watched, so a list change asks Teams only for new ones.
 #[derive(Default)]
 struct Watched(Mutex<HashSet<String>>);
 
-fn unwatched_partners(state: &WebState) -> Vec<String> {
+fn unwatched_people(state: &WebState) -> Vec<String> {
     let watched = state.ext::<Watched>();
     let mut watched = lock(&watched.0);
-    partners(&state.store)
+    people(&state.store)
         .into_iter()
         .filter(|user| watched.insert(user.clone()))
         .collect()
@@ -335,8 +343,95 @@ async fn watch(state: &WebState, teams: &dyn Calls, users: Vec<String>) {
     }
 }
 
-/// The other person of every stored one-on-one chat.
-fn partners(store: &Store) -> Vec<String> {
+/// When a call of `keep_presence` is made next.
+struct Due {
+    every: Duration,
+    at: Instant,
+    refused: u32,
+}
+
+impl Due {
+    fn new(every: Duration) -> Self {
+        Due {
+            every,
+            at: Instant::now() + every,
+            refused: 0,
+        }
+    }
+
+    fn now(&self) -> bool {
+        Instant::now() >= self.at
+    }
+
+    /// The next one after its interval; while Teams refuses, after 10, 20, 40, then 60 minutes.
+    fn done(&mut self, what: &str, result: Result<()>) {
+        let wait = match result {
+            Ok(()) => {
+                self.refused = 0;
+                self.every
+            }
+            Err(problem) => {
+                log::debug!("presence not {what}: {}", crate::loggable(&problem));
+                self.refused = (self.refused + 1).min(4);
+                (PRESENCE_READ * 2_u32.pow(self.refused)).min(PRESENCE_RETRY_MAX)
+            }
+        };
+        self.at = Instant::now() + wait;
+    }
+}
+
+/// Teams forgets a presence subscription that is not renewed, and pushes get lost: renews it, and
+/// while a page is open reads everyone's presence again.
+async fn keep_presence(state: Arc<WebState>, teams: Arc<dyn Calls>) {
+    let mut renew = Due::new(PRESENCE_RENEW);
+    let mut read = Due::new(PRESENCE_READ);
+    loop {
+        tokio::time::sleep(PRESENCE_TICK).await;
+        if renew.now() {
+            renew.done("renewed", teams.resubscribe_presence().await);
+        }
+        // Each open page listens to the changes.
+        if read.now() && state.changes.receiver_count() > 0 {
+            let result = teams.refresh_presence(&people(&state.store)).await;
+            if result.is_ok() {
+                // All of them: a page may have missed a change.
+                tell_dots(&state, true);
+            }
+            read.done("read again", result);
+        }
+    }
+}
+
+/// The dots the open pages were told.
+#[derive(Default)]
+struct Told(Mutex<Map<String, Value>>);
+
+/// Sends the open pages the dots that changed since the last time, or all of them.
+fn tell_dots(state: &WebState, all: bool) {
+    let Some(teams) = teams(state) else {
+        return;
+    };
+    let mut dots = status::dots(state, &*teams);
+    let told = state.ext::<Told>();
+    let mut told = lock(&told.0);
+    if !all {
+        dots.retain(|user, dot| told.get(user) != Some(dot));
+    }
+    if dots.is_empty() {
+        return;
+    }
+    told.extend(dots.clone());
+    changed(
+        state,
+        Change::Event {
+            kind: "presence",
+            data: Value::Object(dots),
+        },
+    );
+}
+
+/// Whose presence the page shows: my own, and the other person of every stored one-on-one chat.
+fn people(store: &Store) -> Vec<String> {
     let me = store.meta("me_user_id").ok().flatten();
     let Ok(sidebar) = store.sidebar() else {
         return Vec::new();
@@ -346,8 +441,19 @@ fn partners(store: &Store) -> Vec<String> {
         .chats
         .iter()
         .filter_map(|chat| partner(chat, me.as_deref()))
+        .chain(me.clone())
         .filter(|user| seen.insert(user.clone()))
         .collect()
+}
+
+/// The one-on-one chat with `user`, as `existing_one_on_one` in `crates/app-state/src/data.rs`.
+fn one_on_one_with(store: &Store, user: &str) -> store::Result<Option<String>> {
+    let me = store.meta("me_user_id")?;
+    let chats = store.sidebar()?.chats;
+    let found = chats
+        .into_iter()
+        .find(|chat| partner(chat, me.as_deref()).as_deref() == Some(user));
+    Ok(found.map(|chat| chat.id))
 }
 
 fn partner(chat: &ChatRecord, me: Option<&str>) -> Option<String> {
@@ -714,16 +820,36 @@ mod tests {
     }
 
     #[test]
-    fn partners_are_the_other_person_of_one_on_one_chats() {
-        let found = partners(&demo_store());
-        for partner in ["demo-jonas", "demo-lea", "demo-mara", "demo-priya"] {
+    fn presence_is_mine_and_the_other_person_s_of_one_on_one_chats() {
+        let found = people(&demo_store());
+        for partner in [
+            "demo-jonas",
+            "demo-lea",
+            "demo-mara",
+            "demo-priya",
+            "demo-me",
+        ] {
             assert_eq!(
                 found.iter().filter(|id| *id == partner).count(),
                 1,
                 "{partner}"
             );
         }
-        assert!(!found.contains(&"demo-me".to_owned()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_presence_calls_wait_longer_each_time() {
+        let mut due = Due::new(PRESENCE_RENEW);
+        let minutes = |due: &Due| (due.at - Instant::now()).as_secs() / 60;
+        assert_eq!(minutes(&due), 30);
+        for wait in [10, 20, 40, 60, 60] {
+            due.done("renewed", Err(teams_core::Error::Unsupported("test")));
+            assert_eq!(minutes(&due), wait);
+        }
+        due.done("renewed", Ok(()));
+        assert_eq!(minutes(&due), 30);
+        due.done("renewed", Err(teams_core::Error::Unsupported("test")));
+        assert_eq!(minutes(&due), 10);
     }
 
     fn chat(id: &str, muted: bool) -> ChatRecord {

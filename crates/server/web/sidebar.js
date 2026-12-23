@@ -261,8 +261,9 @@ export function createSidebar(ownAvatar) {
         });
       }
     }
-    // Older chats land in that section: folded, nobody is waiting for them.
-    if (sections.some((section) => section.more && !collapsed.has(section.id))) items.push({ id: "older", shown: null, build: olderChats });
+    // Older chats land in that section: folded, nobody is waiting for them. Nor under a filter, whose
+    // few rows would leave this line in view until every chat there is had loaded.
+    if (filter === null && sections.some((section) => section.more && !collapsed.has(section.id))) items.push({ id: "older", shown: null, build: olderChats });
     listItems.draw(items);
     drawBadge(sections);
   }

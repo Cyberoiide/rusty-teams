@@ -58,6 +58,8 @@ export function openSearch() {
   input.placeholder = "Jump to a chat, channel, person or message";
   input.setAttribute("aria-label", "Search");
   const list = el("div", "chat-list-people chat-list-search-list");
+  const note = el("div", "chat-list-note");
+  note.setAttribute("role", "status");
   const hints = el(
     "div",
     "chat-list-hints",
@@ -72,7 +74,7 @@ export function openSearch() {
 
   const { close } = dialog({
     title: "Search",
-    body: el("div", "chat-list-search", el("label", "chat-list-search-box", icon("search", 14), input), list, hints),
+    body: el("div", "chat-list-search", el("label", "chat-list-search-box", icon("search", 14), input), note, list, hints),
   });
 
   const go = (href) => {
@@ -122,13 +124,17 @@ export function openSearch() {
     clearTimeout(timer);
     const typed = input.value.trim().slice(0, MAX_QUERY);
     const mine = ++asked;
-    if (!typed) return draw({});
+    // What the text before found is not what Enter should open now.
+    draw({});
+    note.textContent = "";
+    if (!typed) return;
     timer = setTimeout(async () => {
       try {
         const found = await api("GET", `/api/search?q=${enc(typed)}`);
         if (mine === asked) draw(found);
       } catch (error) {
         app.failed(error);
+        if (mine === asked) note.textContent = "Search failed";
       }
     }, SEARCH_DEBOUNCE_MS);
   });
@@ -137,7 +143,7 @@ export function openSearch() {
     if (step) {
       event.preventDefault();
       highlight(at + step);
-    } else if (event.key === "Enter" && picks.length > 0) {
+    } else if (event.key === "Enter" && picks.length > 0 && !event.isComposing) {
       event.preventDefault();
       picks[at].open();
     }

@@ -63,19 +63,15 @@ struct Row<'a> {
     message_id: &'a str,
     author: Option<&'a str>,
     author_id: Option<&'a str>,
-    /// What Teams names the place when the store has no such chat.
-    topic: Option<&'a str>,
     at: DateTime<Utc>,
     preview: &'a str,
 }
 
-/// A row of a quick view; `place` is the stored chat's title.
-fn row(store: &Store, row: Row) -> Value {
-    let place = match store.chat(row.chat_id) {
-        Ok(Some(chat)) => chat.display_title(),
-        _ => row.topic.unwrap_or_default().to_owned(),
-    };
-    json!({
+/// A row of a quick view; `place` is the chat's title. `None` for a chat the store does not have,
+/// such as a channel: the page cannot open it.
+fn row(store: &Store, row: Row) -> Option<Value> {
+    let place = store.chat(row.chat_id).ok()??.display_title();
+    Some(json!({
         "chat_id": row.chat_id,
         "message_id": row.message_id,
         "author": row.author,
@@ -83,7 +79,7 @@ fn row(store: &Store, row: Row) -> Value {
         "place": place,
         "at": time(row.at),
         "preview": row.preview,
-    })
+    }))
 }
 
 /// The rows of stored demo messages.
@@ -97,23 +93,22 @@ fn demo_rows(store: &Store, messages: &[(&str, usize)]) -> Vec<Value> {
                 .ok()?
                 .remove(&id)?;
             let preview = store::plain_text(&message.body_html);
-            Some(row(
+            row(
                 store,
                 Row {
                     chat_id: chat,
                     message_id: &id,
                     author: message.sender_name.as_deref(),
                     author_id: message.sender_id.as_deref(),
-                    topic: None,
                     at: message.created_at,
                     preview: &preview,
                 },
-            ))
+            )
         })
         .collect()
 }
 
-fn saved_row(store: &Store, saved: &SavedMessage) -> Value {
+fn saved_row(store: &Store, saved: &SavedMessage) -> Option<Value> {
     row(
         store,
         Row {
@@ -121,7 +116,6 @@ fn saved_row(store: &Store, saved: &SavedMessage) -> Value {
             message_id: &saved.message_id,
             author: saved.author_name.as_deref(),
             author_id: saved.author_id.as_deref(),
-            topic: saved.topic.as_deref(),
             at: saved.saved_at,
             preview: &saved.preview,
         },
@@ -140,7 +134,7 @@ pub(super) async fn saved(State(state): State<Arc<WebState>>) -> Response {
         Ok(saved) => {
             let rows: Vec<Value> = saved
                 .iter()
-                .map(|saved| saved_row(&state.store, saved))
+                .filter_map(|saved| saved_row(&state.store, saved))
                 .collect();
             json(json!({ "saved": rows }))
         }
@@ -162,18 +156,17 @@ fn stored_mentions(store: &Store) -> Vec<Value> {
     mentions
         .into_iter()
         .filter_map(|item| {
-            Some(row(
+            row(
                 store,
                 Row {
                     chat_id: &item.source_thread_id,
                     message_id: item.source_message_id.as_deref()?,
                     author: Some(item.source_user_name.as_str()).filter(|name| !name.is_empty()),
                     author_id: item.source_user_id.as_deref(),
-                    topic: item.thread_topic.as_deref(),
                     at: DateTime::from_timestamp_millis(item.timestamp_ms)?,
                     preview: &item.preview,
                 },
-            ))
+            )
         })
         .collect()
 }
@@ -242,12 +235,11 @@ mod tests {
         ActivityItem {
             message_id: format!("feed-{message}"),
             activity_type: kind.to_owned(),
-            source_thread_id: "19:gone@thread.v2".to_owned(),
+            source_thread_id: "19:demo-lunch@thread.v2".to_owned(),
             source_message_id: Some(message.to_owned()),
             source_user_id: Some("user-ada".to_owned()),
             source_user_name: "Ada Example".to_owned(),
             preview: format!("preview {message}"),
-            thread_topic: Some("Old topic".to_owned()),
             timestamp_ms: at,
             ..ActivityItem::default()
         }
@@ -261,6 +253,11 @@ mod tests {
                 item("mentionInChat", "1", 1_000),
                 item("reactionInChat", "2", 3_000),
                 item("mention", "3", 2_000),
+                // In a channel.
+                ActivityItem {
+                    source_thread_id: "19:channel@thread.tacv2".to_owned(),
+                    ..item("mention", "4", 4_000)
+                },
             ],
             ..ActivitySnapshot::default()
         };
@@ -276,12 +273,12 @@ mod tests {
             .map(|row| row["message_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["3", "1"]);
-        assert_eq!(mentions["mentions"][0]["place"], "Old topic");
+        assert_eq!(mentions["mentions"][0]["place"], "Lunch crew");
         assert_eq!(mentions["mentions"][0]["at"], "1970-01-01T00:00:02.000Z");
     }
 
     #[test]
-    fn a_saved_message_is_placed_in_its_chat_or_topic() {
+    fn a_saved_message_is_placed_in_its_chat_or_left_out() {
         let store = demo_store();
         let saved = |chat: &str| SavedMessage {
             conversation_id: chat.to_owned(),
@@ -294,13 +291,10 @@ mod tests {
             topic: Some("Topic".to_owned()),
         };
         assert_eq!(
-            saved_row(&store, &saved("19:demo-lunch@thread.v2"))["place"],
+            saved_row(&store, &saved("19:demo-lunch@thread.v2")).unwrap()["place"],
             "Lunch crew"
         );
-        assert_eq!(
-            saved_row(&store, &saved("19:gone@thread.v2"))["place"],
-            "Topic"
-        );
+        assert_eq!(saved_row(&store, &saved("19:channel@thread.tacv2")), None);
     }
 
     #[tokio::test]

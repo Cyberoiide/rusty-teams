@@ -1,11 +1,11 @@
 // Picking people (views/new_chat.rs): "To:" with a people search and the picked ones as chips, and
 // the New chat dialog. Nothing is created before the button that names it is pressed.
-import { api, sendId } from "../../api.js";
+import { api } from "../../api.js";
 import { face } from "../../avatar.js";
 import { chatHref, el, icon } from "../../dom.js";
 import { app } from "../../registry.js";
 import { dialog } from "../../ui.js";
-import { enc, reachOthers, textInput } from "./shared.js";
+import { enc, postOnce, textInput } from "./shared.js";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const MAX_QUERY = 100;
@@ -128,32 +128,34 @@ export function newChat(people = []) {
   const name = textInput("Group name (optional)");
   let buttons = [];
   const field = peopleField(update);
+  const sender = postOnce("The chat may have been created. Check the list before you try again.");
 
   function update() {
     const count = field.picked().length;
     name.hidden = count < 2;
     if (buttons[0]) {
       buttons[0].textContent = count > 1 ? "Create group chat" : "Start chat";
-      buttons[0].disabled = count === 0;
+      buttons[0].disabled = sender.busy || count === 0;
     }
   }
 
   async function create() {
     const picked = field.picked();
+    // Taken away while the last try was under way.
+    if (picked.length === 0) return false;
     const topic = picked.length > 1 ? name.value.trim() : "";
-    const body = { people: picked.map((person) => person.id), id: sendId() };
+    const body = { people: picked.map((person) => person.id) };
     if (topic) body.topic = topic;
-    await reachOthers(async () => {
-      const { id } = await api("POST", "/api/chats", body);
-      location.hash = chatHref(id);
-    }, "The chat may have been created. Check the list before you try again.");
+    const made = await sender.post("/api/chats", body);
+    if (!made) return false;
+    location.hash = chatHref(made.id);
   }
 
   // Under "To:", above what the search found.
   field.element.firstChild.after(name);
   ({ buttons } = dialog({
     title: "New chat",
-    body: field.element,
+    body: el("div", null, field.element, sender.note),
     actions: [{ label: "Start chat", primary: true, disabled: true, run: create }],
   }));
   for (const person of people) field.add(person);

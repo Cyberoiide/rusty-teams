@@ -10,7 +10,7 @@ export function routes(mock) {
   mock.route("GET", "/api/status/own", () => ({ body: OWN }));
 }
 
-export default async function ({ mock, page, check, quiet, start, count }) {
+export default async function ({ mock, page, check, quiet, hold, start, count }) {
   mock.chats.c1.row = { partner: "u1", importance: "urgent", unread_count: 120, member_count: 2 };
   mock.chats.g1 = chat("g1", "Garden Group", (i) => text(`garden ${i}`), {
     kind: "group",
@@ -47,8 +47,7 @@ export default async function ({ mock, page, check, quiet, start, count }) {
     more = false;
     return { body: { loaded: 0, more: false } };
   });
-  let presence = { u1: "busy", me: "available" };
-  mock.route("GET", "/api/presence", () => ({ body: presence }));
+  mock.route("GET", "/api/presence", () => ({ body: { u1: "busy", me: "available" } }));
   for (const method of ["PATCH", "DELETE"]) mock.route(method, /^\/api\/chats\/([^/]+)$/, () => ({ status: 204 }));
   mock.route("DELETE", /^\/api\/chats\/([^/]+)\/members\/([^/]+)$/, () => ({ status: 204 }));
   mock.route("POST", /^\/api\/chats\/([^/]+)\/members$/, ({ params }) => ({ status: 201, body: { id: params[0] } }));
@@ -113,7 +112,7 @@ export default async function ({ mock, page, check, quiet, start, count }) {
     await quiet();
   };
   const top = (selector) => ev((wanted) => [...document.querySelectorAll("dialog[open]")].at(-1)?.querySelector(wanted)?.textContent ?? null, selector);
-  const type = async (selector, value) => {
+  const type = async (selector, value, held = 0) => {
     await ev(
       (wanted, typed) => {
         const input = [...document.querySelectorAll("dialog[open]")].at(-1).querySelector(wanted);
@@ -123,7 +122,16 @@ export default async function ({ mock, page, check, quiet, start, count }) {
       selector,
       value,
     );
+    await quiet(held);
+  };
+  const pickPerson = async (query) => {
+    await type(".chat-list-to-input", query);
+    await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).querySelector(".chat-list-results .chat-list-person").click());
     await quiet();
+  };
+  const openNewChat = async (query) => {
+    await ev(() => document.querySelector('.chat-list-header-button[aria-label="New chat"]').click());
+    await pickPerson(query);
   };
   const dialogs = () => ev(() => document.querySelectorAll("dialog[open]").length);
   const closeAll = async () => {
@@ -149,12 +157,13 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   );
   check("the rail counts unread chats that are not muted", (await ev(() => document.querySelector(".rail .rail-badge")?.textContent)) === "4");
 
-  presence = { u1: "available", me: "available" };
   await ev(() => void (window.dotRow = document.querySelector('a.chat-row[href="#/chat/c1"]')));
-  mock.tell({ type: "presence", data: {} });
+  mock.take();
+  mock.tell({ type: "presence", data: { u1: "available" } });
   const updated = await page.until(() => document.querySelector('a.chat-row[href="#/chat/c1"] .chat-list-glyph').dataset.presence === "available");
   check("a live presence event changes the dot in place", updated && (await ev(() => dotRow.isConnected)));
   await quiet();
+  check("and asks for nothing", sent("GET /api/presence").length === 0);
 
   const pill = (label) => ev((wanted) => [...document.querySelectorAll(".filter-pill")].find((node) => node.textContent === wanted).click(), label);
   await pill("Meeting chats");
@@ -162,16 +171,27 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   await pill("Meeting chats");
   check("Meeting chats shows only meeting chats", meetings === "Weekly sync", meetings);
 
+  // The few rows of a filter leave the end of the list in view: that must not load chat after chat.
+  await pill("Unread");
+  more = true;
+  mock.take();
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  check("a filter loads no older chats", sent("GET /api/chats/older").length === 0);
+  await pill("Unread");
+  await quiet();
+  check("without it they load again", sent("GET /api/chats/older").length === 1);
+
   // A tap on a row that the list drew again meanwhile.
   await ev((selector) => void (window.tapped = document.querySelector(selector)), rowOf("c2"));
   mock.chats.c1.row.preview_sender = "Ann Other";
   mock.tell({ type: "changed", chat: null });
   await quiet();
   // Kept, not drawn again (opening the chat then draws it selected).
-  const kept = await ev(() => tapped.isConnected);
+  const stayed = await ev(() => tapped.isConnected);
   await ev(() => tapped.click());
   await quiet();
-  const tap = [await hash(), kept];
+  const tap = [await hash(), stayed];
   check("a tap on a row still opens the chat after a list redraw", tap.join() === "#/chat/c2,true", tap);
   await ev(() => void (location.hash = "#/"));
   await quiet();
@@ -191,6 +211,14 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   await ev(() => document.querySelector(".toast .notice-action").click());
   await quiet();
   check("Undo sends hidden: false", sent("PATCH /api/chats/c2")[0]?.body?.hidden === false);
+  await ev(() => void (location.hash = "#/chat/c2"));
+  await quiet();
+  await menuOf("c1");
+  await pick("Hide");
+  const other = await hash();
+  await menuOf("c2");
+  await pick("Hide");
+  check("hiding the open chat closes it, another one does not", other === "#/chat/c2" && (await hash()) === "#/", other);
 
   await menuOf("c2");
   check("Move to section offers the sections and New section", (await labels()).includes("Move to section"));
@@ -248,6 +276,8 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).querySelector(".chat-list-results .chat-list-person").click());
   await quiet();
   check("picking someone adds nobody yet", sent("POST /api/chats/g1/members").length === 0);
+  // Tab and the next-field arrow of a phone focus it too.
+  await ev(() => document.querySelector("dialog[open] .chat-list-days").focus());
   await press("Add");
   const added = sent("POST /api/chats/g1/members")[0]?.body;
   check(
@@ -278,15 +308,53 @@ export default async function ({ mock, page, check, quiet, start, count }) {
     created?.people?.join() === "p1,p2" && created?.topic === "Plans" && typeof created?.id === "string" && (await hash()) === "#/chat/c2",
     created,
   );
-  // No clear answer: the chat may be there, so the dialog does not offer the button again.
-  for (const [status, error, open] of [[504, "maybe sent", 0], [502, "not sent", 1]]) {
-    mock.route("POST", "/api/chats", () => ({ status, body: { error } }));
-    await ev(() => document.querySelector('.chat-list-header-button[aria-label="New chat"]').click());
-    await type(".chat-list-to-input", "pat");
-    await page.until(() => document.querySelector("dialog[open] .chat-list-results .chat-list-person") !== null);
-    await ev(() => document.querySelector("dialog[open] .chat-list-results .chat-list-person").click());
+  await menuOf("g1");
+  await pick("View and add participants");
+  await press("Add people");
+  await pickPerson("pat");
+  await ev(() => {
+    const days = document.querySelector("dialog[open] .chat-list-days");
+    days.value = "7";
+    days.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await press("Add");
+  check("a typed number of days shares them", sent("POST /api/chats/g1/members")[0]?.body?.history === 7);
+  await closeAll();
+
+  // While the request runs, another pick does not give the button back.
+  const slow = hold();
+  const back = mock.route("POST", "/api/chats", () => slow.held);
+  await openNewChat("pat");
+  await ev(() => [...document.querySelectorAll("dialog[open] button")].find((node) => node.textContent === "Start chat").click());
+  await quiet(1);
+  await type(".chat-list-to-input", "quinn", 1);
+  await ev(() => document.querySelector("dialog[open] .chat-list-results .chat-list-person").click());
+  const pressable = () => ev(() => !document.querySelector("dialog[open] .dialog-button.primary").disabled);
+  check("a pick while the chat is created does not offer the button again", !(await pressable()));
+  slow.release({ status: 502, body: { error: "not sent" } });
+  await quiet();
+  check("a failure does", await pressable());
+  back();
+  await closeAll();
+
+  // Pressed again after each answer: only a "no" of the server itself makes it a new request.
+  for (const [what, answer, same] of [
+    ["maybe sent", { status: 504, body: { error: "maybe sent" } }, true],
+    ["a proxy's JSON error", { status: 502, body: { error: "bad gateway" } }, true],
+    ["a proxy's 403", { status: 403, body: { error: "forbidden" } }, true],
+    ["a broken connection", { drop: true }, true],
+    ["not sent", { status: 502, body: { error: "not sent" } }, false],
+    ["a refused name", { status: 400, body: { error: "topic" } }, false],
+  ]) {
+    const takeBack = mock.route("POST", "/api/chats", () => answer);
+    await openNewChat("pat");
+    mock.take();
     await press("Start chat");
-    check(`"${error}" ${open ? "keeps the dialog" : "closes it, so nothing is created twice"}`, (await dialogs()) === open);
+    const said = (await ev(() => document.querySelector("dialog[open]").textContent)).includes("may have been created");
+    await press("Start chat");
+    const ids = new Set(sent("POST /api/chats").map((call) => call.body.id));
+    check(`after ${what} the next press is ${same ? "the same request" : "a new one"}`, said === same && ids.size === (same ? 1 : 2), [said, ids.size]);
+    takeBack();
     await closeAll();
   }
   await ev(() => void (location.hash = "#/chat/g1"));
@@ -308,6 +376,21 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   await key("ArrowDown");
   calls = mock.take();
   check("searching asks /api/search and marks nothing read", count(calls, "GET /api/search?q=plan") === 1 && !calls.some((call) => call.line.endsWith("/read")), calls.map((call) => call.line));
+  // The next text: until its own answer comes, Enter has nothing to open.
+  const late = hold();
+  const takeBack = mock.route("GET", "/api/search", () => late.held);
+  await type(".chat-list-search-input", "plans", 1);
+  await key("Enter");
+  const waiting = [await hash(), await dialogs(), await ev(() => document.querySelectorAll("dialog[open] .chat-list-search-list button").length)];
+  check("Enter opens nothing of the text before", waiting.join() === "#/,1,0", waiting);
+  late.release({ status: 500, body: { error: "store" } });
+  await quiet();
+  await key("Enter");
+  check("a failed search says so and opens nothing", (await top(".chat-list-note")) === "Search failed" && (await hash()) === "#/");
+  takeBack();
+  await type(".chat-list-search-input", "plan");
+  await key("ArrowDown");
+  await key("ArrowDown");
   await key("Enter");
   await quiet();
   check("Enter on a message opens it", (await hash()) === "#/chat/c2/m5" && (await dialogs()) === 0);
@@ -350,9 +433,37 @@ export default async function ({ mock, page, check, quiet, start, count }) {
   check("a new status is sent", sent("PUT /api/status/own")[0]?.body?.availability === "Busy");
   await account();
   await pick("Set status message");
+  const done = () => ev(() => [...document.querySelectorAll("dialog[open] .dialog-button")].map((node) => node.disabled).join());
+  check("nothing to clear and nothing to save yet", (await done()) === "true,true");
   await type(".chat-list-note-input", "Out to lunch");
   await press("Done");
   check("a status message is sent", sent("PUT /api/status/own")[0]?.body?.note?.text === "Out to lunch");
+
+  // One set on another device since the page loaded, with an end.
+  const until = "2030-01-02T17:00:00.000Z";
+  const ownIs = (answer) => mock.route("GET", "/api/status/own", () => answer);
+  ownIs({ body: { ...OWN, note: { text: "On a train", show_when_messaged: true, expires_at: until } } });
+  await account();
+  await pick("Set status message");
+  const kept = await ev(() => [document.querySelector(".chat-list-note-input").value, document.querySelector("dialog[open] select").selectedOptions[0].textContent].join());
+  await type(".chat-list-note-input", " ");
+  const empty = await done();
+  await type(".chat-list-note-input", "On a late train");
+  await press("Done");
+  const note = sent("PUT /api/status/own")[0]?.body?.note;
+  check("an edited message keeps its end", kept === "On a train,Keep current" && JSON.stringify(note) === JSON.stringify({ text: "On a late train", show_when_messaged: true, expires_at: until }), [kept, note]);
+  check("emptying the text is not clearing it", empty === "false,true", empty);
+  await account();
+  await pick("Set status message");
+  await press("Clear message");
+  check("Clear message clears it", sent("PUT /api/status/own")[0]?.body?.note === null);
+  ownIs({ status: 502, body: { error: "teams" } });
+  await account();
+  await pick("Set status message");
+  check(
+    "no editor opens when the message could not be read",
+    (await dialogs()) === 0 && (await ev(() => document.querySelector(".toast")?.textContent)) === "Your status message could not be read. Try again.",
+  );
 
   mock.take();
   await page.size(390, 844, true);

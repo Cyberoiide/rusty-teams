@@ -1,11 +1,11 @@
 // The people of a group chat (views/chat_members.rs): who is in it, Add people, Remove from chat.
 // New members get no chat history unless the user picks some.
-import { api, sendId } from "../../api.js";
+import { api } from "../../api.js";
 import { el, icon } from "../../dom.js";
 import { app } from "../../registry.js";
 import { confirm, dialog } from "../../ui.js";
 import { personLine, peopleField } from "./people.js";
-import { chatPath, enc, reachOthers, write } from "./shared.js";
+import { chatPath, enc, postOnce, write } from "./shared.js";
 
 const FACE = 32;
 const MAX_DAYS = 365;
@@ -73,7 +73,8 @@ function historyChoice(value, label, checked, ...more) {
 
 function addPeople(chat, members, added) {
   let buttons = [];
-  const field = peopleField(() => (buttons[0].disabled = field.picked().length === 0), members);
+  const sender = postOnce("They may have been added. Check the participants before you try again.");
+  const field = peopleField(() => (buttons[0].disabled = sender.busy || field.picked().length === 0), members);
   const days = el("input", "chat-list-days");
   days.type = "number";
   days.min = "1";
@@ -87,7 +88,8 @@ function addPeople(chat, members, added) {
     historyChoice("days", "Include history from the past number of days:", false, days),
     historyChoice("all", "Include all chat history", false),
   );
-  days.addEventListener("focus", () => (choices.querySelector('[value="days"]').checked = true));
+  // Not on focus, which Tab gives too: sharing history is a choice.
+  days.addEventListener("input", () => (choices.querySelector('[value="days"]').checked = true));
 
   function history() {
     const picked = choices.querySelector("input:checked").value;
@@ -97,7 +99,7 @@ function addPeople(chat, members, added) {
 
   ({ buttons } = dialog({
     title: "Add people",
-    body: el("div", "chat-list-form", field.element, choices),
+    body: el("div", "chat-list-form", field.element, choices, sender.note),
     actions: [
       {
         label: "Add",
@@ -105,13 +107,12 @@ function addPeople(chat, members, added) {
         disabled: true,
         async run() {
           const people = field.picked().map(({ id, name }) => ({ id, name }));
-          const body = { people, history: history(), id: sendId() };
-          await reachOthers(
-            () => api("POST", `${chatPath(chat)}/members`, body),
-            "They may have been added. Check the participants before you try again.",
-          );
+          // Taken away while the last try was under way.
+          if (people.length === 0) return false;
+          const done = await sender.post(`${chatPath(chat)}/members`, { people, history: history() });
           added();
           app.refreshList();
+          return done !== null;
         },
       },
     ],

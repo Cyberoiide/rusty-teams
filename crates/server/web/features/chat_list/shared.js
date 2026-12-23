@@ -1,6 +1,6 @@
 // What the parts of the chat list share: the sections on the screen, and writes that say when
 // they fail.
-import { api } from "../../api.js";
+import { api, sendId } from "../../api.js";
 import { el } from "../../dom.js";
 import { app, guard } from "../../registry.js";
 import { toast } from "../../ui.js";
@@ -38,18 +38,51 @@ export async function write(label, method, path, body) {
   }
 }
 
-// Runs a write that reaches others, from the button of a dialog. When Teams may have it although no
-// good answer came, the dialog closes and `unsure` is said: pressing again would do it twice.
-export async function reachOthers(work, unsure) {
-  try {
-    await work();
-  } catch (error) {
-    const never = error.name === "AuthError" || error.name === "LoginExpired" || (error.code && error.status !== 504);
-    if (never) throw error;
-    app.failed(error);
-    toast(unsure);
-    app.refreshList();
-  }
+// What the server says when it did not do it. Any other failure, a proxy's own JSON too, leaves that
+// open.
+const NOT_DONE = new Set(["not sent", "teams not signed in"]);
+const REFUSED = new Set(["people", "topic", "name", "history", "id", "not a group", "not found"]);
+
+function notDone({ name, status, code }) {
+  if (name === "AuthError" || name === "LoginExpired") return true;
+  return NOT_DONE.has(code) || (status < 500 && REFUSED.has(code));
+}
+
+// For a dialog whose button must not do its work twice. `post` gives the answer, throws when nothing
+// was done, and gives `null` when it may have worked: `note`, for the body of the dialog, then says
+// `unsure`. Pressed again for the same, it sends the same id, and the server does it once.
+export function postOnce(unsure) {
+  const note = el("p", "dialog-problem");
+  note.setAttribute("role", "alert");
+  let id = null;
+  let last = null;
+  const sender = {
+    note,
+    busy: false,
+    async post(path, body) {
+      const wanted = JSON.stringify(body);
+      if (wanted !== last) id = sendId();
+      last = wanted;
+      note.textContent = "";
+      sender.busy = true;
+      try {
+        return await api("POST", path, { ...body, id });
+      } catch (error) {
+        if (notDone(error)) {
+          // The server keeps its answer to this id.
+          last = null;
+          throw error;
+        }
+        app.failed(error);
+        app.refreshList();
+        note.textContent = unsure;
+        return null;
+      } finally {
+        sender.busy = false;
+      }
+    },
+  };
+  return sender;
 }
 
 // One line of text to type, for a name.

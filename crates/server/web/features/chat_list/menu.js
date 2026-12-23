@@ -1,10 +1,11 @@
 // The menu of a chat (views/chat_menu.rs), the header's "View and add participants", and the
 // sections the user made (views/section_dialog.rs). Leave and Delete section ask first.
 import { api } from "../../api.js";
+import { el } from "../../dom.js";
 import { app, chatMenu, headerActions } from "../../registry.js";
 import { confirm, dialog, menu, toast } from "../../ui.js";
 import { openMembers } from "./members.js";
-import { chatPath, enc, folders, guarded, isGroup, sectionOf, textInput, write } from "./shared.js";
+import { chatPath, enc, folders, guarded, isGroup, postOnce, sectionOf, textInput, write } from "./shared.js";
 
 const inFolder = (chat) => {
   const section = sectionOf(chat.id);
@@ -15,13 +16,14 @@ async function change(chat, label, body) {
   if (await write(label, "PATCH", chatPath(chat), body)) app.refreshList();
 }
 
-// A dialog with one name to type: `save(name)` runs on its button.
-function nameDialog({ title, action, placeholder, value = "", save }) {
+// A dialog with one name to type: `save(name)` runs on its button, and gives `false` to keep the
+// dialog, with what it says in `note`.
+function nameDialog({ title, action, placeholder, value = "", note = null, save }) {
   const input = textInput(placeholder, value);
   const { buttons } = dialog({
     title,
     small: true,
-    body: input,
+    body: el("div", null, input, note),
     actions: [
       { label: "Cancel" },
       {
@@ -29,8 +31,9 @@ function nameDialog({ title, action, placeholder, value = "", save }) {
         primary: true,
         disabled: !value.trim(),
         async run() {
-          await save(input.value.trim());
+          const saved = await save(input.value.trim());
           app.refreshList();
+          return saved;
         },
       },
     ],
@@ -42,11 +45,13 @@ function nameDialog({ title, action, placeholder, value = "", save }) {
 
 // Only makes the section, as the desktop app does: the chat stays where it is.
 function newSection() {
+  const sender = postOnce("The section may have been created. Check the list before you try again.");
   nameDialog({
     title: "New section",
     action: "Create",
     placeholder: "Section name",
-    save: (name) => api("POST", "/api/folders", { name }),
+    note: sender.note,
+    save: async (name) => (await sender.post("/api/folders", { name })) !== null,
   });
 }
 
@@ -69,6 +74,8 @@ function moveMenu(chat, anchor) {
 
 async function hide(chat) {
   if (!(await write("Hide", "PATCH", chatPath(chat), { hidden: true }))) return;
+  // Left open, it would be fetched again and come back.
+  if (app.conversation.current() === chat.id) location.hash = "#/";
   app.refreshList();
   toast(`"${chat.title}" hidden`, { label: "Undo", run: () => change(chat, "Undo", { hidden: false }) });
 }

@@ -3,8 +3,8 @@
 import { api } from "../../api.js";
 import { el, icon } from "../../dom.js";
 import { accountMenu, app, live } from "../../registry.js";
-import { dialog, menu } from "../../ui.js";
-import { refreshPresence, statusGlyph } from "./presence.js";
+import { dialog, menu, toast } from "../../ui.js";
+import { statusGlyph } from "./presence.js";
 import { guarded, write } from "./shared.js";
 
 const GLYPH = 16;
@@ -23,11 +23,14 @@ const KINDS = [
 // `GET /api/status/own`, or null before it answered.
 let own = null;
 
+// False when it could not be read.
 async function refreshOwn() {
   try {
     own = await api("GET", "/api/status/own");
+    return true;
   } catch (error) {
     app.failed(error);
+    return false;
   }
 }
 
@@ -35,9 +38,7 @@ live.push({ id: "own-status", type: "status", handle: refreshOwn });
 live.push({ id: "own-status-resync", type: "resync", handle: refreshOwn });
 
 async function setStatus(label, body) {
-  if (!(await write(label, "PUT", "/api/status/own", body))) return;
-  refreshOwn();
-  refreshPresence();
+  if (await write(label, "PUT", "/api/status/own", body)) refreshOwn();
 }
 
 // A menu line with a coloured status dot, which `menu` of ui.js does not draw.
@@ -94,40 +95,48 @@ function expiry(choice) {
   return end;
 }
 
-function noteDialog() {
+async function noteDialog() {
+  // An editor without the message there is would overwrite it.
+  if (!(await refreshOwn())) return toast("Your status message could not be read. Try again.");
+  const old = own.note;
   const text = el("textarea", "chat-list-input chat-list-note-input");
   text.placeholder = "What's your status message?";
   text.setAttribute("aria-label", "Status message");
   text.maxLength = MAX_NOTE;
-  text.value = own?.note?.text || "";
+  text.value = old?.text || "";
   const after = el("select", "chat-list-input");
-  for (const [value, label] of [["never", "Never"], ["1", "1 hour"], ["4", "4 hours"], ["today", "Today"], ["week", "This week"]]) {
+  const kept = old?.expires_at ? [["keep", "Keep current"]] : [];
+  for (const [value, label] of [...kept, ["never", "Never"], ["1", "1 hour"], ["4", "4 hours"], ["today", "Today"], ["week", "This week"]]) {
     const option = el("option", null, label);
     option.value = value;
     after.append(option);
   }
-  after.value = "today";
+  after.value = old ? (old.expires_at ? "keep" : "never") : "today";
   const shown = el("input");
   shown.type = "checkbox";
-  shown.checked = Boolean(own?.note?.show_when_messaged);
+  shown.checked = Boolean(old?.show_when_messaged);
   const save = (note) => api("PUT", "/api/status/own", { note }).then(refreshOwn);
-  dialog({
+  const until = () => {
+    if (after.value === "never") return {};
+    return { expires_at: after.value === "keep" ? old.expires_at : expiry(after.value).toISOString() };
+  };
+  const { buttons } = dialog({
     title: "Set status message",
     body: el("div", "chat-list-form", text, el("label", "chat-list-label", el("span", null, "Clear status message after"), after), el("label", "chat-list-choice", shown, el("span", null, "Show when people message me"))),
     actions: [
-      { label: "Clear message", disabled: !own?.note, run: () => save(null) },
+      { label: "Clear message", disabled: !old, run: () => save(null) },
       {
         label: "Done",
         primary: true,
+        disabled: !old,
         run() {
           const typed = text.value.trim();
-          if (!typed) return save(null);
-          const note = { text: typed, show_when_messaged: shown.checked };
-          return save(after.value === "never" ? note : { ...note, expires_at: expiry(after.value).toISOString() });
+          return typed ? save({ text: typed, show_when_messaged: shown.checked, ...until() }) : false;
         },
       },
     ],
   });
+  text.addEventListener("input", () => (buttons[1].disabled = !text.value.trim()));
   text.focus();
 }
 
