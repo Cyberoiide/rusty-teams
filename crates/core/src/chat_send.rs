@@ -59,7 +59,13 @@ impl<R: Remote> SyncEngine<R> {
         let content = format!("{quote_html}{}", chatsvc_mention_html(&body, mentions));
         let message_id = self
             .remote
-            .post_chatsvc_message(conversation, &content, &me.display_name, &properties)
+            .post_chatsvc_message(
+                conversation,
+                &content,
+                &me.display_name,
+                &properties,
+                &extras.ams_references,
+            )
             .await?;
         let created_at = message_id
             .parse::<i64>()

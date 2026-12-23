@@ -32,13 +32,28 @@ impl super::Feature for Feature {
 
 /// The engine calls of this feature.
 pub trait Calls: Send + Sync {
-    fn send<'a>(&'a self, chat: &'a str, html: &'a str) -> BoxFuture<'a, Result<MessageRecord>>;
+    /// `ams`: the AMS objects the message shows, from `custom_emoji::outgoing_html`.
+    fn send<'a>(
+        &'a self,
+        chat: &'a str,
+        html: &'a str,
+        ams: &'a [String],
+    ) -> BoxFuture<'a, Result<MessageRecord>>;
 }
 
 for_engines!(impl Calls {
-    fn send<'a>(&'a self, chat: &'a str, html: &'a str) -> BoxFuture<'a, Result<MessageRecord>> {
+    fn send<'a>(
+        &'a self,
+        chat: &'a str,
+        html: &'a str,
+        ams: &'a [String],
+    ) -> BoxFuture<'a, Result<MessageRecord>> {
         Box::pin(async move {
-            self.send_message_with_extras(chat, html, None, &[], &MessageExtras::default())
+            let extras = MessageExtras {
+                ams_references: ams.to_vec(),
+                ..MessageExtras::default()
+            };
+            self.send_message_with_extras(chat, html, None, &[], &extras)
                 .await
         })
     }
@@ -81,8 +96,8 @@ async fn send_message(
         let (state, chat_id) = (state.clone(), chat_id.clone());
         async move {
             match custom_emoji::outgoing_html(&state, &chat_id, html).await {
-                Ok(html) => {
-                    let sent = teams.send(&chat_id, &html).await;
+                Ok((html, ams)) => {
+                    let sent = teams.send(&chat_id, &html, &ams).await;
                     Sent::from(sent.map(|message| message.message_id))
                 }
                 Err(failure) => Sent::No(failure),
@@ -196,5 +211,16 @@ mod tests {
             tokio::time::sleep(wait).await;
         }
         panic!("the message was not sent and stored");
+    }
+
+    /// What `custom_emoji::outgoing_html` names goes out as the message's `amsreferences`.
+    #[tokio::test]
+    async fn the_ams_objects_of_a_message_are_sent_with_it() {
+        let fake = Arc::new(Fake::default());
+        let engine = crate::web::fake::chat_engine(&fake, SyncConfig::default()).await;
+        let ams = ["0-weu-d1-0123".to_owned()];
+        Calls::send(&engine, CHAT, "<p>hi</p>", &ams).await.unwrap();
+        Calls::send(&engine, CHAT, "<p>hi</p>", &[]).await.unwrap();
+        assert_eq!(*fake.ams_sent.lock().unwrap(), [ams.to_vec(), Vec::new()]);
     }
 }

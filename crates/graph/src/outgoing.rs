@@ -79,6 +79,9 @@ pub struct MessageExtras {
     pub importance: Option<&'static str>,
     /// The link preview, kept on the cached copy before its own PUT reaches the server.
     pub links_json: Option<String>,
+    /// Ids of the AMS objects the body shows, such as custom emoji, that chatsvc must let the
+    /// conversation read: its `amsreferences`. Graph sends have no such field.
+    pub ams_references: Vec<String>,
 }
 
 impl MessageExtras {
@@ -333,6 +336,7 @@ mod tests {
     #[test]
     fn images_go_after_the_text_with_matching_temporary_ids() {
         let extras = MessageExtras {
+            ams_references: Vec::new(),
             kept: Vec::new(),
             images: vec![image("image/png", &[1, 2, 3]), image("image/jpeg", &[4])],
             files: Vec::new(),
@@ -357,6 +361,7 @@ mod tests {
     #[test]
     fn hosted_image_order_follows_the_body_and_skips_other_images() {
         let extras = MessageExtras {
+            ams_references: Vec::new(),
             kept: Vec::new(),
             images: vec![
                 image("image/png", &[1]),
@@ -375,6 +380,7 @@ mod tests {
     #[test]
     fn images_already_placed_in_the_text_are_not_appended_again() {
         let extras = MessageExtras {
+            ams_references: Vec::new(),
             kept: Vec::new(),
             images: vec![image("image/png", &[1]), image("image/png", &[2])],
             files: Vec::new(),
@@ -392,6 +398,7 @@ mod tests {
     #[test]
     fn an_edit_keeps_the_original_files_and_image_elements() {
         let extras = MessageExtras {
+            ams_references: Vec::new(),
             kept: Vec::new(),
             images: Vec::new(),
             files: vec![FileReference {
@@ -415,6 +422,7 @@ mod tests {
     #[test]
     fn an_edit_sends_the_quote_back_unchanged_before_the_text() {
         let extras = MessageExtras {
+            ams_references: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
             kept: vec![KeptAttachment {
@@ -440,6 +448,7 @@ mod tests {
     #[test]
     fn files_become_reference_attachments_with_a_tag_in_the_html() {
         let extras = MessageExtras {
+            ams_references: Vec::new(),
             kept: Vec::new(),
             images: Vec::new(),
             files: vec![FileReference {

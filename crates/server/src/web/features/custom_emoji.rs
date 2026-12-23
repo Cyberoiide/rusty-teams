@@ -30,11 +30,12 @@ fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
 
 /// Rewrites a message on its way out: `:name:` of the pack becomes the picture teams-lite reads,
 /// uploaded to `conversation`. Every message with text of the user goes through here before it is
-/// sent or saved: sends, replies, edits and channel posts. An error means nothing was sent.
+/// sent or saved: sends, replies, edits and channel posts. Gives the HTML and the ids of the AMS
+/// objects it shows, which the send passes on as `amsreferences`. An error means nothing was sent.
 pub async fn outgoing_html(
     _state: &Arc<WebState>,
     _conversation: &str,
     html: String,
-) -> Result<String, Failure> {
-    Ok(html)
+) -> Result<(String, Vec<String>), Failure> {
+    Ok((html, Vec::new()))
 }

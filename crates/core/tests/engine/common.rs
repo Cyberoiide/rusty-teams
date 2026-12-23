@@ -122,6 +122,8 @@ pub(crate) struct Fake {
     pub(crate) extras_sent: Mutex<Vec<MessageExtras>>,
     pub(crate) subjects_sent: Mutex<Vec<Option<String>>>,
     pub(crate) chatsvc_posts: Mutex<Vec<(String, String, String, serde_json::Value)>>,
+    /// The `amsreferences` of each chat post.
+    pub(crate) ams_sent: Mutex<Vec<Vec<String>>>,
     /// A chat post is answered with this HTTP status, 0 for a lost connection.
     pub(crate) failing_post: Mutex<Option<u16>>,
     /// A chat post waits here before it goes out.
@@ -636,8 +638,10 @@ impl Remote for Handle {
         html: &str,
         display_name: &str,
         properties: &serde_json::Value,
+        ams_references: &[String],
     ) -> Result<String> {
         let conversation_id = conversation.conversation_id();
+        self.ams_sent.lock().unwrap().push(ams_references.to_vec());
         let gate = self.post_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             gate.notified().await;

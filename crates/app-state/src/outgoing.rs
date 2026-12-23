@@ -120,6 +120,7 @@ impl Outgoing {
                 .map(|file| file.reference.clone())
                 .collect(),
             links_json: self.link_preview.as_ref().map(LinkPreview::links_json),
+            ams_references: Vec::new(),
         }
     }
 }
