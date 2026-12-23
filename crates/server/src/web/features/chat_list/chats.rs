@@ -613,7 +613,7 @@ mod tests {
             one,
             (
                 "HTTP/1.1 201 Created".to_owned(),
-                r#"{"id":"19:new@thread.v2"}"#.to_owned()
+                r#"{"id":"19:user-ada_user-me@unq.gbl.spaces"}"#.to_owned()
             )
         );
         let group = write(
@@ -627,10 +627,6 @@ mod tests {
         assert_eq!(group.1, r#"{"id":"19:group@thread.v2"}"#);
         let calls = fake.calls();
         assert!(
-            calls.contains(&format!("one_on_one {ME} user-ada")),
-            "{calls:?}"
-        );
-        assert!(
             calls.contains(&format!("group {ME} user-ada,user-bob Some(\"Plans\")")),
             "{calls:?}"
         );
@@ -639,8 +635,9 @@ mod tests {
             !calls.iter().any(|call| call.starts_with("hidden at")),
             "{calls:?}"
         );
-        // The same send id again makes nothing new.
-        write(
+        // The same send id again makes nothing new: Teams is not asked again.
+        let before = fake.calls().len();
+        let again = write(
             addr,
             "POST",
             "/api/chats",
@@ -648,12 +645,8 @@ mod tests {
             r#"{"people":["user-ada"],"id":"a"}"#,
         )
         .await;
-        let made = fake
-            .calls()
-            .iter()
-            .filter(|call| call.starts_with("one_on_one"))
-            .count();
-        assert_eq!(made, 1);
+        assert_eq!(again.1, one.1);
+        assert_eq!(fake.calls().len(), before);
     }
 
     #[tokio::test]
@@ -662,14 +655,14 @@ mod tests {
         fake.hidden_states
             .lock()
             .unwrap()
-            .push(("19:new@thread.v2".to_owned(), true));
+            .push(("19:user-ada_user-me@unq.gbl.spaces".to_owned(), true));
         let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
         let body = r#"{"people":["user-ada"],"id":"a"}"#;
         let made = write(addr, "POST", "/api/chats", &cookie, body).await;
-        assert_eq!(made.1, r#"{"id":"19:new@thread.v2"}"#);
+        assert_eq!(made.1, r#"{"id":"19:user-ada_user-me@unq.gbl.spaces"}"#);
         let calls = fake.calls();
         assert!(
-            calls.contains(&"hidden at 19:new@thread.v2 none".to_owned()),
+            calls.contains(&"hidden at 19:user-ada_user-me@unq.gbl.spaces none".to_owned()),
             "{calls:?}"
         );
     }

@@ -1832,16 +1832,18 @@ mod tests {
         assert_eq!(unused_answers(&session), 0, "three native requests");
     }
 
-    /// A file transfer is anonymous too, but its host is Microsoft's.
+    /// A file transfer is anonymous too: its caller handles its own 401 (an AMS Skype token),
+    /// so it goes back unchanged, with no reload and no second try.
     #[tokio::test(start_paused = true)]
-    async fn an_anonymous_transfer_still_retries_a_401() {
+    async fn an_anonymous_transfer_answers_its_401_to_the_caller() {
         let session = native_session(ScriptedTab::answering(Vec::new())).await;
         script(&session, vec![answer(401, None), answer(200, None)]);
         let request = Request::anonymous_binary_get("https://files.example/a", Vec::new());
         let started = Instant::now();
         let answers = session.batch(&[request], &Scope::graph("x")).await.unwrap();
-        assert_eq!(answers[0].status, 200);
-        assert!(started.elapsed() >= session.config.unauthorized_reload_wait);
+        assert_eq!(answers[0].status, 401);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(unused_answers(&session), 1, "one native request");
     }
 
     #[tokio::test]

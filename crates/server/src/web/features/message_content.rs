@@ -682,13 +682,17 @@ mod tests {
         let card = message["cards"][0]["items"].as_array().unwrap();
         let src = card[0]["src"].as_str().unwrap();
         assert!(ok(&status(addr, src, &cookie).await));
-        assert_eq!(
-            *fake.external_requests.lock().unwrap(),
-            ["https://example.com/card.png"]
-        );
+        // A card picture comes through the Teams image proxy, never from its own host.
+        let card_requests = || {
+            let proxied = chatsvc::card_image_proxy_url("https://example.com/card.png");
+            let hosted = fake.hosted_requests.lock().unwrap();
+            hosted.iter().filter(|url| **url == proxied).count()
+        };
+        assert_eq!(card_requests(), 1);
+        assert!(fake.external_requests.lock().unwrap().is_empty());
         // Stored now: no second request.
         assert!(ok(&status(addr, src, &cookie).await));
-        assert_eq!(fake.external_requests.lock().unwrap().len(), 1);
+        assert_eq!(card_requests(), 1);
         let failed = status(addr, card[1]["src"].as_str().unwrap(), &cookie).await;
         assert!(failed.starts_with("http/1.1 502"), "{failed}");
     }
