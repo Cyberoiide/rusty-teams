@@ -13,6 +13,8 @@ const LONG_PRESS_SLOP = 10;
 const TOAST_MS = 5000;
 const SEARCH_DEBOUNCE_MS = 250;
 const PICKER_AVATAR_SIZE = 32;
+// A confirm's own button does nothing this soon after it opens.
+const CONFIRM_DELAY_MS = 400;
 
 // A click outside closes it, but not the end of a drag that started inside.
 function modal(className, content, onClose) {
@@ -144,13 +146,20 @@ export function dialog({ title, body, actions = [], small = false, onClose }) {
 export function confirm({ title, text, action, danger = false }) {
   return new Promise((resolve) => {
     let yes = false;
+    // On a phone the button opens under the finger that opened it: a quick second tap is no yes.
+    const opened = performance.now();
     dialog({
       title,
       small: true,
       body: el("p", "dialog-text", text),
       actions: [
         { label: "Cancel" },
-        { label: action, danger, primary: !danger, run: () => void (yes = true) },
+        {
+          label: action,
+          danger,
+          primary: !danger,
+          run: () => (performance.now() - opened < CONFIRM_DELAY_MS ? false : void (yes = true)),
+        },
       ],
       onClose: () => resolve(yes),
     });

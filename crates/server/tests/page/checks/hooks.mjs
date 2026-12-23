@@ -180,6 +180,18 @@ export default async function (checks) {
   await click(".dialog-button");
   const said = [await no];
   const yes = asks();
+  // A second tap of the one that opened it, on a phone, lands on its button.
+  const early = await page.ev(
+    () =>
+      new Promise((resolve) =>
+        setTimeout(() => {
+          document.querySelector(".dialog-button.danger").click();
+          resolve(document.querySelector("dialog[open]") !== null);
+        }, 150),
+      ),
+  );
+  await page.ev(() => new Promise((resolve) => setTimeout(resolve, 350)));
   await click(".dialog-button.danger");
   check("confirm says what was pressed", [...said, await yes].join() === "false,true");
+  check("its button does nothing at 150 ms, and works at 500", early);
 }
