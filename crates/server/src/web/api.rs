@@ -254,8 +254,20 @@ fn system_text(record: &MessageRecord, members: &[MemberRecord]) -> Option<Strin
     }))
 }
 
+/// Another host said what its bytes are: anything but a picture would be a page of this origin
+/// (a form, a refresh), and an SVG is a document too. Those go out as plain bytes.
+fn picture_type(kind: &str) -> &str {
+    let lower = kind.trim().to_ascii_lowercase();
+    let picture = lower.starts_with("image/") && !lower.starts_with("image/svg");
+    if picture {
+        kind
+    } else {
+        "application/octet-stream"
+    }
+}
+
 pub(crate) fn picture(bytes: Vec<u8>, content_type: &str) -> Response {
-    let content_type = HeaderValue::from_str(content_type)
+    let content_type = HeaderValue::from_str(picture_type(content_type))
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     (
         [
@@ -511,9 +523,9 @@ mod tests {
         assert!(src.ends_with(&format!("/images/{image_id}")), "{src}");
         let (status, head, body) = get(addr, src, &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
-        assert!(head.contains("content-type: image/svg+xml"), "{head}");
+        assert!(head.contains("content-type: image/png"), "{head}");
         assert!(head.contains("x-content-type-options: nosniff"), "{head}");
-        assert!(body.starts_with(b"<svg"));
+        assert!(body.starts_with(b"\x89PNG"));
         let (missing, _, _) = get(addr, &format!("{src}x"), &cookie).await;
         assert!(missing.starts_with("http/1.1 404"), "{missing}");
         let (bad, _, _) = get(
@@ -718,6 +730,21 @@ mod tests {
             assert!(head.contains(&format!("content-type: {kind}")), "{head}");
             assert!(head.contains("x-content-type-options: nosniff"), "{head}");
             assert_eq!(body == bytes, kind == "image/gif");
+        }
+    }
+
+    #[test]
+    fn only_a_picture_keeps_its_type() {
+        assert_eq!(picture_type("image/png"), "image/png");
+        assert_eq!(picture_type("IMAGE/JPEG"), "IMAGE/JPEG");
+        for kind in [
+            "text/html",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "",
+            " text/html",
+        ] {
+            assert_eq!(picture_type(kind), "application/octet-stream", "{kind}");
         }
     }
 
