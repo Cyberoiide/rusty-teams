@@ -14,28 +14,76 @@ const MAX_QUERY_WORDS = 3;
 const MAX_MENTIONS = 20;
 const KIND_LABELS = { channel: "Channel", tag: "Tag", team: "Team" };
 
-// Draft key to the mentions picked there: `{ kind, id, text }`.
+// Draft key to `{ text, list }`: the draft's text as last seen, and the mentions picked in it,
+// `{ kind, id, text, start }` with `start` the offset of their `@`.
 const picked = new Map();
+// The same of a send under way, by send id, and of one with no clear answer, by draft key: both
+// come back with their text.
+const sending = new Map();
+const unsure = new Map();
 const lists = new WeakMap();
 
-const pickedIn = (key) => picked.get(key) || [];
+const pickedIn = (key) => picked.get(key)?.list || [];
+const WORD = /[\p{L}\p{N}]/u;
+// What may stand before an `@` that opens a mention (core/src/mentions.rs `opens_mention`).
+const OPENS = /[\s([{"'<,:;]/;
+// Code and links, where the server names nobody.
+const UNNAMED = /```[\s\S]*?(?:```|$)|`[^`\n]+`|\[[^\]\n]*\]\([^)\n]*\)/g;
 
-// The picked mentions whose `@text` is still in the box.
-export function mentionsIn(composer) {
-  const text = composer.input.value;
-  const seen = new Set();
-  const kept = pickedIn(composer.key).filter((mention) => {
-    const known = `${mention.kind} ${mention.id} ${mention.text}`;
-    if (seen.has(known) || !text.includes(`@${mention.text}`)) return false;
-    seen.add(known);
-    return true;
-  });
-  // The server matches each mention after the one before it (core/src/mentions.rs): text order.
-  return kept.sort((a, b) => text.indexOf(`@${a.text}`) - text.indexOf(`@${b.text}`));
+const endOf = (pick) => pick.start + pick.text.length + 1;
+
+// The pick still reads `@name` at its place, as a whole word.
+const stands = (text, pick) => text.startsWith(`@${pick.text}`, pick.start) && !WORD.test(String.fromCodePoint(text.codePointAt(endOf(pick)) ?? 32));
+
+function offsets(text, name) {
+  const found = [];
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) found.push(at);
+  return found;
 }
 
-// The `@query` before the caret, as `{ start, end, query }`, or null. A picked mention is no query.
-export function activeMention(text, cursor, names = []) {
+// `list` of `old` moved to `text`: a pick before the change stays and one after it moves. One the
+// change touches, as Bold does around it, is found again by its count, or is gone. A change ends at
+// the caret, so what follows it is the same: deleting the first of "@Sam @Sam" keeps the second.
+function follow(list, old, text, caret) {
+  let suffix = 0;
+  while (suffix < text.length - caret && suffix < old.length && old.at(-1 - suffix) === text.at(-1 - suffix)) suffix += 1;
+  let prefix = 0;
+  while (prefix < old.length - suffix && prefix < text.length - suffix && old[prefix] === text[prefix]) prefix += 1;
+  const place = (pick) => {
+    if (endOf(pick) <= prefix) return pick.start;
+    if (pick.start >= old.length - suffix) return pick.start + text.length - old.length;
+    const [before, after] = [offsets(old, `@${pick.text}`), offsets(text, `@${pick.text}`)];
+    return before.length === after.length ? after[before.indexOf(pick.start)] : -1;
+  };
+  return list.map((pick) => ({ ...pick, start: place(pick) })).filter((pick) => pick.start >= 0 && stands(text, pick));
+}
+
+// The picks to send, in the order of the text. The server gives each one the first `@name` it can
+// use after the one before (core/src/mentions.rs), so a pick it would pass over must not go: it
+// would take the place of a later one of that name.
+export function mentionsIn(composer) {
+  const text = composer.input.value;
+  const unnamed = [...text.matchAll(UNNAMED)].map((match) => [match.index, match.index + match[0].length]);
+  return pickedIn(composer.key)
+    .filter((pick) => {
+      // The marks of bold, italic and strikethrough are gone when the server looks.
+      const before = text.slice(0, pick.start).replace(/[*_~]+$/, "").at(-1);
+      const opens = before === undefined || OPENS.test(before);
+      return opens && stands(text, pick) && !unnamed.some(([start, end]) => start <= pick.start && pick.start < end);
+    })
+    .sort((a, b) => a.start - b.start);
+}
+
+// The text of a send is back in the draft, before what was typed since (composer.js `putBack`).
+function comeBack(key, sent) {
+  const typed = picked.get(key) || { text: "", list: [] };
+  const moved = typed.list.map((pick) => ({ ...pick, start: pick.start + sent.text.length + 1 }));
+  picked.set(key, { text: typed.text ? `${sent.text}\n${typed.text}` : sent.text, list: [...sent.list, ...moved] });
+}
+
+// The `@query` before the caret, as `{ start, end, query }`, or null. A picked mention, which
+// begins at one of `starts`, is no query.
+function activeMention(text, cursor, starts = []) {
   const before = text.slice(0, cursor);
   const at = before.lastIndexOf("@");
   if (at < 0 || (at > 0 && !/\s/.test(before[at - 1]))) return null;
@@ -45,7 +93,7 @@ export function activeMention(text, cursor, names = []) {
     /^\s|\s$/.test(query) ||
     [...query].length > MAX_QUERY_CHARS ||
     query.split(/\s+/).filter(Boolean).length > MAX_QUERY_WORDS ||
-    names.some((name) => text.startsWith(`@${name}`, at) && cursor > at);
+    starts.includes(at);
   return rejected ? null : { start: at, end: cursor, query };
 }
 
@@ -55,7 +103,7 @@ function update(composer) {
   const { input } = composer;
   const found =
     inChat(composer) && !composer.mode && input.selectionStart === input.selectionEnd
-      ? activeMention(input.value, input.selectionStart, pickedIn(composer.key).map((mention) => mention.text))
+      ? activeMention(input.value, input.selectionStart, pickedIn(composer.key).map((pick) => pick.start))
       : null;
   clearTimeout(list.timer);
   list.asked += 1;
@@ -90,10 +138,9 @@ function update(composer) {
 }
 
 function choose(composer, found, person) {
-  const mentions = picked.get(composer.key) || [];
-  mentions.push({ kind: person.kind, id: person.id, text: person.name });
-  picked.set(composer.key, mentions);
+  // The input event of the edit moves the other picks.
   edit(composer, found.start, found.end, `@${person.name} `);
+  pickedIn(composer.key).push({ kind: person.kind, id: person.id, text: person.name, start: found.start });
 }
 
 composerParts.push({
@@ -117,8 +164,12 @@ composerHooks.push({
     }
   },
   input(composer) {
-    // A pick whose `@text` was deleted is gone: picking the same name again names the new one.
-    if (picked.has(composer.key)) picked.set(composer.key, mentionsIn(composer));
+    // An edit of another message shows its own text: the draft and its picks wait.
+    if (composer.key !== null && composer.mode?.initialText === undefined) {
+      const state = picked.get(composer.key) || { text: "", list: [] };
+      const text = composer.input.value;
+      picked.set(composer.key, { text, list: follow(state.list, state.text, text, composer.input.selectionEnd) });
+    }
     update(composer);
   },
   keydown(composer, event) {
@@ -130,14 +181,27 @@ composerHooks.push({
     }
     return list.suggest.keydown(event);
   },
-  payload(composer) {
-    if (!inChat(composer) || composer.mode) return {};
+  payload(composer, { id }) {
+    if (!inChat(composer) || composer.mode?.initialText !== undefined) return {};
     const mentions = mentionsIn(composer).slice(0, MAX_MENTIONS);
-    return mentions.length > 0 ? { mentions } : {};
+    // The box empties: what is typed meanwhile is a new draft.
+    sending.set(id, { text: composer.input.value, list: pickedIn(composer.key) });
+    picked.delete(composer.key);
+    // The route of a reply takes no mentions.
+    if (composer.mode || mentions.length === 0) return {};
+    return { mentions: mentions.map(({ kind, id: target, text }) => ({ kind, id: target, text })) };
   },
   done(composer, { outcome, payload, key }) {
-    if (outcome === "not sent" || !payload.mentions) return;
-    const gone = new Set(payload.mentions);
-    picked.set(key, pickedIn(key).filter((mention) => !gone.has(mention)));
+    const sent = sending.get(payload.id);
+    if (!sent) return;
+    sending.delete(payload.id);
+    unsure.delete(key);
+    if (outcome === "not sent") comeBack(key, sent);
+    if (outcome === "maybe sent") unsure.set(key, sent);
+  },
+  restored(composer, { key, text }) {
+    const sent = unsure.get(key);
+    unsure.delete(key);
+    comeBack(key, sent && sent.text === text ? sent : { text, list: [] });
   },
 });

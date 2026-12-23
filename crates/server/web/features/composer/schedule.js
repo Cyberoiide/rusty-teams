@@ -3,6 +3,7 @@
 // desktop's presets and a day and time. The server gets the local time with its offset. A line
 // over the box counts the chat's scheduled messages and lists them, to edit or delete.
 import { api, sendId } from "../../api.js";
+import { neverLeft } from "../../composer.js";
 import { el, icon } from "../../dom.js";
 import { app, composerParts, strips } from "../../registry.js";
 import { confirm, dialog, onLongPress } from "../../ui.js";
@@ -176,9 +177,8 @@ export function openSchedule(composer) {
           try {
             await api("POST", chatPath(composer, "/scheduled"), { text, at: localRfc3339(at), id });
           } catch (error) {
-            const signedOut = error.name === "AuthError" || error.name === "LoginExpired";
-            const unclear = error.status === 504 || (error.status === undefined && !signedOut);
-            if (!unclear) id = sendId();
+            // Not after an error of the proxy: Teams may have it.
+            if (neverLeft(error)) id = sendId();
             throw error;
           }
           if (composer.key === key && composer.input.value === text) replaceAll(composer, "");

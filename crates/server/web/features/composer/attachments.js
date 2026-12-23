@@ -237,8 +237,10 @@ composerParts.push({
     trayViews.add({ composer, draw });
     composer.input.addEventListener("paste", (event) => {
       const files = [...(event.clipboardData?.files || [])];
-      // Word and Excel put a picture of the text beside it: the text is what was copied.
-      if (files.length === 0 || event.clipboardData.types.includes("text/plain")) return;
+      // Word and Excel put a picture of the text beside its rich and plain forms: the text is what
+      // was copied. A file or an image alone may bring its name as plain text, or an <img> as HTML.
+      const has = (type) => event.clipboardData.types.includes(type);
+      if (files.length === 0 || (has("text/plain") && (has("text/html") || has("text/rtf")))) return;
       event.preventDefault();
       guard(() => addFiles(composer, files));
     });

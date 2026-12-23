@@ -73,7 +73,7 @@ function putBack(id, text) {
 
 // True only when the server or the proxy says that the message went nowhere. No answer, or one
 // with no code known to mean that, leaves it open.
-function neverLeft(error) {
+export function neverLeft(error) {
   return error.name === "AuthError" || error.name === "LoginExpired" || NOT_SENT_CODES.has(error.code);
 }
 
@@ -250,6 +250,7 @@ export function createComposer({
       unsure.delete(key);
       putBack(key, lost);
       draw();
+      ask("restored", null, composer, { key, text: lost });
       input.focus();
     });
     problem.append(restore);

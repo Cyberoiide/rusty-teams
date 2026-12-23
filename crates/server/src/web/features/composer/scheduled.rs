@@ -32,10 +32,14 @@ fn draft_json(id: &str, at: DateTime<Utc>, text: &str, editable: bool) -> Value 
 }
 
 /// The page edits a scheduled message as plain text: only one whose text, sent again, shows the
-/// same. Formatting, mentions and pictures, also of one made in Teams, would be lost.
-fn editable(html: &str) -> bool {
-    let again = send_html(&Draft::from_markdown(&plain_text(html)).to_html());
-    html_to_spans(&again) == html_to_spans(html)
+/// same. Formatting, mentions, pictures and files, also of one made in Teams, would be lost.
+fn editable(draft: &ScheduledDraft) -> bool {
+    // The spans leave attachments out.
+    if draft.has_files || draft.html.contains("<attachment") {
+        return false;
+    }
+    let again = send_html(&Draft::from_markdown(&plain_text(&draft.html)).to_html());
+    html_to_spans(&again) == html_to_spans(&draft.html)
 }
 
 /// Tomorrow at 09:00 and in three days, in the server's time zone.
@@ -81,7 +85,7 @@ pub async fn list(State(state): State<Arc<WebState>>, Path(chat_id): Path<String
                 .filter(|draft| draft.inner_thread_id == chat_id)
                 .map(|draft| {
                     let text = plain_text(&draft.html);
-                    draft_json(&draft.id, draft.send_at, &text, editable(&draft.html))
+                    draft_json(&draft.id, draft.send_at, &text, editable(draft))
                 })
                 .collect(),
         ),
@@ -179,7 +183,7 @@ pub async fn edit(
         Ok(None) => return not_found(),
         Err(problem) => return write_failed("scheduled edit", &problem),
     };
-    if !editable(&draft.html) {
+    if !editable(&draft) {
         return error(StatusCode::CONFLICT, "edit in teams");
     }
     // Teams takes the time of the draft sent with the text.
@@ -322,6 +326,23 @@ mod tests {
         assert_eq!(scheduled[0].0, CHAT);
         assert!(scheduled[0].1.contains("<b>hi</b>"), "{}", scheduled[0].1);
         assert_eq!(scheduled[0].2.timestamp(), at.timestamp());
+    }
+
+    #[test]
+    fn a_scheduled_message_with_a_file_is_not_edited_here() {
+        let draft = |html: &str, has_files| ScheduledDraft {
+            id: "d1".to_owned(),
+            client_message_id: "1".to_owned(),
+            inner_thread_id: CHAT.to_owned(),
+            send_at: Utc::now(),
+            html: html.to_owned(),
+            delivery_state: None,
+            has_files,
+        };
+        assert!(editable(&draft("<p>see you</p>", false)));
+        assert!(!editable(&draft("<p>see you</p>", true)));
+        let attached = r#"<p>see you</p><attachment id="f1"></attachment>"#;
+        assert!(!editable(&draft(attached, false)));
     }
 
     /// Plain text can be edited here; formatting, mentions or pictures would be lost: in Teams.

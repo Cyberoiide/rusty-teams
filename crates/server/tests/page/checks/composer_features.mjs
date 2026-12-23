@@ -19,7 +19,7 @@ export function routes(mock) {
   mock.route("GET", /^\/api\/chats\/([^/]+)\/scheduled$/, () => ({ body: [] }));
 }
 
-export default async function ({ mock, page, check, quiet, start, openChat }) {
+export default async function ({ mock, page, check, quiet, hold, start, openChat }) {
   const type = (typed) =>
     page.ev((value) => {
       const input = document.querySelector(".composer-input");
@@ -100,6 +100,7 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   const kept = await page.ev(() => {
     const data = new DataTransfer();
     data.setData("text/plain", "Quarterly figures");
+    data.setData("text/html", "<table><tr><td>Quarterly figures</td></tr></table>");
     data.items.add(new File(["png"], "image.png", { type: "image/png" }));
     const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
     document.querySelector(".composer-input").dispatchEvent(event);
@@ -108,6 +109,19 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   await quiet();
   taken = mock.take();
   check("text pasted from Word stays text", kept && (await chips()) === 0 && !taken.some((call) => call.line === `POST ${UPLOADS}`), taken.map((call) => call.line));
+  for (const [what, type, value] of [["a file copied with its name", "text/plain", "image.png"], ["an image copied from a page", "text/html", '<img src="x">']]) {
+    await page.ev(([kind, content]) => {
+      const data = new DataTransfer();
+      data.setData(kind, content);
+      data.items.add(new File(["png"], "image.png", { type: "image/png" }));
+      document.querySelector(".composer-input").dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, [type, value]);
+    await quiet();
+    check(`${what} makes a chip`, (await chips()) === 1);
+    await click(".composer-chip-remove");
+    await quiet();
+  }
+  mock.take();
 
   uploadAnswer = () => ({ status: 502, body: { error: "not sent" } });
   await paste("plan.txt", "plan", "text/plain");
@@ -130,6 +144,26 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
     "a not-sent answer removes the chips and says so",
     (await chips()) === 0 && (await box()) === "with a file" && problem === "Not sent. Try again." && (await seen(".toast")),
     [problem, taken.map((call) => call.line)],
+  );
+  await page.ev(() => document.querySelectorAll(".toast").forEach((node) => node.remove()));
+
+  // The server forgets an upload after a day: the page must not send its chip again and again.
+  await paste("old.txt", "old", "text/plain");
+  await quiet();
+  undo = mock.route("POST", "/api/chats/c1/messages", () => ({ status: 400, body: { error: "uploads" } }));
+  await enter();
+  await quiet();
+  undo();
+  mock.take();
+  const told = await page.ev(() => document.querySelector(".toast")?.textContent || "");
+  const left = await chips();
+  await enter();
+  await quiet();
+  const after = sends(mock.take())[0]?.body;
+  check(
+    "chips the server forgot go, with a word about it, and the text can go again",
+    left === 0 && told.includes("Add them again") && after?.text === "with a file" && after.uploads === undefined,
+    [left, told, after],
   );
   await type("");
 
@@ -174,6 +208,10 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
     al: [{ kind: "user", id: "a1", name: "Alex Kim" }, { kind: "user", id: "a2", name: "Alex Kim" }],
     be: [{ kind: "user", id: "u2", name: "Ben Sample" }],
     an: [{ kind: "user", id: "u1", name: "Ann Other" }],
+    ann: [{ kind: "user", id: "n1", name: "Ann" }],
+    "Ann L": [{ kind: "user", id: "n2", name: "Ann Lee" }],
+    sa: [{ kind: "user", id: "s1", name: "Sam" }, { kind: "user", id: "s2", name: "Sam" }],
+    bo: [{ kind: "user", id: "b1", name: "Bob" }],
   };
   const undoPeople = mock.route("GET", "/api/chats/c1/mentions", ({ url }) => ({ body: people[url.searchParams.get("q")] || [] }));
   const typeAt = (value, caret) =>
@@ -208,6 +246,89 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   await quiet();
   const ordered = sends(mock.take())[0]?.body.mentions?.map((mention) => mention.id);
   check("mentions go out in the order of the text", JSON.stringify(ordered) === JSON.stringify(["u1", "u2"]), ordered);
+  const sendIds = async () => {
+    await enter();
+    await quiet();
+    return sends(mock.take())[0]?.body.mentions?.map((mention) => mention.id);
+  };
+  // "@Ann Lee hi @Ann", Ann picked first: each keeps its own place.
+  await type("hi @ann");
+  await pickRow(0);
+  await typeAt(`@Ann L ${await box()}`, 6);
+  await pickRow(0);
+  const prefixed = await sendIds();
+  check("a name that starts another names its own place", JSON.stringify(prefixed) === JSON.stringify(["n2", "n1"]), prefixed);
+  // Two people named Sam, the first deleted with Backspace: the second stays.
+  await type("@sa");
+  await pickRow(0);
+  await typeAt(`${await box()}@sa`, (await box()).length + 3);
+  await pickRow(1);
+  await page.ev(() => {
+    const input = document.querySelector(".composer-input");
+    input.setRangeText("", 0, 5, "start");
+    input.setSelectionRange(0, 0);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const sam = await sendIds();
+  check("of two picks of one name, the one deleted is the one dropped", JSON.stringify(sam) === JSON.stringify(["s2"]), sam);
+  // `@Bob` in code before the picks: they still go out in the order of the text.
+  await type("`@Bob` @an");
+  await pickRow(0);
+  await typeAt(`${await box()}@bo`, (await box()).length + 3);
+  await pickRow(0);
+  const coded = await sendIds();
+  check("a name in code before the picks moves no pick", JSON.stringify(coded) === JSON.stringify(["u1", "b1"]), coded);
+  // A pick of the draft waits while another message is edited.
+  await type("@an");
+  await pickRow(0);
+  await page.ev(async () => (await import("/registry.js")).app.composer.setMode({ title: "Editing", initialText: "old words", submit: async () => {} }));
+  await type("new words");
+  await enter();
+  await quiet();
+  mock.take();
+  const waited = await sendIds();
+  check("a pick of the draft outlives the edit of another message", JSON.stringify(waited) === JSON.stringify(["u1"]), waited);
+  // A send that is not sent comes back with its picks, also when something was typed meanwhile.
+  await type("@an");
+  await pickRow(0);
+  const slow = hold();
+  const undoSlow = mock.route("POST", "/api/chats/c1/messages", () => slow.held);
+  await enter();
+  await type("x");
+  slow.release({ status: 502, body: { error: "not sent" } });
+  await quiet();
+  undoSlow();
+  mock.take();
+  const back = await box();
+  const retried = await sendIds();
+  check("a send that failed is retried with its mentions", back === "@Ann Other \nx" && JSON.stringify(retried) === JSON.stringify(["u1"]), [back, retried]);
+  // Bold around a mention keeps it.
+  await type("@an");
+  await pickRow(0);
+  await page.ev(() => document.querySelector(".composer-input").setSelectionRange(0, 10));
+  await key({ key: "b", code: "KeyB", ctrlKey: true });
+  const boldBox = await box();
+  const bold = await sendIds();
+  check("a mention made bold still goes out", boldBox.startsWith("**@Ann Other**") && JSON.stringify(bold) === JSON.stringify(["u1"]), [boldBox, bold]);
+  // A mention put in code names nobody, and leaves the next one of its name alone.
+  await type("@sa");
+  await pickRow(0);
+  await typeAt("`@Sam` ", 6);
+  await typeAt("`@Sam` @sa", 10);
+  await pickRow(1);
+  const inCode = await sendIds();
+  check("a pick in code does not take the place of the next of its name", JSON.stringify(inCode) === JSON.stringify(["s2"]), inCode);
+  // An unclear send, with its text put back by hand.
+  await type("@an");
+  await pickRow(0);
+  const undoMaybe = mock.route("POST", "/api/chats/c1/messages", () => ({ status: 504, body: { error: "maybe sent" } }));
+  await enter();
+  await quiet();
+  undoMaybe();
+  mock.take();
+  await click(".composer-problem button");
+  const restored = await sendIds();
+  check("a text put back after an unclear send has its mentions", JSON.stringify(restored) === JSON.stringify(["u1"]), restored);
   undoPeople();
 
   // GIFs.
@@ -255,6 +376,8 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
     scheduleIds.push(body.id);
     // The first try surely fails: the server would answer that id with the failure again.
     if (scheduleIds.length === 1) return { status: 502, body: { error: "not sent" } };
+    // The second dies in the proxy: Teams may have it.
+    if (scheduleIds.length === 2) return { status: 502, body: "<html>Bad gateway</html>" };
     scheduled.push({ id: "s1", at: body.at, text: body.text, editable: true });
     scheduled.push({ id: "s2", at: body.at, text: "made in Teams, with a table", editable: false });
     return { status: 201, body: { id: "s1" } };
@@ -284,11 +407,12 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   });
   const words = await page.ev(() => document.querySelector(".composer-schedule-words").textContent);
   mock.take();
-  await click(".dialog-button.primary");
-  await quiet();
-  await click(".dialog-button.primary");
-  await quiet();
-  check("a try that surely failed is tried again with a new id", scheduleIds.length === 2 && scheduleIds[0] !== scheduleIds[1], scheduleIds);
+  for (let tries = 0; tries < 3; tries++) {
+    await click(".dialog-button.primary");
+    await quiet();
+  }
+  check("a try that surely failed is tried again with a new id", scheduleIds.length === 3 && scheduleIds[0] !== scheduleIds[1], scheduleIds);
+  check("a try that a proxy cut off keeps its id", scheduleIds[1] === scheduleIds[2], scheduleIds);
   const posted = mock.take().filter((call) => call.line === "POST /api/chats/c1/scheduled").at(-1)?.body || {};
   check(
     "the dialog says the time in words and posts it with the offset",
@@ -301,6 +425,8 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   const editing = await page.ev(() => [document.querySelectorAll(".composer-scheduled-edit").length, document.querySelector(".composer-scheduled-elsewhere")?.textContent]);
   check("only a plain scheduled message has Edit; another says to edit it in Teams", editing.join() === "1,Edit this in Teams", editing);
   await click(".composer-scheduled-delete");
+  // A confirm takes no click in its first moments (ui.js).
+  await page.ev(() => new Promise((resolve) => setTimeout(resolve, 500)));
   await click(".dialog-button.danger");
   await quiet();
   check("deleting one asks first, then deletes it", mock.take().some((call) => call.line === "DELETE /api/chats/c1/scheduled/s1") && !(await seen(".composer-scheduled-line")));
