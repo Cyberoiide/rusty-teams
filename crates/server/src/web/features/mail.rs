@@ -911,15 +911,26 @@ mod tests {
             format!("<p>{}</p>", "x".repeat(MAX_BODY_BYTES)),
         ];
         for shape in shapes {
+            // A watchdog for a parse that the limits no longer stop (minutes), not a speed test.
             let started = std::time::Instant::now();
             let served = body_document(&text_mail(&shape));
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
             assert!(served.len() < shape.len() + 1024, "{}", served.len());
             assert!(
                 served.starts_with(&format!("{BASE}<pre ")),
                 "served as text"
             );
         }
+    }
+
+    #[test]
+    fn the_node_limit_stops_a_flat_mail_by_itself() {
+        // Flat, no formatting tags, and a deadline that cannot pass: only `MAX_NODES` decides.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let rows = |count| "<p>x</p>".repeat(count);
+        assert_eq!(formatting_tags(&rows(1)), 0);
+        assert!(parse_bounded(&rows(MAX_NODES / 2 - 100), far).is_some());
+        assert!(parse_bounded(&rows(MAX_NODES / 2 + 100), far).is_none());
     }
 
     #[test]

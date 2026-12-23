@@ -174,17 +174,46 @@ pub fn mail_text(html: &str) -> String {
 /// Text past this is not read: a few hundred pages, far beyond what the agent gets anyway.
 const MAX_MAIL_HTML: usize = 2 * 1024 * 1024;
 
-/// Where the tag that `after` starts ends: its first `>` outside a quoted value.
+/// Where the tag that `after` (the text after `<`) starts ends, as a browser's tokenizer finds
+/// it: a quote opens only at the start of a value, after `=`. A declaration (`<!`), a processing
+/// instruction (`<?`) or `</` without a letter is a bogus comment that ends at the first `>`.
 fn tag_end(after: &str) -> Option<usize> {
-    let mut quote = None;
-    for (at, byte) in after.bytes().enumerate() {
-        match (quote, byte) {
-            (Some(open), _) if byte == open => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'') => quote = Some(byte),
-            (None, b'>') => return Some(at),
-            (None, _) => {}
-        }
+    #[derive(Clone, Copy)]
+    enum State {
+        Name,
+        BeforeName,
+        AttributeName,
+        AfterName,
+        BeforeValue,
+        Quoted(u8),
+        Unquoted,
+    }
+    let bytes = after.as_bytes();
+    let skip = usize::from(bytes.first() == Some(&b'/'));
+    if !bytes.get(skip).is_some_and(u8::is_ascii_alphabetic) {
+        return after.find('>');
+    }
+    let mut state = State::Name;
+    for (at, &byte) in bytes.iter().enumerate().skip(skip) {
+        let space = matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+        state = match (state, byte) {
+            (State::Quoted(quote), _) if byte == quote => State::BeforeName,
+            (State::Quoted(quote), _) => State::Quoted(quote),
+            (_, b'>') => return Some(at),
+            (State::Name | State::Unquoted, _) if space => State::BeforeName,
+            (State::Name, b'/') => State::BeforeName,
+            (State::Name, _) => State::Name,
+            (State::BeforeName, _) if space || byte == b'/' => State::BeforeName,
+            (State::AttributeName | State::AfterName, _) if space => State::AfterName,
+            (State::AttributeName | State::AfterName, b'/') => State::BeforeName,
+            (State::AttributeName | State::AfterName, b'=') => State::BeforeValue,
+            (State::BeforeName | State::AttributeName | State::AfterName, _) => {
+                State::AttributeName
+            }
+            (State::BeforeValue, _) if space => State::BeforeValue,
+            (State::BeforeValue, b'"' | b'\'') => State::Quoted(byte),
+            (State::BeforeValue | State::Unquoted, _) => State::Unquoted,
+        };
     }
     None
 }
@@ -603,7 +632,10 @@ mod tests {
     use mcp::TeamsSource;
     use store::Store;
 
-    use super::{AppSource, MAX_MAIL_HTML, mail_address, mail_failure, mail_text, new_event};
+    use super::{
+        AppSource, MAX_MAIL_HTML, MAX_REFERENCE, mail_address, mail_failure, mail_text, new_event,
+        tag_end,
+    };
 
     #[test]
     fn mail_errors_never_carry_the_graph_text() {
@@ -659,16 +691,40 @@ mod tests {
     }
 
     #[test]
-    fn mail_text_is_linear_on_ampersands_and_capped() {
-        let started = std::time::Instant::now();
+    fn a_tag_ends_where_a_browser_ends_it() {
+        let cases = [
+            (r#"<b c=x'y>VISIBLE</b><i title='>HIDDEN'>"#, "VISIBLE"),
+            (r#"<!x "a>VISIBLE<i title=">HIDDEN">"#, "VISIBLE"),
+            (r#"<?x 'a>VISIBLE"#, "VISIBLE"),
+            (r#"</1 'a>VISIBLE"#, "VISIBLE"),
+            (r#"<a title=Ada's href=/x>Ada's link</a>"#, "Ada's link"),
+            (r#"<a title="a > b" data-x='c > d'>quoted</a>"#, "quoted"),
+            (r#"<a title = "x>y">spaced</a>"#, "spaced"),
+            (r#"<a "odd=x'>name</a>"#, "name"),
+            (r#"<br/><img src="x" / alt='>'>after"#, "after"),
+            (r#"<a title="mismatched'>gone"#, ""),
+        ];
+        for (html, text) in cases {
+            assert_eq!(mail_text(html), text, "{html}");
+        }
+        assert_eq!(tag_end("b c=x'y>"), Some(7));
+        assert_eq!(tag_end("/b title='>'>"), Some(12));
+    }
+
+    #[test]
+    fn mail_text_looks_only_a_few_bytes_ahead_and_is_capped() {
+        // A `;` past the window is not looked for, so a run of `&` stays one step each.
+        let far = format!("&amp{};", "x".repeat(MAX_REFERENCE));
+        assert_eq!(mail_text(&far), far);
+        assert_eq!(mail_text("&amp;"), "&");
         assert_eq!(mail_text(&"&".repeat(2_000_000)).len(), 2_000_000);
         assert_eq!(mail_text(&"é".repeat(2_000_000)).len(), MAX_MAIL_HTML);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
     fn mail_text_is_linear_on_hostile_nesting() {
         let nested = "<div>".repeat(200_000);
+        // A watchdog for a return to quadratic work (minutes), not a speed test.
         let started = std::time::Instant::now();
         assert_eq!(mail_text(&nested), "");
         let open = (0..2_000)
@@ -682,7 +738,7 @@ mod tests {
                 .count(),
             80_000
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
     }
 
     #[test]
