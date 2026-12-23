@@ -122,10 +122,16 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await type("");
 
   // The answer comes before the event, and the chat Teams moves to has a draft of its own: both
-  // texts stay, the failed one first, as a failed send comes back.
+  // texts stay, the failed one first, as a failed send comes back. A mention of the kept draft
+  // moves with its text.
   for (const id of ["c7", "c8"]) mock.chats[id] = chat(id, `Chat ${id}`);
+  const undoPeople = mock.route("GET", "/api/chats/c8/mentions", () => ({ body: [{ kind: "user", id: "u9", name: "Zoe Example" }] }));
   await openChat("c8");
-  await type("notes");
+  await type("notes @zo");
+  await page.until(() => document.querySelector(".composer-mentions .composer-suggest-row") !== null);
+  await enter();
+  await quiet();
+  undoPeople();
   await openChat("c7");
   undo = mock.route("POST", "/api/chats/c7/messages", () => ({ status: 502, body: { error: "not sent" } }));
   await type("hi");
@@ -133,7 +139,11 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   undo();
   await rekeyed("c7", "c8");
-  const joined = [await box(), await problem()];
-  check("a failed send moved onto a chat with a draft keeps both texts", joined.join("|") === "hi\nnotes|Not sent. Try again.", joined);
+  const notify = () => page.ev(() => {
+    const said = document.querySelector(".composer-notify");
+    return said.hidden ? "" : said.textContent;
+  });
+  const joined = [await box(), await problem(), await notify()];
+  check("a failed send moved onto a chat with a draft keeps both texts and its mention", joined.join("|") === "hi\nnotes @Zoe Example |Not sent. Try again.|Will notify: Zoe Example", joined);
   await type("");
 }
