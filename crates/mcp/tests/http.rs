@@ -1245,6 +1245,23 @@ async fn write_is_refused_when_turned_off_or_out_of_scope() {
     assert!(is_error);
     assert!(text.contains("not found or not allowed"), "{text}");
     assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+
+    let message = json!({"conversation_id": ALLOWED_CHAT, "message_id": "1"});
+    for (tool, extra) in [
+        ("edit_message", json!({"text": "new"})),
+        ("delete_message", json!({})),
+        ("remove_reaction", json!({"emoji": "\u{1F44D}"})),
+    ] {
+        let mut arguments = message.clone();
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (is_error, text) = call(&client, tool, arguments).await;
+        assert!(is_error, "{tool}");
+        assert!(text.contains("turned off"), "{tool}: {text}");
+    }
+    assert!(harness.hub.pending_reactions(ALLOWED_CHAT).is_empty());
 }
 
 #[tokio::test]
