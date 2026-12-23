@@ -103,7 +103,8 @@ export function settingsSection() {
     "Each kind plays its own sound. Off: only urgent messages sound different.",
     (on) => save({ meme: on }),
   );
-  const note = el("p", "notify-sounds-note", "Could not load the sound settings.");
+  // Its text only when it shows, as the push section's: a hidden failure line still reads as one.
+  const note = el("p", "notify-sounds-note");
   note.setAttribute("role", "status");
   note.hidden = true;
   const rows = KINDS.map(([kind, name]) => kindRow(kind, name, draw));
@@ -143,6 +144,7 @@ export function settingsSection() {
   new IntersectionObserver(async (entries) => {
     if (!entries.at(-1).isIntersecting) return;
     note.hidden = Boolean(await load());
+    note.textContent = note.hidden ? "" : "Could not load the sound settings.";
   }).observe(element);
   onChange(draw);
   draw();
