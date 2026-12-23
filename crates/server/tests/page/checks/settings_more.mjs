@@ -20,7 +20,7 @@ export function routes(mock) {
   }));
 }
 
-export default async function ({ mock, page, check, quiet, start, openChat }) {
+export default async function ({ mock, page, check, quiet, hold, start, openChat }) {
   const ev = page.ev;
   const go = async (hash) => {
     await ev((to) => void (location.hash = to), hash);
@@ -170,6 +170,12 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   await ev(() => document.querySelector(".composer textarea, .composer [contenteditable]")?.focus());
   await key({ key: ".", ctrlKey: true }, ".composer textarea");
   check("none fires while typing", (await ev(() => document.querySelectorAll("dialog[open]").length)) === 0);
+  const kept = await ev(() => {
+    const event = new KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true, cancelable: true });
+    document.querySelector(".composer-input").dispatchEvent(event);
+    return !event.defaultPrevented;
+  });
+  check("and the key stays the box's", kept);
   await ev(() => document.activeElement.blur());
   await key({ key: "ArrowDown", altKey: true });
   await quiet();
@@ -191,46 +197,110 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   check("/shortcuts lists every shortcut", slashed.length >= 7 && slashed.includes("Search") && slashed.includes("Next chat"), slashed);
   await ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
 
-  // The account's Enter key in the chat box: real key presses, which make new lines.
+  // The account's Enter key in the chat box, with real key presses, which make new lines.
+  const PATH = "/api/settings/chats";
+  const account = (enter_key, more = {}) => ({ body: { read_receipts: true, message_density: "comfy", enter_key, ...more } });
   const sends = () => mock.take().filter(({ line }) => line === "POST /api/chats/c1/messages").length;
-  const press = async (modifiers = 0) => {
+  const reads = (calls) => calls.filter(({ line }) => line === `GET ${PATH}`).length;
+  const press = async (modifiers = 0, held = 0) => {
     const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers };
     await page.send("Input.dispatchKeyEvent", { type: "keyDown", ...enter, ...(modifiers ? {} : { text: "\r" }) });
     await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...enter });
-    await quiet();
+    await quiet(held);
   };
-  const typeInBox = async (text) => {
-    await ev((value) => {
+  // A draft pasted in, with no key pressed before Enter.
+  const paste = (text) =>
+    ev((value) => {
       const input = document.querySelector(".composer-input");
       input.focus();
       input.value = value;
       input.dispatchEvent(new Event("input"));
     }, text);
-    // The first key has the account read.
-    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Shift", code: "ShiftLeft", modifiers: 8 });
-    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft" });
-    await quiet();
-  };
-  await typeInBox("hello");
+  const box = () => ev(() => document.querySelector(".composer-input").value);
+  const answerWith = (answer) => mock.route("GET", PATH, () => answer);
+
+  // The default fixture: a fresh "send", read when the chat opens, before anything is typed.
+  await start();
   mock.take();
+  await openChat("c1");
+  check("the chat box reads the account when the chat opens", reads(mock.take()) === 1);
+  await paste("hello");
   await press();
-  check("by default Enter sends", sends() === 1);
-  mock.route("GET", "/api/settings/chats", () => ({
-    body: { read_receipts: true, message_density: "comfy", enter_key: "new_line", stale: true },
-  }));
+  check("a fresh Send the message: Enter sends", sends() === 1);
+  for (const [name, init] of [["composing", { isComposing: true }], ["keyCode 229", { keyCode: 229 }]]) {
+    await paste("ime");
+    await key({ key: "Enter", ...init }, ".composer-input");
+    await quiet();
+    check(`an IME's Enter (${name}) sends nothing`, sends() === 0 && (await box()) === "ime");
+  }
+
+  // The answer is late: the first Enter of a pasted draft makes a line, and then Enter sends.
+  const late = hold();
+  let undo = mock.route("GET", PATH, () => late.held);
+  await start();
+  await openChat("c1", 1);
+  await paste("half a thought");
+  await press(0, 1);
+  check("before the account is known, Enter adds a line and sends nothing", sends() === 0 && (await box()) === "half a thought\n", await box());
+  late.release(account("send"));
+  await quiet();
+  await press();
+  check("once it says Send the message, Enter sends", sends() === 1);
+  undo();
+
+  // A stale answer is no setting, even one that says send; a later fresh one is taken.
+  undo = answerWith(account("send", { stale: true }));
   await start();
   await openChat("c1");
-  await typeInBox("first line");
-  mock.take();
+  await paste("draft");
   await press();
-  const box = await ev(() => document.querySelector(".composer-input").value);
-  check("with Start a new line, Enter adds a line and sends nothing", sends() === 0 && box === "first line\n", box);
+  check("a stale Send the message: Enter adds a line", sends() === 0 && (await box()) === "draft\n", await box());
+  await press(2);
+  check("Ctrl+Enter sends", sends() === 1);
+  undo();
+  await ev(() => new Promise((done) => setTimeout(done, 2100)));
+  mock.take();
+  await ev(() => document.querySelector(".composer-input").blur());
+  await paste("again");
+  await quiet();
+  check("it reads again after a pause", reads(mock.take()) === 1);
+  await press();
+  check("and a fresh answer lets Enter send", sends() === 1);
+
+  // A failed read: Enter adds a line, Ctrl+Enter sends.
+  undo = mock.route("GET", PATH, () => ({ status: 502, body: { error: "teams" } }));
+  await start();
+  await openChat("c1");
+  await paste("unsure");
+  await press();
+  check("a failed read: Enter adds a line", sends() === 0 && (await box()) === "unsure\n", await box());
   await press(2);
   check("and Ctrl+Enter sends", sends() === 1);
+  undo();
 
-  await go("#/settings");
+  // A save of Start a new line, then the late answer of a read started before it: the save stays.
+  undo = answerWith(account("send", { stale: true }));
+  mock.route("PUT", PATH, ({ body }) => account("send", body));
+  await start();
+  await openChat("c1");
+  undo();
+  const old = hold();
+  undo = mock.route("GET", PATH, () => old.held);
+  await ev(() => void (location.hash = "#/settings"));
+  await quiet(1);
   const stale = await ev(() => document.querySelector(".settings-section:nth-child(2)").textContent);
   check("settings never read from Teams say so", stale.includes("Teams could not be reached: last known settings."), stale);
+  await choose("When writing a message, press Enter to", "new_line");
+  await quiet(1);
+  old.release(account("send"));
+  await quiet();
+  undo();
+  await openChat("c1");
+  await paste("one");
+  await press();
+  check("a read older than the save does not undo it", sends() === 0 && (await box()) === "one\n", await box());
+  await go("#/settings");
+  check("Settings still show the save", (await control("When writing a message, press Enter to", "(node) => node.value")) === "new_line");
 
   // The first day of the week reaches the calendar's month.
   mock.route("GET", "/api/calendar", () => ({ body: { events: [] } }));
@@ -255,4 +325,11 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
     return [...document.querySelectorAll(".menu-item")].map((item) => item.textContent);
   });
   check("no shortcut list in the menu of a touch screen", !menu.includes("Keyboard shortcuts"), menu);
+  await start();
+  mock.take();
+  await openChat("c1");
+  check("a touch screen reads nothing for the Enter key", reads(mock.take()) === 0);
+  await paste("on a phone");
+  await press();
+  check("and Return there makes a line, as the box does", sends() === 0 && (await box()) === "on a phone\n", await box());
 }

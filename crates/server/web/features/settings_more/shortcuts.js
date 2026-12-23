@@ -59,5 +59,6 @@ const own = [
 ];
 
 for (const shortcut of own) {
-  shortcuts.push({ ...shortcut, run: () => void (typing() || guard(shortcut.run)) });
+  // Not found while typing, so the key stays the box's; the list shows them all regardless.
+  shortcuts.push({ ...shortcut, visible: () => !typing(), run: () => guard(shortcut.run) });
 }

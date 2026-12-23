@@ -4,7 +4,7 @@
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
 import { accountMenu, app, guard, settings } from "../../registry.js";
-import { setEnterKey } from "./enter.js";
+import * as chatSettings from "./chat_settings.js";
 import * as regional from "./regional.js";
 import { openShortcuts } from "./shortcuts.js";
 
@@ -144,10 +144,10 @@ function chats() {
   const box = el("div", "settings-more-rows", hint("Loading…"));
   const problem = el("p", "settings-more-problem");
   problem.setAttribute("role", "alert");
-  let shown = null;
   let saving = false;
 
   const draw = () => {
+    const shown = chatSettings.current();
     const change = (body) =>
       guard(async () => {
         if (saving) return;
@@ -155,8 +155,7 @@ function chats() {
         problem.textContent = "";
         controls.forEach((control) => (control.disabled = true));
         try {
-          shown = await api("PUT", "/api/settings/chats", body);
-          setEnterKey(shown.enter_key);
+          await chatSettings.save(body);
         } catch (error) {
           app.failed(error);
           problem.textContent = notSaved(error);
@@ -182,15 +181,15 @@ function chats() {
     );
   };
 
-  api("GET", "/api/settings/chats").then(
-    (answer) => {
-      shown = answer;
-      setEnterKey(answer.enter_key);
-      guard(draw);
-    },
+  // What the chat box read already shows at once. The newest of this read, an earlier one and any
+  // save wins: chat_settings.js keeps them apart.
+  if (chatSettings.current()) guard(draw);
+  chatSettings.read().then(
+    () => guard(draw),
     (error) => {
       app.failed(error);
-      box.replaceChildren(hint("The chat settings could not be read."));
+      if (chatSettings.current()) guard(draw);
+      else box.replaceChildren(hint("The chat settings could not be read."));
     },
   );
   return el("div", "settings-more-section", hint("Read from your Teams account"), box, problem);
