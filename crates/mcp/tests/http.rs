@@ -273,21 +273,38 @@ impl TeamsSource for FakeSource {
     }
 
     fn read_mail(&self, id: String) -> SourceFuture<'_, MailContent> {
+        let long = id == LONG_MAIL;
         Box::pin(async move {
             Ok(MailContent {
-                text: if id == LONG_MAIL {
+                text: if long {
                     "\u{e9}".repeat(25_000)
                 } else {
                     "Short mail".to_owned()
                 },
                 id,
-                subject: "Invoice".to_owned(),
+                subject: if long {
+                    "s".repeat(800)
+                } else {
+                    "Invoice".to_owned()
+                },
                 from: Some("Ada Example <ada@example.com>".to_owned()),
-                to: vec!["Me <me@example.com>".to_owned()],
-                cc: Vec::new(),
+                to: if long {
+                    (0..70).map(|i| format!("p{i}@example.com")).collect()
+                } else {
+                    vec!["Me <me@example.com>".to_owned()]
+                },
+                cc: if long {
+                    vec!["c".repeat(400); 52]
+                } else {
+                    Vec::new()
+                },
                 received: Some(Utc.with_ymd_and_hms(2026, 10, 7, 9, 0, 0).unwrap()),
                 attachments: vec![MailAttachmentInfo {
-                    name: "invoice.pdf".to_owned(),
+                    name: if long {
+                        format!("{}.pdf", "n".repeat(400))
+                    } else {
+                        "invoice.pdf".to_owned()
+                    },
                     size: 1024,
                     content_type: Some("application/pdf".to_owned()),
                 }],
@@ -951,12 +968,22 @@ async fn mail_reads_are_marked_untrusted_and_capped() {
     );
     assert_eq!(mail["text"].as_str().unwrap().chars().count(), 20_000);
     assert_eq!(mail["truncated"], true);
-    assert_eq!(mail["attachments"][0]["name"], "invoice.pdf");
+    assert_eq!(mail["subject"].as_str().unwrap().chars().count(), 500);
+    assert_eq!(mail["to"].as_array().unwrap().len(), 50);
+    assert_eq!(mail["cc"].as_array().unwrap().len(), 50);
+    assert_eq!(mail["cc"][0].as_str().unwrap().len(), 255);
+    assert_eq!(mail["more_recipients"], 22);
+    assert_eq!(mail["attachments"][0]["name"].as_str().unwrap().len(), 255);
+    assert_eq!(mail["more_attachments"], 0);
+    let note = mail["untrusted_content"].as_str().unwrap();
+    assert!(note.contains("recipients and attachment names"), "{note}");
 
     let (_, short) = call(&client, "read_mail", json!({"id": "mail-short"})).await;
     let short = json_of(&short);
     assert_eq!(short["text"], "Short mail");
     assert_eq!(short["truncated"], false);
+    assert_eq!(short["attachments"][0]["name"], "invoice.pdf");
+    assert_eq!(short["more_recipients"], 0);
 
     let (is_error, text) = call(&client, "read_mail", json!({"id": "x".repeat(3000)})).await;
     assert!(is_error && text.contains("id is longer than"), "{text}");
