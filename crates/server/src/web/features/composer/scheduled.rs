@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Local, NaiveTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use teams_core::{Draft, ScheduledDraft};
+use teams_core::{Draft, ScheduledDraft, html_to_spans};
 
 use super::{Calls, MAX_TEXT_CHARS, plain_text, teams};
 use crate::web::WebState;
@@ -27,8 +27,15 @@ fn parse_at(at: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     (at >= now + Duration::minutes(1) && at <= now + Duration::days(365)).then_some(at)
 }
 
-fn draft_json(id: &str, at: DateTime<Utc>, text: &str) -> Value {
-    json!({"id": id, "at": time(at), "text": text})
+fn draft_json(id: &str, at: DateTime<Utc>, text: &str, editable: bool) -> Value {
+    json!({"id": id, "at": time(at), "text": text, "editable": editable})
+}
+
+/// The page edits a scheduled message as plain text: only one whose text, sent again, shows the
+/// same. Formatting, mentions and pictures, also of one made in Teams, would be lost.
+fn editable(html: &str) -> bool {
+    let again = send_html(&Draft::from_markdown(&plain_text(html)).to_html());
+    html_to_spans(&again) == html_to_spans(html)
 }
 
 /// Tomorrow at 09:00 and in three days, in the server's time zone.
@@ -47,12 +54,14 @@ fn demo_list(chat: &str) -> Value {
         draft_json(
             "demo-scheduled-1",
             tomorrow,
-            "Good morning! The release notes are ready for review."
+            "Good morning! The release notes are ready for review.",
+            true
         ),
         draft_json(
             "demo-scheduled-2",
             Utc::now() + Duration::days(3),
-            "Reminder: the retro moves to Friday."
+            "Reminder: the retro moves to Friday.",
+            true
         ),
     ])
 }
@@ -70,7 +79,10 @@ pub async fn list(State(state): State<Arc<WebState>>, Path(chat_id): Path<String
             drafts
                 .iter()
                 .filter(|draft| draft.inner_thread_id == chat_id)
-                .map(|draft| draft_json(&draft.id, draft.send_at, &plain_text(&draft.html)))
+                .map(|draft| {
+                    let text = plain_text(&draft.html);
+                    draft_json(&draft.id, draft.send_at, &text, editable(&draft.html))
+                })
                 .collect(),
         ),
         Err(problem) => write_failed("scheduled list", &problem),
@@ -167,6 +179,9 @@ pub async fn edit(
         Ok(None) => return not_found(),
         Err(problem) => return write_failed("scheduled edit", &problem),
     };
+    if !editable(&draft.html) {
+        return error(StatusCode::CONFLICT, "edit in teams");
+    }
     // Teams takes the time of the draft sent with the text.
     let draft = ScheduledDraft {
         send_at: at.unwrap_or(draft.send_at),
@@ -203,7 +218,7 @@ mod tests {
 
     use super::*;
     use crate::web::fake::{CHAT, Fake};
-    use crate::web::testing::{get_json, post, start_demo, start_live, write};
+    use crate::web::testing::{LIVE, get_json, post, start_demo, start_live, write};
 
     #[test]
     fn at_needs_an_offset_and_a_time_ahead() {
@@ -307,5 +322,52 @@ mod tests {
         assert_eq!(scheduled[0].0, CHAT);
         assert!(scheduled[0].1.contains("<b>hi</b>"), "{}", scheduled[0].1);
         assert_eq!(scheduled[0].2.timestamp(), at.timestamp());
+    }
+
+    /// Plain text can be edited here; formatting, mentions or pictures would be lost: in Teams.
+    #[tokio::test]
+    async fn only_a_plain_scheduled_message_is_edited_here() {
+        let fake = Arc::new(Fake::default());
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        let at = (Utc::now() + Duration::days(1)).to_rfc3339();
+        for (id, text) in [("p1", "see you"), ("p2", "**see** you")] {
+            let body = format!(r#"{{"text":"{text}","at":"{at}","id":"{id}"}}"#);
+            let (status, _) = post(addr, &cookie, "scheduled", &body).await;
+            assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+        }
+        let list = get_json(addr, &format!("{LIVE}/scheduled"), &cookie).await;
+        let editable: Vec<_> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["id"].clone(), item["editable"].clone()))
+            .collect();
+        assert_eq!(
+            editable,
+            [(json!("d1"), json!(true)), (json!("d2"), json!(false))]
+        );
+        let body = r#"{"text":"see you later"}"#;
+        let (status, _) = write(
+            addr,
+            "PATCH",
+            &format!("{LIVE}/scheduled/d1"),
+            &cookie,
+            body,
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, answer) = write(
+            addr,
+            "PATCH",
+            &format!("{LIVE}/scheduled/d2"),
+            &cookie,
+            body,
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 409"), "{status}");
+        assert_eq!(answer, r#"{"error":"edit in teams"}"#);
+        let kept = fake.scheduled.lock().unwrap().clone();
+        assert!(kept[0].1.contains("see you later"), "{}", kept[0].1);
+        assert!(kept[1].1.contains("<b>see</b>"), "{}", kept[1].1);
     }
 }

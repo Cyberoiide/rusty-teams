@@ -96,6 +96,19 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   taken = mock.take();
   check("the remove cross forgets the upload", (await chips()) === 0 && taken.some((call) => call.line === `DELETE ${UPLOADS}/up2`), taken.map((call) => call.line));
 
+  // Word and Excel copy text with a picture of it: the text is pasted, no chip.
+  const kept = await page.ev(() => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "Quarterly figures");
+    data.items.add(new File(["png"], "image.png", { type: "image/png" }));
+    const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+    document.querySelector(".composer-input").dispatchEvent(event);
+    return !event.defaultPrevented;
+  });
+  await quiet();
+  taken = mock.take();
+  check("text pasted from Word stays text", kept && (await chips()) === 0 && !taken.some((call) => call.line === `POST ${UPLOADS}`), taken.map((call) => call.line));
+
   uploadAnswer = () => ({ status: 502, body: { error: "not sent" } });
   await paste("plan.txt", "plan", "text/plain");
   await quiet();
@@ -156,6 +169,47 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   await quiet();
   check("an @ inside a word is no mention", sends(mock.take())[0]?.body.mentions === undefined);
 
+  // Two people of one name, and mentions out of typing order.
+  const people = {
+    al: [{ kind: "user", id: "a1", name: "Alex Kim" }, { kind: "user", id: "a2", name: "Alex Kim" }],
+    be: [{ kind: "user", id: "u2", name: "Ben Sample" }],
+    an: [{ kind: "user", id: "u1", name: "Ann Other" }],
+  };
+  const undoPeople = mock.route("GET", "/api/chats/c1/mentions", ({ url }) => ({ body: people[url.searchParams.get("q")] || [] }));
+  const typeAt = (value, caret) =>
+    page.ev(([text, at]) => {
+      const input = document.querySelector(".composer-input");
+      input.focus();
+      input.value = text;
+      input.setSelectionRange(at, at);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, [value, caret]);
+  const pickRow = async (index) => {
+    await page.until(() => document.querySelectorAll(".composer-mentions .composer-suggest-row").length > 0);
+    await quiet();
+    for (let i = 0; i < index; i++) await key({ key: "ArrowDown" });
+    await enter();
+    await quiet();
+  };
+  await type("@al");
+  await pickRow(0);
+  await type("");
+  await type("@al");
+  await pickRow(1);
+  await enter();
+  await quiet();
+  const again = sends(mock.take())[0]?.body.mentions;
+  check("a deleted mention is forgotten: the new pick of that name goes out", JSON.stringify(again) === JSON.stringify([{ kind: "user", id: "a2", text: "Alex Kim" }]), again);
+  await type("@be");
+  await pickRow(0);
+  await typeAt(`@an ${await box()}`, 3);
+  await pickRow(0);
+  await enter();
+  await quiet();
+  const ordered = sends(mock.take())[0]?.body.mentions?.map((mention) => mention.id);
+  check("mentions go out in the order of the text", JSON.stringify(ordered) === JSON.stringify(["u1", "u2"]), ordered);
+  undoPeople();
+
   // GIFs.
   mock.route("GET", "/api/gifs", ({ url }) => {
     asked.push(`gif:${url.searchParams.get("q")}`);
@@ -196,8 +250,13 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
 
   const scheduled = [];
   mock.route("GET", "/api/chats/c1/scheduled", () => ({ body: scheduled }));
+  const scheduleIds = [];
   mock.route("POST", "/api/chats/c1/scheduled", ({ body }) => {
-    scheduled.push({ id: "s1", at: body.at, text: body.text });
+    scheduleIds.push(body.id);
+    // The first try surely fails: the server would answer that id with the failure again.
+    if (scheduleIds.length === 1) return { status: 502, body: { error: "not sent" } };
+    scheduled.push({ id: "s1", at: body.at, text: body.text, editable: true });
+    scheduled.push({ id: "s2", at: body.at, text: "made in Teams, with a table", editable: false });
     return { status: 201, body: { id: "s1" } };
   });
   mock.route("DELETE", "/api/chats/c1/scheduled/s1", () => {
@@ -227,15 +286,20 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   mock.take();
   await click(".dialog-button.primary");
   await quiet();
-  const posted = mock.take().find((call) => call.line === "POST /api/chats/c1/scheduled")?.body || {};
+  await click(".dialog-button.primary");
+  await quiet();
+  check("a try that surely failed is tried again with a new id", scheduleIds.length === 2 && scheduleIds[0] !== scheduleIds[1], scheduleIds);
+  const posted = mock.take().filter((call) => call.line === "POST /api/chats/c1/scheduled").at(-1)?.body || {};
   check(
     "the dialog says the time in words and posts it with the offset",
     words.startsWith("Scheduled ") && /10:00/.test(words) && posted.at === wanted && posted.text === "see you tomorrow" && (await box()) === "",
     [words, posted],
   );
   const line = await page.ev(() => document.querySelector(".composer-scheduled-line:not([hidden])")?.textContent);
-  check("the line counts the scheduled messages", line === "1 scheduled message", line);
+  check("the line counts the scheduled messages", line === "2 scheduled messages", line);
   await click(".composer-scheduled-line");
+  const editing = await page.ev(() => [document.querySelectorAll(".composer-scheduled-edit").length, document.querySelector(".composer-scheduled-elsewhere")?.textContent]);
+  check("only a plain scheduled message has Edit; another says to edit it in Teams", editing.join() === "1,Edit this in Teams", editing);
   await click(".composer-scheduled-delete");
   await click(".dialog-button.danger");
   await quiet();

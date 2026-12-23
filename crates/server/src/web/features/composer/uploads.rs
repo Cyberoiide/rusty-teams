@@ -34,6 +34,8 @@ const MAX_NAME_CHARS: usize = 255;
 /// Files and pictures of one message.
 pub const MAX_UPLOADS: usize = 10;
 const TOO_BIG: &str = "too big";
+/// The pictures of all chats waiting for a send fill the memory kept for them.
+const FULL: &str = "uploads full";
 
 /// What the page uploaded, by upload id.
 #[derive(Default)]
@@ -59,11 +61,38 @@ pub struct Taken {
     pub files: Vec<UploadedFile>,
 }
 
-/// The uploads of every chat, without those older than a day.
+/// The uploads of every chat, without those older than a day: their files leave OneDrive.
 fn fresh(state: &WebState) -> Arc<Uploads> {
     let uploads = state.ext::<Uploads>();
-    lock(&uploads.0).retain(|_, upload| upload.created.elapsed() < KEPT_FOR);
+    let expired: Vec<Upload> = {
+        let mut held = lock(&uploads.0);
+        let old: Vec<String> = held
+            .iter()
+            .filter(|(_, upload)| upload.created.elapsed() >= KEPT_FOR)
+            .map(|(id, _)| id.clone())
+            .collect();
+        old.iter().filter_map(|id| held.remove(id)).collect()
+    };
+    for upload in expired {
+        discard_later(state, upload.held);
+    }
     uploads
+}
+
+/// A file taken out of the map leaves OneDrive in its own task: a page that goes away does not
+/// leave it behind.
+fn discard_later(state: &WebState, held: Held) {
+    let (Held::File(file), Some(teams)) = (held, teams(state)) else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        if let Err(problem) = teams.discard(&file).await {
+            log::warn!("web upload not removed: {}", crate::loggable(&problem));
+        }
+    });
 }
 
 /// Every id is a different upload of `chat`, still there or taken by a send.
@@ -227,7 +256,7 @@ pub async fn upload(
             };
             let held = picture_bytes(&lock(&fresh(&state).0));
             if !fits(held, bytes.len(), MAX_PICTURE_BYTES_HELD) {
-                return error(StatusCode::PAYLOAD_TOO_LARGE, TOO_BIG);
+                return error(StatusCode::PAYLOAD_TOO_LARGE, FULL);
             }
             let picture = HostedImage {
                 content_type: content_type.to_owned(),
@@ -271,14 +300,7 @@ pub async fn remove(
     let Some(upload) = removed else {
         return not_found();
     };
-    if let (Held::File(file), Some(teams)) = (upload.held, teams(&state)) {
-        // Its own task: a page that goes away does not leave the file behind.
-        tokio::spawn(async move {
-            if let Err(problem) = teams.discard(&file).await {
-                log::warn!("web upload not removed: {}", crate::loggable(&problem));
-            }
-        });
-    }
+    discard_later(&state, upload.held);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -497,6 +519,41 @@ mod tests {
         );
         for _ in 0..100 {
             if fake.calls().contains(&"delete_file item-1".to_owned()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the file was not removed: {:?}", fake.calls());
+    }
+
+    /// A chip the page never sent nor removed: after a day its file leaves OneDrive.
+    #[tokio::test]
+    async fn an_abandoned_file_leaves_onedrive_after_a_day() {
+        let fake = Arc::new(Fake::default());
+        let engine = crate::web::fake::chat_engine(&fake, SyncConfig::default()).await;
+        let state = crate::web::testing::state_on(engine.store().clone());
+        assert!(state.engine.set(Arc::new(engine)).is_ok());
+        let Some(created) = Instant::now().checked_sub(KEPT_FOR) else {
+            return;
+        };
+        let file = UploadedFile {
+            drive_id: "drive".into(),
+            item_id: "item-9".into(),
+            name: "report.pdf".into(),
+            web_url: "https://example.invalid/report.pdf".into(),
+            web_dav_url: None,
+            etag: "\"{0000},1\"".into(),
+            home_drive: false,
+        };
+        let held = Upload {
+            chat: "c".into(),
+            created,
+            held: Held::File(file),
+        };
+        lock(&state.ext::<Uploads>().0).insert("old".into(), held);
+        assert!(lock(&fresh(&state).0).is_empty());
+        for _ in 0..100 {
+            if fake.calls().contains(&"delete_file item-9".to_owned()) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

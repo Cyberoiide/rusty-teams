@@ -18,6 +18,7 @@ const UPLOAD_LABEL = "Upload from this device";
 const EMPTY_FILE = "%{name} is empty.";
 const TOO_LARGE = "%{name} is larger than %{size} MB.";
 const UPLOAD_FAILED = "Upload failed.";
+const UPLOADS_FULL = "Too many attachments are waiting to be sent. Send or remove some, then try again.";
 const READ_FAILED = "Could not read %{name}.";
 const LIMIT_ONE = "Up to %{max} attachments per message. 1 file was not added.";
 const LIMIT_MANY = "Up to %{max} attachments per message. %{dropped} files were not added.";
@@ -95,7 +96,7 @@ async function upload(chip) {
   } catch (error) {
     if (chip.removed) return;
     chip.state = "failed";
-    chip.problem = error.code === "too big" ? fill(TOO_LARGE, { name: chip.name, size: MAX_MB }) : UPLOAD_FAILED;
+    chip.problem = error.code === "too big" ? fill(TOO_LARGE, { name: chip.name, size: MAX_MB }) : error.code === "uploads full" ? UPLOADS_FULL : UPLOAD_FAILED;
     app.failed(error);
   }
   redraw(chip.key);
@@ -236,7 +237,8 @@ composerParts.push({
     trayViews.add({ composer, draw });
     composer.input.addEventListener("paste", (event) => {
       const files = [...(event.clipboardData?.files || [])];
-      if (files.length === 0) return;
+      // Word and Excel put a picture of the text beside it: the text is what was copied.
+      if (files.length === 0 || event.clipboardData.types.includes("text/plain")) return;
       event.preventDefault();
       guard(() => addFiles(composer, files));
     });

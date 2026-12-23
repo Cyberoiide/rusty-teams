@@ -543,6 +543,12 @@
   color: var(--text-muted);
 }
 
+.composer-scheduled-elsewhere {
+  align-self: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .composer-scheduled-text {
   margin: 4px 0 8px;
   font-size: 13.5px;

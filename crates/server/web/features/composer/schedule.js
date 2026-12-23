@@ -147,8 +147,9 @@ export function openSchedule(composer) {
     ),
   );
   say();
-  // One id for the dialog: trying again after an unclear answer schedules once.
-  const id = sendId();
+  // One id for the dialog: trying again after an unclear answer schedules once. The server keeps
+  // the first answer of an id, so a try that surely failed gets a new one.
+  let id = sendId();
   const { buttons } = dialog({
     title: TITLE,
     small: true,
@@ -172,7 +173,14 @@ export function openSchedule(composer) {
           if (!at || late) return false;
           const key = composer.key;
           const text = composer.input.value;
-          await api("POST", chatPath(composer, "/scheduled"), { text, at: localRfc3339(at), id });
+          try {
+            await api("POST", chatPath(composer, "/scheduled"), { text, at: localRfc3339(at), id });
+          } catch (error) {
+            const signedOut = error.name === "AuthError" || error.name === "LoginExpired";
+            const unclear = error.status === 504 || (error.status === undefined && !signedOut);
+            if (!unclear) id = sendId();
+            throw error;
+          }
           if (composer.key === key && composer.input.value === text) replaceAll(composer, "");
           refreshScheduled();
         },
@@ -264,10 +272,13 @@ function openList() {
           el(
             "div",
             "composer-scheduled-actions",
-            textButton("composer-scheduled-edit", "Edit", () => {
-              close();
-              editScheduled(item, chat);
-            }),
+            // Edited here as plain text: formatting, mentions or pictures would be lost.
+            item.editable
+              ? textButton("composer-scheduled-edit", "Edit", () => {
+                  close();
+                  editScheduled(item, chat);
+                })
+              : el("span", "composer-scheduled-elsewhere", "Edit this in Teams"),
             textButton("composer-scheduled-delete", "Delete", () => deleteScheduled(item, chat)),
           ),
         ),

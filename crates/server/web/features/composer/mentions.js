@@ -24,12 +24,14 @@ const pickedIn = (key) => picked.get(key) || [];
 export function mentionsIn(composer) {
   const text = composer.input.value;
   const seen = new Set();
-  return pickedIn(composer.key).filter((mention) => {
+  const kept = pickedIn(composer.key).filter((mention) => {
     const known = `${mention.kind} ${mention.id} ${mention.text}`;
     if (seen.has(known) || !text.includes(`@${mention.text}`)) return false;
     seen.add(known);
     return true;
   });
+  // The server matches each mention after the one before it (core/src/mentions.rs): text order.
+  return kept.sort((a, b) => text.indexOf(`@${a.text}`) - text.indexOf(`@${b.text}`));
 }
 
 // The `@query` before the caret, as `{ start, end, query }`, or null. A picked mention is no query.
@@ -114,7 +116,11 @@ composerHooks.push({
       list.suggest.close();
     }
   },
-  input: (composer) => update(composer),
+  input(composer) {
+    // A pick whose `@text` was deleted is gone: picking the same name again names the new one.
+    if (picked.has(composer.key)) picked.set(composer.key, mentionsIn(composer));
+    update(composer);
+  },
   keydown(composer, event) {
     const list = lists.get(composer);
     if (!list || !list.suggest.open) return false;
