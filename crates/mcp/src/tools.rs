@@ -1206,7 +1206,8 @@ impl TeamsTools {
         let mut mail = self.source.read_mail(params.id).await.map_err(failure)?;
         let truncated = cut_to(&mut mail.text, MAX_MAIL_CHARACTERS);
         cut_to(&mut mail.subject, MAX_MAIL_SUBJECT);
-        // Names and addresses come cut by the source: cutting here could drop the address.
+        // The source cuts display names (200) and addresses (320) apart: a cut of the whole
+        // "Name <address>" here could drop the address.
         for attachment in &mut mail.attachments {
             cut_middle(&mut attachment.name, MAX_MAIL_NAME);
         }

@@ -5,4 +5,4 @@ pub mod message_html;
 pub mod reactions;
 mod source;
 
-pub use source::AppSource;
+pub use source::{AppSource, mail_text};

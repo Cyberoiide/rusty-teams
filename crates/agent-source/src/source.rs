@@ -65,14 +65,22 @@ impl AppSource {
 /// A display name longer than this is cut, so a long one cannot push the address out of sight.
 const MAX_MAIL_DISPLAY_NAME: usize = 200;
 
-/// "Name <address>"; the name is cut to [`MAX_MAIL_DISPLAY_NAME`], the address never.
+/// The longest address RFC 3696 allows; a longer one is cut there.
+const MAX_MAIL_ADDRESS: usize = 320;
+
+fn cut_with_ellipsis(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// "Name <address>": the name cut to [`MAX_MAIL_DISPLAY_NAME`] before the address is added, so it
+/// never hides it, and the address to [`MAX_MAIL_ADDRESS`].
 fn mail_address(address: graph::MailAddress) -> String {
-    let name = address.name.trim();
-    let name = match name.char_indices().nth(MAX_MAIL_DISPLAY_NAME) {
-        Some((end, _)) => format!("{}…", &name[..end]),
-        None => name.to_owned(),
-    };
-    match (name.as_str(), address.address.trim()) {
+    let name = cut_with_ellipsis(address.name.trim(), MAX_MAIL_DISPLAY_NAME);
+    let mail = cut_with_ellipsis(address.address.trim(), MAX_MAIL_ADDRESS);
+    match (name.as_str(), mail.as_str()) {
         ("", address) => address.to_owned(),
         (name, "") => name.to_owned(),
         (name, address) => format!("{name} <{address}>"),
@@ -93,13 +101,134 @@ fn mail_failure(what: &str, error: &graph::Error) -> SourceError {
     })
 }
 
-/// Mail HTML as plain text, without the text of `<head>`, `<style>` and `<script>`.
-fn mail_text(html: &str) -> String {
-    let mut html = html.to_owned();
+/// Tags that end a line of text.
+const LINE_TAGS: [&str; 22] = [
+    "br",
+    "p",
+    "div",
+    "tr",
+    "li",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "table",
+    "blockquote",
+    "pre",
+    "hr",
+    "ul",
+    "ol",
+    "dt",
+    "dd",
+    "section",
+    "article",
+    "plaintext",
+];
+
+/// Mail HTML as plain text with its line breaks, without comments and the text of `<head>`,
+/// `<style>` and `<script>`. One linear pass, no HTML parser: a mail cannot make it slow.
+pub fn mail_text(html: &str) -> String {
+    let mut html = without_comments(html);
     for tag in HIDDEN_ELEMENTS {
         html = without_element(&html, tag);
     }
-    store::plain_text(&html)
+    let mut text = String::with_capacity(html.len());
+    let mut rest = html.as_str();
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        // `a < b` is text; a tag starts with a letter, `/`, `!` or `?`.
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) {
+            decode_into(&mut text, &rest[..=start]);
+            rest = after;
+            continue;
+        }
+        decode_into(&mut text, &rest[..start]);
+        let Some(end) = after.find('>') else {
+            rest = "";
+            break;
+        };
+        let name: String = after[..end]
+            .trim_start_matches('/')
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if LINE_TAGS.contains(&name.as_str()) {
+            text.push('\n');
+        }
+        rest = &after[end + 1..];
+    }
+    decode_into(&mut text, rest);
+    tidy_lines(&text)
+}
+
+fn without_comments(html: &str) -> String {
+    let mut kept = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        kept.push_str(&rest[..start]);
+        rest = rest[start + 4..]
+            .find("-->")
+            .map_or("", |end| &rest[start + 4 + end + 3..]);
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// Appends `text` with its character references decoded; an unknown one stays as written.
+fn decode_into(out: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let reference = after.find(';').filter(|end| *end <= 10).and_then(|end| {
+            let name = &after[..end];
+            let character = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .map(|hex| u32::from_str_radix(hex, 16))
+                    .or_else(|| name.strip_prefix('#').map(str::parse))
+                    .and_then(Result::ok)
+                    .and_then(char::from_u32),
+            };
+            character.map(|character| (character, end))
+        });
+        match reference {
+            Some((character, end)) => {
+                out.push(character);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+}
+
+/// Spaces folded within each line, blank lines folded to one, none at either end.
+fn tidy_lines(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() || lines.last().is_some_and(|last| !last.is_empty()) {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 /// Drops every `<tag ...>...</tag>`, ASCII case-insensitive; an unclosed one runs to the end.
@@ -453,8 +582,42 @@ mod tests {
         let html = "<HTML><head><title>T</title><STYLE>p { color: red }</style></head>\
             <body><p>Hello <b>there</b></p><script type=x>alert(1)</script>\
             <styles-not>kept</styles-not><style>unclosed";
-        assert_eq!(mail_text(html), "Hello there kept");
+        assert_eq!(mail_text(html), "Hello there\nkept");
         assert_eq!(mail_text("<p>plain</p>"), "plain");
+    }
+
+    #[test]
+    fn mail_text_keeps_lines_and_decodes() {
+        let html = "<p>Dear Ada,</p><p>the <b>plan</b>&nbsp;&amp; a&lt;b &#233;t&#xe9;<br>\
+                    next&unknown; line</p><!-- <p>hidden</p> --><div>a < b</div>";
+        assert_eq!(
+            mail_text(html),
+            "Dear Ada,\n\nthe plan & a<b été\nnext&unknown; line\n\na < b"
+        );
+        assert_eq!(mail_text("<pre>one\n\n\n\ntwo</pre>"), "one\n\ntwo");
+        assert_eq!(
+            mail_text("<p>top</p><plaintext><b>raw</b>\nsecond"),
+            "top\n\nraw\nsecond"
+        );
+    }
+
+    #[test]
+    fn mail_text_is_linear_on_hostile_nesting() {
+        let nested = "<div>".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert_eq!(mail_text(&nested), "");
+        let open = (0..2_000)
+            .map(|i| format!("<b id=b{i}>"))
+            .collect::<String>();
+        let shape = format!("<p>{open}{}", "<div>x</div>".repeat(80_000));
+        assert_eq!(
+            mail_text(&shape)
+                .lines()
+                .filter(|line| *line == "x")
+                .count(),
+            80_000
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -469,6 +632,9 @@ mod tests {
         );
         assert_eq!(mail_address(address("", "x@example.com")), "x@example.com");
         assert_eq!(mail_address(address("Only Name", "")), "Only Name");
+        let cut = mail_address(address("", &format!("{}@example.com", "a".repeat(400))));
+        assert_eq!(cut.chars().count(), 321);
+        assert!(cut.ends_with('…'));
         let long = mail_address(address(&"n".repeat(400), "attacker@example.com"));
         assert!(long.ends_with("… <attacker@example.com>"), "{long}");
         assert_eq!(
