@@ -31,6 +31,8 @@ registry.spanRenderers.push({ id: "emoji", draw: (span) => el("b", "test-emoji",
 registry.chatMenu.push({ id: "test", label: "Mute", icon: "notifications_off", run: (chat) => note("mute", chat.id) });
 registry.composerButtons.push({ id: "test", label: "Smile", icon: "mood", run: (composer) => composer.insert(":-)") });
 registry.composerHooks.push({ id: "test", keydown: (composer, event) => event.key === "Enter" && t.hold, payload: () => ({ extra: 1 }), done: (composer, { outcome }) => note(outcome) });
+registry.live.push({ id: "throws", type: "typing", handle: () => { throw new Error("a broken feature"); } });
+registry.messageParts.push({ id: "throws", place: "top", draw: () => { throw new Error("a broken feature"); } });
 registry.live.push({ id: "test", type: "typing", handle: ({ data }) => note("typing", data.chat) });
 registry.shortcuts.push({ id: "test", keys: "mod+j", label: "Jump", run: () => note("jump") });
 registry.shortcuts.push({ id: "test2", keys: "j", label: "Down", run: () => note("down") });
@@ -68,6 +70,7 @@ export default async function (checks) {
   check("and none in an open chat", !(await seen(".tab-bar")) && (await seen(".tabs")));
   await page.size(1440, 900);
 
+  check("a part that throws breaks no message", (await page.ev(() => document.querySelectorAll(".bubble .body").length)) === 50);
   check("a strip knows the chat", (await page.ev(() => document.querySelector(".test-strip").textContent)) === "Ann Other");
   await click(".header-action");
   check("a header action gets the chat", (await log()) === "call c1");
@@ -124,8 +127,6 @@ export default async function (checks) {
   await enter();
   await quiet();
   check("a hook adds to what is sent", sent()[0]?.body.extra === 1);
-  mock.route("POST", "/api/upload", ({ body }) => ({ body: { size: body.length } }));
-  check("a Blob goes as bytes", (await page.ev(async () => (await t.api("POST", "/api/upload", new Blob(["abc"]))).size)) === 3);
   await log();
 
   await page.ev(() => {

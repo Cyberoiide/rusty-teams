@@ -4,7 +4,7 @@
 import { api } from "./api.js";
 import { face } from "./avatar.js";
 import { el, icon } from "./dom.js";
-import { app, messageActions, messageParts, reactionRenderers, shown } from "./registry.js";
+import { app, guard, messageActions, messageParts, reactionRenderers, shown } from "./registry.js";
 import { renderSpans } from "./spans.js";
 import { clock, dayLabel, sameDay } from "./time.js";
 import { menu, onLongPress } from "./ui.js";
@@ -46,7 +46,7 @@ function corners(own, hasPrev, hasNext) {
 function parts(place, message, ctx, bubble) {
   return shown(messageParts, message, ctx)
     .filter((part) => part.place === place)
-    .map((part) => part.draw(message, ctx, bubble))
+    .map((part) => guard(() => part.draw(message, ctx, bubble)))
     .filter(Boolean);
 }
 
@@ -90,12 +90,13 @@ async function react(message, reaction, ctx) {
 function reactions(message, ctx) {
   const line = el("div", "reactions");
   for (const reaction of message.reactions || []) {
-    const custom = reactionRenderers.find((entry) => entry.matches(reaction));
-    const toggle = custom?.toggle || react;
+    const custom = reactionRenderers.find((entry) => guard(() => entry.matches(reaction), false));
+    const toggle = custom?.toggle ? (...args) => guard(() => custom.toggle(...args)) : react;
+    const drawn = custom && guard(() => custom.draw(reaction, message, ctx));
     const pill = el(
       "button",
       reaction.mine ? "reaction mine" : "reaction",
-      el("span", "reaction-emoji", custom ? custom.draw(reaction, message, ctx) : reaction.label || reaction.emoji),
+      el("span", "reaction-emoji", drawn || reaction.label || reaction.emoji),
       el("span", "reaction-count", String(reaction.count)),
     );
     pill.type = "button";

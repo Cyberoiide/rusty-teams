@@ -1,7 +1,7 @@
 // A message body from the server's span JSON (crates/server/src/web/spans.rs), built with DOM
 // calls only. Links keep only http(s) and mailto targets, checked again here.
 import { el } from "./dom.js";
-import { spanRenderers } from "./registry.js";
+import { guard, spanRenderers } from "./registry.js";
 
 const SAFE_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const SMALL_SCALE = 9 / 14;
@@ -83,7 +83,7 @@ function image(span) {
 
 function render(span) {
   const custom = spanRenderers.find((entry) => entry.id === span.t);
-  if (custom) return custom.draw(span);
+  if (custom) return guard(() => custom.draw(span));
   switch (span.t) {
     case "text":
       return document.createTextNode(span.v || "");

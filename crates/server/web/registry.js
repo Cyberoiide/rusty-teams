@@ -32,6 +32,18 @@ export const handlers = { openSearch: null, signIn: null, clock: null, date: nul
 // The running page, filled by app.js: README.md lists what it has.
 export const app = {};
 
+// What a feature's callback gives, or `fallback` when it throws: one feature must not break the
+// page for the others.
+export function guard(run, fallback = null) {
+  try {
+    return run();
+  } catch (error) {
+    if (app.failed) app.failed(error);
+    else console.warn(error);
+    return fallback;
+  }
+}
+
 // The entries of a slot to draw now, in order.
 export function shown(slot, ...args) {
   return slot

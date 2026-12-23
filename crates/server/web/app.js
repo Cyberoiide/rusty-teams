@@ -5,7 +5,7 @@ import { face, forgetMissing } from "./avatar.js";
 import { createComposer } from "./composer.js";
 import { createConversation } from "./conversation.js";
 import { el, icon, keyedChildren } from "./dom.js";
-import { accountMenu, app, handlers, live, rail, settings, shortcuts, shown, views } from "./registry.js";
+import { accountMenu, app, guard, handlers, live, rail, settings, shortcuts, shown, views } from "./registry.js";
 import { createSidebar } from "./sidebar.js";
 import { closeOverlays, menu } from "./ui.js";
 
@@ -260,7 +260,7 @@ function createShell(status) {
 
   // To the features: what the server sent, and what the page knows itself.
   function tell(message) {
-    for (const entry of live) if (entry.type === message.type) entry.handle(message);
+    for (const entry of live) if (entry.type === message.type) guard(() => entry.handle(message));
   }
 
   function signedIn(yes) {
