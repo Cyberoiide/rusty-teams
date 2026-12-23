@@ -417,9 +417,16 @@ fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
     Some(state.engine.get()?.clone())
 }
 
-/// Saved messages as Teams listed them, and when; `None` until the list was read.
 #[derive(Default)]
-struct Saved(Mutex<Option<(Instant, HashSet<(String, String)>)>>);
+struct Saved(Mutex<SavedList>);
+
+/// Saved messages as Teams listed them, and when; `None` until the list was read. `writes`
+/// counts the saves and unsaves of this app: a list read before one of them lacks it.
+#[derive(Default)]
+struct SavedList {
+    read: Option<(Instant, HashSet<(String, String)>)>,
+    writes: u64,
+}
 
 /// Who types in which chat; `until` is `None` for the demo's, who never stops.
 #[derive(Default)]
@@ -760,13 +767,17 @@ async fn set_saved(state: &WebState, chat_id: String, message_id: String, on: bo
         return write_failed("save", &problem);
     }
     // Read again, with this write on top: the list may not have it yet.
-    let listed = teams.saved().await.ok();
     let kept = state.ext::<Saved>();
+    let writes = lock(&kept.0).writes;
+    let listed = teams.saved().await.ok();
     let mut kept = lock(&kept.0);
-    if let Some(listed) = listed {
-        *kept = Some((Instant::now(), listed.into_iter().collect()));
+    if let Some(listed) = listed
+        && kept.writes == writes
+    {
+        kept.read = Some((Instant::now(), listed.into_iter().collect()));
     }
-    if let Some((_, saved)) = kept.as_mut() {
+    kept.writes += 1;
+    if let Some((_, saved)) = kept.read.as_mut() {
         let key = (chat_id, message_id);
         if on {
             saved.insert(key);
@@ -836,15 +847,30 @@ async fn is_saved(
 ) -> Option<bool> {
     let key = (chat_id.to_owned(), message_id.to_owned());
     let kept = state.ext::<Saved>();
-    if let Some((at, saved)) = lock(&kept.0).as_ref()
-        && at.elapsed() < SAVED_FRESH
-    {
-        return Some(saved.contains(&key));
+    let (writes, stale) = {
+        let list = lock(&kept.0);
+        let known = list
+            .read
+            .as_ref()
+            .map(|(at, saved)| (at.elapsed(), saved.contains(&key)));
+        if let Some((age, found)) = known
+            && age < SAVED_FRESH
+        {
+            return Some(found);
+        }
+        (list.writes, known.map(|(_, found)| found))
+    };
+    // Teams not answering: the older list says more than nothing.
+    let Ok(listed) = teams.saved().await else {
+        return stale;
+    };
+    let listed: HashSet<_> = listed.into_iter().collect();
+    let mut list = lock(&kept.0);
+    // A save since this read began is in the kept list, and not in this one.
+    if list.writes == writes {
+        list.read = Some((Instant::now(), listed));
     }
-    let listed: HashSet<_> = teams.saved().await.ok()?.into_iter().collect();
-    let found = listed.contains(&key);
-    *lock(&kept.0) = Some((Instant::now(), listed));
-    Some(found)
+    list.read.as_ref().map(|(_, saved)| saved.contains(&key))
 }
 
 /// `POST …/unread`: the chat is unread from this message on.
@@ -1510,6 +1536,19 @@ mod tests {
             1,
             "a repeated request forwards once"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stale_saved_list_answers_when_teams_does_not() {
+        let fake = Arc::new(Fake::default());
+        let engine = crate::web::fake::chat_engine(&fake, SyncConfig::default()).await;
+        let state = crate::web::testing::state_on(engine.store().clone());
+        let old = Instant::now().checked_sub(SAVED_FRESH * 2).unwrap();
+        let key = ("c".to_owned(), "m".to_owned());
+        lock(&state.ext::<Saved>().0).read = Some((old, HashSet::from([key])));
+        // The fake Teams cannot list saved messages.
+        assert_eq!(is_saved(&state, &engine, "c", "m").await, Some(true));
+        assert_eq!(is_saved(&state, &engine, "c", "other").await, Some(false));
     }
 
     /// A phone that drops the request while the first target is under way: every target is still

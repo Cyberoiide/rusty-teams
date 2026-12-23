@@ -196,6 +196,15 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   mock.arrive("c1");
   await quiet();
   check("a mark as unread that failed lets the chat be read", count(mock.take(), "POST /api/chats/c1/read") >= 1);
+  delete answers[`POST ${AT}/${ANNS}/unread`];
+  answers[`POST ${AT}/m118/unread`] = { status: 502, body: { error: "teams" } };
+  await openMenu(ANNS);
+  await pick("Mark as unread");
+  await openMenu("m118");
+  await pick("Mark as unread");
+  mock.arrive("c1");
+  await quiet();
+  check("a second mark that fails keeps the first", count(mock.take(), "POST /api/chats/c1/read") === 0);
 
   // Typing: shown from live updates, sent only for real keys, at most every 5 seconds.
   const typing = () => page.ev(() => {

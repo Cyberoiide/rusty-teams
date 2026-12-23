@@ -186,7 +186,8 @@ export default async function (checks) {
       new Promise((resolve) =>
         setTimeout(() => {
           document.querySelector(".dialog-button.danger").click();
-          resolve(document.querySelector("dialog[open]") !== null);
+          // A button closes its dialog after its `run`, a microtask later.
+          setTimeout(() => resolve(document.querySelector("dialog[open]") !== null), 0);
         }, 150),
       ),
   );

@@ -147,8 +147,9 @@ async function forward(message, ctx) {
     if (answer.maybe.length > 0) said.push(`Maybe forwarded to ${answer.maybe.map(title).join(", ")}: check before trying again.`);
     toast(said.join(" "));
   } catch (error) {
-    // Only these answers say nothing went out; after any other the server may be forwarding still.
-    if (error.status === 400 || error.status === 503) notDone(error);
+    // Only these answers come before anything goes out; after any other the server may be
+    // forwarding still.
+    if ([400, 401, 403, 404, 503].includes(error.status)) notDone(error);
     else {
       app.failed(error);
       toast("Maybe forwarded: check the chats before trying again.");
@@ -185,12 +186,13 @@ async function remove(message, ctx) {
 async function markUnread(message, ctx) {
   // First: the server's news of the change would have the open chat marked read again.
   const here = app.conversation.current() === ctx.chatId;
-  if (here) app.conversation.keepUnread();
+  // Unread already from an earlier mark that worked: a failure here leaves that one alone.
+  const before = here && app.conversation.keepUnread();
   try {
     await api("POST", path(ctx, message, "/unread"));
     app.refreshList();
   } catch (error) {
-    if (here && app.conversation.current() === ctx.chatId) app.conversation.keepUnread(false);
+    if (here && !before && app.conversation.current() === ctx.chatId) app.conversation.keepUnread(false);
     notDone(error);
   }
 }
@@ -216,7 +218,7 @@ function toggleLine(message, ctx, close, { field, rest, off, on }) {
   line.disabled = true;
   let set = false;
   stateOf(message, ctx).then((known) => {
-    set = known[field] === true;
+    set = known?.[field] === true;
     const shown = set ? on : off;
     glyph.replaceChildren(icon(shown.icon, 16));
     label.textContent = shown.label;
