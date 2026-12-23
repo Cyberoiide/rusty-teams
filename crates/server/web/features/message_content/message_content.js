@@ -24,8 +24,10 @@ const KINDS = {
   other: ["", "File"],
 };
 
-// One node per `${message id}/${video id}`, outside the row: a playing video outlives a redraw.
+// One node per `${chat id}/${message id}/${video id}`, outside the row: a playing video outlives a
+// redraw. Let go when another chat opens.
 const videos = new Map();
+let videosOf = null;
 
 // app_base::format::file_size_label.
 function sizeLabel(bytes) {
@@ -136,11 +138,15 @@ function videoNode(poster, video, message, ctx) {
 }
 
 function placeVideos(message, ctx, bubble) {
+  if (videosOf !== ctx.chatId) {
+    videos.clear();
+    videosOf = ctx.chatId;
+  }
   const images = [...bubble.querySelectorAll("img.inline-image")];
   for (const video of message.videos || []) {
     const poster = typeof video.poster === "string" && images.find((image) => image.src.endsWith(video.poster));
     if (!poster) continue;
-    const key = `${message.id}/${video.id}`;
+    const key = `${ctx.chatId}/${message.id}/${video.id}`;
     if (!videos.has(key)) videos.set(key, videoNode(poster.cloneNode(), video, message, ctx));
     poster.replaceWith(videos.get(key));
   }

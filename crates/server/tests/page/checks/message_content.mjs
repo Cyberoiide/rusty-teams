@@ -265,4 +265,12 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   check("a swipe moves to the next", (await viewer())?.counter === "2 of 2");
   await ev(() => document.querySelector(".message-content-viewer-close").click());
   check("the close button closes it", (await viewer()) === null);
+
+  await openChat("c1");
+  await openChat(CHAT);
+  const fresh = await ev(() => {
+    const node = document.querySelector(".message-content-video");
+    return [node !== null, !node?.contains(window.kept), document.querySelector("video.message-content-player") === null];
+  });
+  check("another chat lets the kept video go", fresh.join() === "true,true,true", fresh);
 }

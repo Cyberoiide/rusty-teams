@@ -18,13 +18,16 @@ use crate::web::WebState;
 use crate::web::api::{error, not_found, refused};
 use crate::web::teams::{Failure, lock};
 
-/// A longer clip is not served: the store holds it whole in memory.
-const MAX_CLIP_BYTES: usize = 100 * 1024 * 1024;
+/// A longer clip is not served. It does not bound the first download: core fetches and stores
+/// the whole clip before its size is known. shortcut: upgrade when core's AMS download stops at
+/// a limit. The tests use a small cap.
+const MAX_CLIP_BYTES: usize = if cfg!(test) { 1000 } else { 100 * 1024 * 1024 };
 const CLIP_WAIT: Duration = Duration::from_secs(120);
 
 /// The bytes of the clip served last, by clip URL: the range requests of one clip come many.
+/// `None` bytes: the clip is over the cap, so a repeat is refused without reading it again.
 #[derive(Default)]
-struct LastClip(Mutex<Option<(String, Bytes)>>);
+struct LastClip(Mutex<Option<(String, Option<Bytes>)>>);
 
 /// `GET /api/chats/{id}/messages/{mid}/videos/{vid}`: `vid` is the image id of the clip's
 /// thumbnail.
@@ -53,7 +56,8 @@ pub(super) async fn video(
         .filter(|(url, _)| *url == clip)
         .map(|(_, bytes)| bytes.clone());
     let bytes = match kept {
-        Some(bytes) => bytes,
+        Some(Some(bytes)) => bytes,
+        Some(None) => return error(StatusCode::PAYLOAD_TOO_LARGE, "video"),
         None => {
             // As the desktop's player asks for it.
             let image = ImageRef {
@@ -67,10 +71,11 @@ pub(super) async fn video(
                 return error(StatusCode::BAD_GATEWAY, "video");
             };
             if stored.bytes.len() > MAX_CLIP_BYTES {
+                *lock(&last.0) = Some((clip, None));
                 return error(StatusCode::PAYLOAD_TOO_LARGE, "video");
             }
             let bytes = Bytes::from(stored.bytes);
-            *lock(&last.0) = Some((clip, bytes.clone()));
+            *lock(&last.0) = Some((clip, Some(bytes.clone())));
             bytes
         }
     };
