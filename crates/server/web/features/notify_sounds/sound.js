@@ -109,7 +109,8 @@ function fileFor(kind, meme) {
 
 // Plays the sound of a notification, unless one is playing: twenty at once are one sound.
 export async function ring(kind) {
-  if (ringing) return;
+  // Locked audio would hold every sound until the first press, then play them all at once.
+  if (ringing || context?.state !== "running") return;
   ringing = true;
   let length = 0;
   try {

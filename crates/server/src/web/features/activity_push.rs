@@ -785,16 +785,17 @@ async fn tell(
     id: &str,
     news: rules::News,
 ) -> store::Result<()> {
+    let place = chat.unwrap_or("activity");
     let mut hidden = false;
     if let Some(teams) = teams(state).filter(|_| !news.urgent) {
         match do_not_disturb(state, &*teams).await {
-            Some(true) => return Ok(()),
+            // Noted as told: the feed is read again, and must not tell it once "Do not disturb" ends.
+            Some(true) => return first_time(state, place, id).map(|_| ()).map_err(Into::into),
             Some(false) => {}
             // Unknown: told, but not what it says.
             None => hidden = true,
         }
     }
-    let place = chat.unwrap_or("activity");
     if !first_time(state, place, id)? {
         return Ok(());
     }
@@ -1301,6 +1302,8 @@ mod tests {
         assert_eq!(tell("3", "Busy", normal).await, 1);
         tokio::time::sleep(STATUS_FRESH).await;
         assert_eq!(tell("4", "Busy", normal).await, 2);
+        // What "Do not disturb" held back is not told late, when it is read again after it ends.
+        assert_eq!(tell("1", "Busy", normal).await, 2);
     }
 
     /// A signed-in state with an unread chat whose newest message came while away.

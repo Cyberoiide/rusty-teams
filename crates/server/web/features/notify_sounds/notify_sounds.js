@@ -94,13 +94,10 @@ async function notify(data) {
   seen.add(id);
   if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value);
   if (onScreen(chat)) return;
-  // The server mutes these already; the list's word is a second guard. A call rings from a muted
-  // chat, as in Teams.
-  const muted = kind !== "call" && Boolean(chat && app.chat?.(chat)?.muted);
   if (visible()) {
-    if (!muted) ring(kind);
+    ring(kind);
     askBanner(id);
-  } else if (!muted && !(await pushes())) {
+  } else if (!(await pushes())) {
     ring(kind);
   }
 }
@@ -109,4 +106,5 @@ settings.push({ id: "notify-sounds", title: "Sounds", create: () => guard(settin
 live.push(
   { id: "notify-sounds", type: "notify", handle: ({ data }) => notify(data) },
   { id: "notify-sounds-resync", type: "resync", handle: forget },
+  { id: "notify-sounds-changed", type: "notify-sounds", handle: forget },
 );

@@ -138,6 +138,17 @@ pub fn told(state: &WebState, told: Told) {
     );
 }
 
+/// The sounds or switches changed: the other open pages read them again before their next sound.
+fn tell_changed(state: &WebState) {
+    changed(
+        state,
+        Change::Event {
+            kind: "notify-sounds",
+            data: Value::Null,
+        },
+    );
+}
+
 fn kind_of(key: &str) -> Option<Kind> {
     Kind::ALL.into_iter().find(|kind| kind.key() == key)
 }
@@ -258,8 +269,12 @@ async fn set_settings(State(state): State<Arc<WebState>>, body: Bytes) -> Respon
         )?;
         overview(&db)
     });
+    drop(db);
     match saved {
-        Ok(value) => json(value),
+        Ok(value) => {
+            tell_changed(&state);
+            json(value)
+        }
         Err(problem) => failed(problem.into()),
     }
 }
@@ -289,7 +304,11 @@ async fn upload(
         Ok(content_type) => content_type,
         Err(sentence) => return refusal(sentence),
     };
-    match keep(&state.db(), kind, content_type, &bytes) {
+    let kept = keep(&state.db(), kind, content_type, &bytes);
+    if kept.is_ok() {
+        tell_changed(&state);
+    }
+    match kept {
         Ok(version) => json(json!({
             "kind": kind.key(),
             "type": content_type,
@@ -309,7 +328,10 @@ async fn remove(State(state): State<Arc<WebState>>, Path(key): Path<String>) -> 
         .db()
         .execute("DELETE FROM notify_sounds WHERE kind = ?1", [kind.key()]);
     match removed {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            tell_changed(&state);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(problem) => failed(problem.into()),
     }
 }
