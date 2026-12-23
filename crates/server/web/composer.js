@@ -1,7 +1,7 @@
 // The message box (crates/app/src/views/composer.rs): "Type a message", the send button.
 // Enter sends, Shift+Enter starts a new line; on a touch screen, which has no Shift+Enter, Return
-// starts a new line and the send button sends. Drafts stay per chat until the tab is closed, also
-// when the page is loaded again. Features add buttons, parts and hooks (registry.js), and put the
+// starts a new line and the send button sends. Drafts stay per chat on this device, also when iOS
+// closes the home screen app. Features add buttons, parts and hooks (registry.js), and put the
 // box in a mode, such as a reply or an edit.
 import { sendId } from "./api.js";
 import { el, icon } from "./dom.js";
@@ -20,7 +20,7 @@ const NOT_SENT_CODES = new Set(["not sent", "teams not signed in", "text", "id"]
 
 function loadKept() {
   try {
-    const kept = JSON.parse(sessionStorage.getItem(KEPT_KEY) || "{}");
+    const kept = JSON.parse(localStorage.getItem(KEPT_KEY) || "{}");
     return { drafts: new Map(kept.drafts), unsure: new Map(kept.unsure) };
   } catch {
     return { drafts: new Map(), unsure: new Map() };
@@ -40,7 +40,7 @@ const modes = new Map();
 
 function keep() {
   try {
-    sessionStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure] }));
+    localStorage.setItem(KEPT_KEY, JSON.stringify({ drafts: [...drafts], unsure: [...unsure] }));
   } catch {
     // Private mode: the drafts live as long as the page.
   }
