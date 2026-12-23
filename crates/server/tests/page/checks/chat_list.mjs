@@ -608,6 +608,20 @@ export default async function ({ mock, page, check, quiet: settle, hold, start, 
     (await dialogs()) === 0 && (await ev(() => document.querySelector(".toast")?.textContent)) === "Your status message could not be read. Try again.",
   );
 
+  // A new 1:1 that Teams keeps under another id: the open chat moves there, another stays.
+  const shown = await hash();
+  await ev(() => void (location.hash = "#/chat/c2"));
+  await quiet();
+  mock.tell({ type: "rekeyed", data: { from: "c9", to: "c1" } });
+  await quiet();
+  const stays = await hash();
+  mock.tell({ type: "rekeyed", data: { from: "c2", to: "c1" } });
+  const moved = await page.until(() => location.hash === "#/chat/c1");
+  await quiet();
+  check("a chat Teams moved to another id opens there, and only that one", stays === "#/chat/c2" && moved, stays);
+  await ev((back) => void (location.hash = back), shown);
+  await quiet();
+
   mock.take();
   await page.size(390, 844, true);
   await quiet();

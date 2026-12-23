@@ -138,6 +138,18 @@ impl super::Feature for Feature {
             CoreEvent::PresenceChanged | CoreEvent::PresenceStatusChanged(_) => {
                 tell_dots(state, false);
             }
+            // A new 1:1 chat that Teams keeps under another thread id: open pages move to it.
+            CoreEvent::ChatRekeyed { old_id, new_id, .. } => {
+                let data = json!({"from": old_id, "to": new_id});
+                changed(
+                    state,
+                    Change::Event {
+                        kind: "rekeyed",
+                        data,
+                    },
+                );
+                changed(state, Change::List);
+            }
             CoreEvent::SidebarChanged => {
                 let Some(teams) = teams(state) else {
                     return;
@@ -754,6 +766,28 @@ mod tests {
 
     use super::*;
     use crate::web::testing::{demo_store, get_json, start};
+
+    #[test]
+    fn a_rekeyed_chat_is_told_to_the_page() {
+        use crate::web::features::Feature as _;
+        let state = crate::web::testing::state_on(Arc::new(demo_store()));
+        let mut changes = state.changes.subscribe();
+        let event = CoreEvent::ChatRekeyed {
+            old_id: "19:a_b@unq.gbl.spaces".to_owned(),
+            new_id: "19:real@thread.v2".to_owned(),
+            kept_target_draft: false,
+        };
+        super::Feature.core_event(&state, &event);
+        let Ok(Change::Event { kind, data }) = changes.try_recv() else {
+            panic!("no event");
+        };
+        assert_eq!(kind, "rekeyed");
+        assert_eq!(
+            data,
+            json!({"from": "19:a_b@unq.gbl.spaces", "to": "19:real@thread.v2"})
+        );
+        assert!(matches!(changes.try_recv(), Ok(Change::List)));
+    }
 
     #[tokio::test]
     async fn sidebar_lists_demo_sections_in_order() {
