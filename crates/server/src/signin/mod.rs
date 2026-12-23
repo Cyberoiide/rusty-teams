@@ -207,6 +207,7 @@ pub async fn reload_login(browser: &Browser) {
     };
     match reload_plan(&tabs) {
         Reload::Tab(target) => {
+            // No pipe: teams-server refuses to start without one (`require_pipe`), nothing to try.
             let Some(pipe) = browser.pipe() else { return };
             let attached = call(
                 &pipe,

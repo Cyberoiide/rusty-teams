@@ -194,7 +194,8 @@ pub fn opens_by_cookie(state: &WebState, headers: &HeaderMap) -> bool {
 mod tests {
     use std::sync::atomic::AtomicU32;
 
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     use super::*;
@@ -256,7 +257,7 @@ mod tests {
     async fn the_proxy_opens_the_socket_and_another_site_does_not() {
         let (handle, cookie) = start_guarded(&["10.0.0.5:40615", "teams.example.test"]).await;
         let addr = handle.addr;
-        let open = |origin: &'static str| {
+        let open = |origin: Option<&'static str>| {
             let cookie = cookie.clone();
             async move {
                 let mut request = format!("ws://{addr}/signin/ws")
@@ -264,18 +265,38 @@ mod tests {
                     .unwrap();
                 let headers = request.headers_mut();
                 headers.insert("host", "10.0.0.5:40615".parse().unwrap());
-                headers.insert("origin", origin.parse().unwrap());
+                if let Some(origin) = origin {
+                    headers.insert("origin", origin.parse().unwrap());
+                }
                 headers.insert("cookie", cookie.parse().unwrap());
                 tokio_tungstenite::connect_async(request).await
             }
         };
-        let refused = open("https://evil.example").await;
+        for origin in ["https://evil.example", "null"] {
+            let refused = open(Some(origin)).await;
+            assert!(
+                matches!(&refused, Err(tokio_tungstenite::tungstenite::Error::Http(answer)) if answer.status() == 403),
+                "{origin}: {refused:?}"
+            );
+        }
+        // Without an Origin the cookie alone opens nothing: the token is asked, and a wrong one
+        // closes the socket.
+        let (mut client, _) = open(None).await.unwrap();
+        client
+            .send(WsMessage::text(r#"{"type":"auth","token":"wrong"}"#))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .expect("the server answers")
+            .expect("a message")
+            .unwrap();
         assert!(
-            matches!(&refused, Err(tokio_tungstenite::tungstenite::Error::Http(answer)) if answer.status() == 403),
-            "{refused:?}"
+            matches!(&first, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 4401),
+            "{first:?}"
         );
         // The proxied page needs no token: the status comes first.
-        let (mut client, _) = open("https://teams.example.test").await.unwrap();
+        let (mut client, _) = open(Some("https://teams.example.test")).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(10), client.next())
             .await
             .expect("the server answers")

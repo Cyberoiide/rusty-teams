@@ -89,6 +89,7 @@ function openPanel() {
     was?.close();
     screen.hidden = true;
     screen.removeAttribute("src");
+    status.textContent = "Connecting...";
   }
 
   function stop() {
@@ -256,17 +257,20 @@ function openPanel() {
   }
 
   // Whatever the field got goes out in order, and the field is emptied before anything else runs.
-  // The caret may stand before the placeholder (a phone's space-bar trackpad, Home): it is taken
-  // from either end, never sent.
-  function flush(inputType) {
+  // The caret may stand before the placeholder (a phone's space-bar trackpad, Home): where it
+  // ends up tells which side the text came in on, and the placeholder is never sent.
+  function flush(event) {
     const value = keys.value;
+    const caret = keys.selectionStart;
     keys.value = SENTINEL;
     keys.setSelectionRange(SENTINEL.length, SENTINEL.length);
-    if (inputType === "deleteContentForward") return press("Delete");
+    if (event?.inputType === "deleteContentForward") return press("Delete");
     if (value.length < SENTINEL.length) return press("Backspace");
-    if (value.startsWith(SENTINEL)) sendText(value.slice(SENTINEL.length));
-    else if (value.endsWith(SENTINEL)) sendText(value.slice(0, -SENTINEL.length));
-    else sendText(value);
+    const before = caret < value.length;
+    if (before && value.endsWith(SENTINEL)) sendText(value.slice(0, -SENTINEL.length));
+    else if (!before && value.length > SENTINEL.length && value.startsWith(SENTINEL)) sendText(value.slice(SENTINEL.length));
+    // The placeholder was selected and typed over. Unchanged, nothing was typed.
+    else if (value !== SENTINEL || (event?.inputType === "insertText" && event.data === value)) sendText(value);
   }
   // While a composition runs, Safari reports Backspace and Enter as key 229: they belong to it.
   keys.addEventListener("keydown", (event) => {
@@ -283,7 +287,7 @@ function openPanel() {
   });
   // A phone's keyboard composes some letters; they go when they are done.
   keys.addEventListener("input", (event) => {
-    if (!event.isComposing) flush(event.inputType);
+    if (!event.isComposing) flush(event);
   });
   keys.addEventListener("compositionend", () => flush());
   // A pasted password goes in as text.

@@ -118,13 +118,15 @@ export default async function ({ mock, page, check, quiet, start }) {
   );
   check("a click gives the keyboard to the hidden field", await focused());
 
-  const type = (value, inputType) =>
-    page.ev((value, inputType) => {
+  // What the field holds after a key, with the caret at `caret` (the end without one).
+  const type = (value, inputType, caret = value.length, data = null) =>
+    page.ev((value, inputType, caret, data) => {
       const keys = document.querySelector(".signin-embed-keys");
       keys.value = value;
-      keys.dispatchEvent(new InputEvent("input", { bubbles: true, inputType }));
+      keys.setSelectionRange(caret, caret);
+      keys.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, data }));
       return keys.value;
-    }, value, inputType);
+    }, value, inputType, caret, data);
   const left = await type(" pa", "insertText");
   sent = await take();
   check("typed text goes as text, and leaves the field at once", left === " " && sent.length === 1 && sent[0].type === "text" && sent[0].text === "pa", [left, sent]);
@@ -139,9 +141,19 @@ export default async function ({ mock, page, check, quiet, start }) {
   check("Enter submits", sent.length === 1 && sent[0].key === "Enter" && sent[0].text === "\r", sent);
 
   // The caret moved before the placeholder (a phone's space-bar trackpad, Home).
-  const before = await type("a ", "insertText");
+  const before = await type("a ", "insertText", 1);
   sent = await take();
   check("text typed before the placeholder goes without it", before === " " && sent.length === 1 && sent[0].text === "a", [before, sent]);
+  // A predictive word that starts with a space, before the placeholder.
+  await type(" the ", "insertText", 4);
+  sent = await take();
+  check("a word with a space before the placeholder keeps its order", sent.length === 1 && sent[0].text === " the", sent);
+  await type(" ", "insertText", 1, " ");
+  sent = await take();
+  check("a space typed over the selected placeholder goes", sent.length === 1 && sent[0].text === " ", sent);
+  await type(" ", "insertCompositionText", 1);
+  sent = await take();
+  check("an unchanged field sends nothing", sent.length === 0, sent);
   await type("", "deleteContentForward");
   sent = await take();
   check("a forward Delete goes as Delete", sent.map((m) => `${m.event} ${m.key}`).join() === "down Delete,up Delete", sent);
@@ -165,6 +177,7 @@ export default async function ({ mock, page, check, quiet, start }) {
     "a page in the background ends its stream",
     await page.ev(() => window.signinSockets.at(-1).readyState === 3 && document.querySelector(".signin-embed-screen").hidden),
   );
+  check("with no picture it says it connects", (await statusLine()) === "Connecting...");
   await showPage("visible");
   check(
     "and starts it again when looked at",
