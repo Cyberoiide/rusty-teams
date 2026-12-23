@@ -281,7 +281,8 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   await go(`#/teams/${enc(RANDOM)}`);
   undo();
   check("without a sync that worked, not read", count(mock.take(), `POST ${api(RANDOM, "/read")}`) === 0);
-  check("an empty channel says so", (await page.ev(() => document.querySelector(".channels-note:not([hidden])")?.textContent)) === "No posts in this channel yet");
+  // Teams was not asked, so the channel is not known to be empty.
+  check("an empty channel the server could not check says why", (await page.ev(() => document.querySelector(".channels-note:not([hidden])")?.textContent)) === "Teams is not signed in yet");
 
   await go(`#/teams/${enc(GENERAL)}`);
   state.teams[0].channels[2].unread = true;
@@ -492,6 +493,41 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   check("a card that moves to the top leaves the others in place", (await firstPost()) === "post x20" && placed.join() === still.join(), [placed, still]);
   check("the header keeps its nodes over a refresh", await page.ev(() => window.kept.isConnected));
 
+  // The card at the edge itself gets the reply and moves up: the one after it is held.
+  const edgeId = placed[0].replace("post ", "");
+  const edgePost = many.find(({ root }) => root.id === edgeId);
+  await page.ev(() => {
+    const marked = document.querySelector(".channels-card[data-mark]");
+    delete marked.dataset.mark;
+    marked.nextElementSibling.dataset.mark = "yes";
+  });
+  const scrolled = () => page.ev(() => document.querySelector(".channels-scroll").scrollTop);
+  const [below, from] = [await place(false), await scrolled()];
+  mock.take();
+  Object.assign(edgePost, { replies: [reply("ry", 510, "Lea Brandt")], reply_count: 1, last_at: at(510) });
+  Object.assign(state.teams[0].channels[2], { unread: true, at: at(510) });
+  mock.tell({ type: "changed", chat: RANDOM });
+  await quiet();
+  const [then, to] = [await place(false), await scrolled()];
+  check("a reply to the card at the edge does not take the reader along", (await firstPost()) === `post ${edgeId}` && below.join() === then.join() && to > 300, [below, then, from, to]);
+
+  // It landed above the view, so it is read only once the reader goes there.
+  const READ_RANDOM = `POST ${api(RANDOM, "/read")}`;
+  check("a new post above the view is not marked read, a button says so", count(mock.take(), READ_RANDOM) === 0 && (await seen(".channels-new-posts")));
+  await click(".channels-new-posts");
+  await quiet();
+  check("the button goes up, where it is marked read", (await scrolled()) === 0 && count(mock.take(), READ_RANDOM) === 1 && !(await seen(".channels-new-posts")));
+
+  // Something above the view that grows late, as a picture without a size: the browser holds the view.
+  await place(true);
+  const beforeGrowth = await place(false);
+  await page.ev(async () => {
+    document.querySelector(".channels-card .channels-root").style.minHeight = "400px";
+    for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+  });
+  const afterGrowth = await place(false);
+  check("content that grows above the view does not move it", beforeGrowth.join() === afterGrowth.join(), [beforeGrowth, afterGrowth]);
+
   // An own reaction: its thread is read again, however far back. An emoji of the pack has its own route.
   const KEY = "tlcustom-https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-test-9/views/imgo#wave";
   many[0].root.reactions = [
@@ -569,11 +605,22 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   answer.release({ body: { synced: false } });
   await quiet();
   undo();
-  check("an empty channel says Loading until Teams was asked", loading === "Loading ..." && (await note()) === "No posts in this channel yet", [loading, await note()]);
+  check("an empty channel says Loading, then that Teams is not signed in", loading === "Loading ..." && (await note()) === "Teams is not signed in yet", [loading, await note()]);
   mock.take();
   mock.tell({ type: "changed", chat: null });
   await quiet();
-  check("a channel opened before the sign-in is synced once the list comes", count(mock.take(), `POST ${api(RANDOM, "/sync")}`) === 1);
+  check("a channel opened before the sign-in is synced once the list comes", count(mock.take(), `POST ${api(RANDOM, "/sync")}`) === 1 && (await note()) === "No posts in this channel yet", await note());
+
+  // A login that expires is a refused sync, not an answered one.
+  await go("#/teams");
+  undo = mock.route("POST", api(RANDOM, "/sync"), () => ({ status: 503, body: { error: "teams not signed in" } }));
+  await go(`#/teams/${enc(RANDOM)}`);
+  const expired = await note();
+  undo();
+  mock.take();
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  check("once an expired login is renewed the channel is synced", expired === "Teams is not signed in yet" && count(mock.take(), `POST ${api(RANDOM, "/sync")}`) === 1 && !(await seen(".channels-main .chat-notice")), expired);
 
   // Emoji of the pack are for chats: here `:name:` would stay text.
   await click(".channels-start");
@@ -598,6 +645,20 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   await quiet();
   undo();
   check("a subject typed during a send stays", (await valueOf(".channels-subject-input")) === "Next" && (await seen(".channels-box")));
+
+  // An unclear post takes its subject along, and brings it back with the text.
+  await typeIn(POST_BOX, "unclear");
+  undo = mock.route("POST", api(RANDOM, "/posts"), lost);
+  await click(".channels-box .composer-send");
+  await quiet();
+  undo();
+  const both = async () => [await valueOf(".channels-subject-input"), await valueOf(POST_BOX)].join("|");
+  const gone = await both();
+  await start();
+  await go(`#/teams/${enc(RANDOM)}`);
+  const warned = await seen(".channels-box .composer-problem");
+  await click(".channels-box .composer-problem .notice-action");
+  check("the subject of an unclear post goes and comes back with its text", gone === "|" && warned && (await both()) === "Next|unclear", [gone, warned, await both()]);
 
   // The phone.
   await page.size(390, 844, true);

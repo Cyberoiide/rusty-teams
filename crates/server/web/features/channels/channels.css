@@ -198,9 +198,33 @@
   flex-direction: column;
 }
 
-/* drawPosts keeps the place itself, also in Safari, which has no scroll anchoring. */
+/* Over the top of the posts, without a height of its own. */
+.channels-over {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  height: 0;
+}
+
+.channels-new-posts {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 32px;
+  padding: 0 14px 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 16px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .channels-scroll {
-  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;

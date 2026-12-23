@@ -8,7 +8,7 @@ import { face } from "../../avatar.js";
 import { createComposer } from "../../composer.js";
 import { el, icon, keyedChildren } from "../../dom.js";
 import { messageItems } from "../../message.js";
-import { app, guard, live, rail, views } from "../../registry.js";
+import { app, composerHooks, guard, live, rail, views } from "../../registry.js";
 import { listTime } from "../../time.js";
 import { menu, toast } from "../../ui.js";
 
@@ -17,6 +17,8 @@ const MAX_PAGE = 100;
 const CHANGE_MS = 300;
 // Older posts load once the end of the list is this close.
 const OLDER_THRESHOLD = 300;
+// This close to the top the newest post is in view.
+const TOP_SLACK = 40;
 const MAX_EMPTY_PAGES = 3;
 // The list and the posts may time one message a little apart.
 const LIST_SLACK_MS = 1000;
@@ -25,6 +27,8 @@ const MAX_SUBJECT = 250;
 const TEAM_AVATAR_SIZE = 20;
 const COLLAPSED_KEY = "rt.channels.collapsed-teams";
 const SUBJECTS_KEY = "rt.channels.subjects";
+const UNSURE_SUBJECTS_KEY = "rt.channels.unsure-subjects";
+const POST_KEY = "channels:post:";
 const LEVELS = [
   ["banner", "Banner and activity"],
   ["feed", "Activity only"],
@@ -296,6 +300,14 @@ function createView() {
   let changeTimer = null;
   let boxOpen = false;
   const subjects = new Map(loadKept(SUBJECTS_KEY));
+  // The subjects of posts on their way and of those without a clear answer, as `unsure` of
+  // composer.js has their text.
+  const unsureSubjects = new Map(loadKept(UNSURE_SUBJECTS_KEY));
+  // The posts as they were last drawn.
+  let shown = [];
+  let atTop = true;
+  // The newest activity that was in view, at the top of the list.
+  let seenTop = 0;
   const composers = new Map();
   // Where the messages of the thread are, for message.js and the features. Each card has its own.
   let threadCtx = null;
@@ -312,7 +324,19 @@ function createView() {
   syncNote.setAttribute("role", "status");
   syncNote.hidden = true;
   const postsScroll = el("div", "channels-scroll", el("div", "channels-feed", cardsBox, postsNote));
+  const newPosts = el("button", "channels-new-posts", icon("keyboard_arrow_up", 16), "New posts");
+  newPosts.type = "button";
+  newPosts.hidden = true;
+  newPosts.addEventListener("click", () => {
+    postsScroll.scrollTop = 0;
+  });
   postsScroll.addEventListener("scroll", () => {
+    // Only on the way in or out: a `/read` that fails is not tried again on each step.
+    if (nearTop() !== atTop) {
+      atTop = !atTop;
+      drawNewPosts();
+      markRead();
+    }
     if (postsScroll.scrollHeight - postsScroll.scrollTop - postsScroll.clientHeight < OLDER_THRESHOLD) loadOlder();
   });
 
@@ -346,7 +370,7 @@ function createView() {
   });
   const box = el("div", "channels-box", el("div", "channels-box-line", subject, cancel));
   const newPost = el("div", "channels-new", startPost, box);
-  const postsPane = el("div", "channels-pane", syncNote, postsScroll, newPost);
+  const postsPane = el("div", "channels-pane", syncNote, el("div", "channels-over", newPosts), postsScroll, newPost);
 
   const filesBox = el("div", "channels-files");
   const filesPane = el("div", "channels-pane", el("div", "channels-scroll", filesBox));
@@ -385,7 +409,7 @@ function createView() {
         sendLabel: name ? `Post to ${name}` : "Post",
         enterSends: false,
       });
-      composer.setChat(id, `channels:post:${id}`);
+      composer.setChat(id, POST_KEY + id);
       found = { name, composer };
       composers.set(id, found);
     }
@@ -414,16 +438,32 @@ function createView() {
     keep(SUBJECTS_KEY, subjects);
   }
 
+  function setUnsureSubject(id, text) {
+    if (text === null) unsureSubjects.delete(id);
+    else unsureSubjects.set(id, text);
+    keep(UNSURE_SUBJECTS_KEY, unsureSubjects);
+  }
+
+  // The composer put the text back in the box: its subject comes with it, unless there is a new one.
+  function subjectBack(id) {
+    if (!subjects.get(id)) setSubject(id, unsureSubjects.get(id) || "");
+    setUnsureSubject(id, null);
+    if (id === channelId) drawBox();
+  }
+
   async function sendPost(id, payload) {
+    // The subject leaves the box with the text: what is typed from now on is for the next post.
     const said = subjects.get(id) || "";
+    setUnsureSubject(id, said);
+    setSubject(id, "");
+    if (id === channelId) subject.value = "";
     try {
       await api("POST", channelPath(id, "/posts"), { ...payload, subject: said.trim() });
     } catch (error) {
       app.failed(error);
       throw error;
     }
-    // What was typed since is for the next post.
-    if ((subjects.get(id) || "") === said) setSubject(id, "");
+    setUnsureSubject(id, null);
     if (id !== channelId) return;
     boxOpen = hasDraft(id);
     drawBox();
@@ -445,7 +485,8 @@ function createView() {
     catchUp(id);
   }
 
-  const hasDraft = (id) => Boolean(subjects.get(id) || composerFor(id).input.value);
+  // Also a post that may have been sent: the box says so.
+  const hasDraft = (id) => Boolean(subjects.get(id) || composerFor(id).input.value) || unsureSubjects.has(id);
 
   function tabLink(id, label, href) {
     const node = el("a", id === tab ? "tab active" : "tab", label);
@@ -558,27 +599,46 @@ function createView() {
     };
   }
 
-  // Posts above the first one in view come and go without moving what is under the finger.
+  const nearTop = () => postsScroll.scrollTop < TOP_SLACK;
+
+  // Newer posts above the view: they wait behind a button, and are not marked read.
+  function drawNewPosts() {
+    // A hidden list has no scroll position.
+    if (tab !== "posts" || main.hidden) return;
+    const newest = posts[0] ? time(posts[0].last_at) : 0;
+    if (nearTop()) seenTop = newest;
+    newPosts.hidden = newest <= seenTop;
+  }
+
+  // Posts come and go above the view without moving what is under the finger: the first post in
+  // view that keeps its place in the order stays where it is.
   function drawPosts() {
+    const rectOf = (post) => drawn.get(post.root.id).node.getBoundingClientRect();
+    const next = new Map(posts.map((post) => [post.root.id, post]));
+    // The browser's own anchoring would correct it a second time, or follow the post that moved.
+    postsScroll.style.overflowAnchor = "none";
     const edge = postsScroll.getBoundingClientRect().top;
-    const topOf = (node) => node.getBoundingClientRect().top;
-    const first =
-      postsScroll.scrollTop > 0 && [...cardsBox.children].find((node) => node.getBoundingClientRect().bottom > edge);
-    const before = first ? topOf(first) : 0;
-    const ids = new Set(posts.map((post) => post.root.id));
-    for (const id of drawn.keys()) if (!ids.has(id)) drawn.delete(id);
+    const held =
+      postsScroll.scrollTop > 0 &&
+      shown.find((post) => next.get(post.root.id)?.last_at === post.last_at && rectOf(post).bottom > edge);
+    const before = held ? rectOf(held).top : 0;
+    for (const id of drawn.keys()) if (!next.has(id)) drawn.delete(id);
     for (const post of posts) {
       const id = post.root.id;
       if (!drawn.has(id)) drawn.set(id, createCard(channelId, id));
       drawn.get(id).draw(post);
     }
     cards.draw(posts.map(({ root: { id } }) => ({ id, shown: null, build: () => drawn.get(id).node })));
-    if (first && first.isConnected) {
-      const moved = topOf(first) - before;
+    if (held) {
+      const moved = rectOf(held).top - before;
       if (Math.abs(moved) >= 1) postsScroll.scrollTop += moved;
     }
+    postsScroll.style.overflowAnchor = "";
+    shown = posts;
+    drawNewPosts();
     let note = "";
-    if (posts.length === 0 && !answered) note = syncNote.hidden ? "Loading ..." : "";
+    if (posts.length === 0 && offline) note = "Teams is not signed in yet";
+    else if (posts.length === 0 && !answered) note = syncNote.hidden ? "Loading ..." : "";
     // Older pages may still have posts.
     else if (posts.length === 0 && !(more && oldest)) note = "No posts in this channel yet";
     postsNote.hidden = note === "";
@@ -690,7 +750,7 @@ function createView() {
   const onScreen = () => !main.hidden && document.visibilityState === "visible";
 
   async function markRead() {
-    if (covered === null || tab !== "posts" || channelId === null || !onScreen()) return;
+    if (covered === null || tab !== "posts" || channelId === null || !onScreen() || !nearTop()) return;
     const found = channelOf(channelId);
     if (!found || !wantsRead(found.channel)) return;
     // `/read` marks all of the channel read, so not while the list knows of something newer than
@@ -742,6 +802,8 @@ function createView() {
     } catch (error) {
       if (current === generation && mine === latestSync) {
         syncNote.hidden = false;
+        // The login of Teams expired: ask again once it is back.
+        offline = error.status === 503;
         drawPosts();
       }
       app.failed(error);
@@ -940,6 +1002,9 @@ function createView() {
     tabs = [];
     thread = null;
     threadGeneration += 1;
+    shown = [];
+    seenTop = 0;
+    newPosts.hidden = true;
     drawn.clear();
     cards.forget();
     cardsBox.replaceChildren();
@@ -964,6 +1029,7 @@ function createView() {
     if (tab === "files") loadFiles();
     if (tab === "thread" && (before[0] !== "thread" || before[1] !== root || thread === null)) openThread();
     if (tab === "posts") {
+      drawNewPosts();
       markRead();
       fillView();
     }
@@ -1000,6 +1066,7 @@ function createView() {
     // Not on the screen: nothing is marked read, nothing is fetched.
     close: () => guard(() => open([])),
     channelId: () => channelId,
+    subjectBack,
     changed: changedSoon,
     // New photos: the faces are drawn again.
     redraw: () => guard(() => channelId !== null && redraw()),
@@ -1037,6 +1104,19 @@ views.push({
     view = createView();
     refreshTeams();
     return view;
+  },
+});
+
+const postChannel = (key) => (key.startsWith(POST_KEY) ? key.slice(POST_KEY.length) : null);
+composerHooks.push({
+  id: "channels-subject",
+  done(composer, { outcome, key }) {
+    const id = postChannel(key);
+    if (id && outcome === "not sent") guard(() => view?.subjectBack(id));
+  },
+  restored(composer, { key }) {
+    const id = postChannel(key);
+    if (id) guard(() => view?.subjectBack(id));
   },
 });
 
