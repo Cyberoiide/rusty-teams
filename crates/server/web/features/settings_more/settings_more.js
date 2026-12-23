@@ -4,6 +4,7 @@
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
 import { accountMenu, app, guard, settings } from "../../registry.js";
+import { setEnterKey } from "./enter.js";
 import * as regional from "./regional.js";
 import { openShortcuts } from "./shortcuts.js";
 
@@ -155,6 +156,7 @@ function chats() {
         controls.forEach((control) => (control.disabled = true));
         try {
           shown = await api("PUT", "/api/settings/chats", body);
+          setEnterKey(shown.enter_key);
         } catch (error) {
           app.failed(error);
           problem.textContent = notSaved(error);
@@ -169,6 +171,7 @@ function chats() {
       toggle(shown.read_receipts, (value) => change({ read_receipts: value })),
     ];
     box.replaceChildren(
+      shown.stale ? hint("Teams could not be reached: last known settings.") : "",
       row("Message density", "Compact your chats and see more messages", controls[0]),
       row("When writing a message, press Enter to", "This setting doesn't apply when message formatting is active.", controls[1]),
       row(
@@ -182,6 +185,7 @@ function chats() {
   api("GET", "/api/settings/chats").then(
     (answer) => {
       shown = answer;
+      setEnterKey(answer.enter_key);
       guard(draw);
     },
     (error) => {

@@ -59,5 +59,5 @@ const own = [
 ];
 
 for (const shortcut of own) {
-  shortcuts.push({ ...shortcut, visible: () => !typing(), run: () => guard(shortcut.run) });
+  shortcuts.push({ ...shortcut, run: () => void (typing() || guard(shortcut.run)) });
 }

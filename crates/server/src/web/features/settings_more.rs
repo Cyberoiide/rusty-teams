@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
 use chatsvc::Tenant;
-use mcp::Access;
+use mcp::{Access, AgentPolicy};
 use serde_json::{Value, json};
 use teams_core::{
     BoxFuture, ChatAccountSettings, ChatSettingChange, ChatSettingsDocument, EnterKeyBehavior,
@@ -68,12 +68,12 @@ fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
     Some(state.engine.get()?.clone())
 }
 
-/// `--read-only` of the server, told once at start by `main.rs`.
+/// The policy `main.rs` gives the agent hub, told once at start.
 #[derive(Default)]
-struct ReadOnly(OnceLock<bool>);
+struct Policy(OnceLock<AgentPolicy>);
 
-pub fn set_read_only(state: &WebState, read_only: bool) {
-    let _ = state.ext::<ReadOnly>().0.set(read_only);
+pub fn set_agent_policy(state: &WebState, policy: AgentPolicy) {
+    let _ = state.ext::<Policy>().0.set(policy);
 }
 
 fn settings_json(settings: &ChatAccountSettings) -> Value {
@@ -111,14 +111,20 @@ fn change_of(body: &Value) -> Option<ChatSettingChange> {
     }
 }
 
-/// What Teams has now, else what was read last; reading never writes to the account.
+/// What Teams has now, else what was read last with `"stale": true`; reading never writes to
+/// the account.
 async fn chat_settings(State(state): State<Arc<WebState>>) -> Response {
     let fresh = match teams(&state) {
         Some(teams) => teams.refresh_chat_settings().await.ok(),
         None => None,
     };
+    let stale = fresh.is_none();
     let document = fresh.unwrap_or_else(|| stored_chat_settings(&state.store));
-    json(settings_json(&document.settings()))
+    let mut answer = settings_json(&document.settings());
+    if stale {
+        answer["stale"] = json!(true);
+    }
+    json(answer)
 }
 
 async fn save_chat_setting(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
@@ -195,14 +201,14 @@ async fn orgs(State(state): State<Arc<WebState>>) -> Response {
 
 /// Whether agents reach this server and what they may do. No token, nor any part of one.
 async fn agent_status(State(state): State<Arc<WebState>>) -> Response {
-    let Some(read_only) = state.ext::<ReadOnly>().0.get().copied() else {
+    let policy = state.ext::<Policy>();
+    let Some(policy) = policy.0.get() else {
         return json(json!({"mcp": null}));
     };
-    let policy = crate::server_policy(read_only);
     json(json!({
         "mcp": policy.enabled,
         "path": MCP_PATH,
-        "read_only": read_only,
+        "read_only": !policy.write,
         "chats": policy.chats == Access::All,
         "channels": policy.channels == Access::All,
         "write": policy.write,
@@ -258,7 +264,7 @@ mod tests {
         let settings = get_json(addr, "/api/settings/chats", &cookie).await;
         assert_eq!(
             settings,
-            json!({"read_receipts": false, "message_density": "compact", "enter_key": "send"})
+            json!({"read_receipts": false, "message_density": "compact", "enter_key": "send", "stale": true})
         );
     }
 
@@ -280,6 +286,7 @@ mod tests {
         assert!(stored_chat_settings(&store).settings().read_receipts);
         let settings = get_json(addr, path, &cookie).await;
         assert_eq!(settings["read_receipts"], true);
+        assert_eq!(settings["stale"], true, "the fake Teams could not be read");
     }
 
     #[tokio::test]
@@ -314,8 +321,8 @@ mod tests {
             get_json(addr, "/api/agent-status", &cookie).await,
             json!({"mcp": null})
         );
-        set_read_only(&state, true);
-        set_read_only(&state, false);
+        set_agent_policy(&state, crate::server_policy(true));
+        set_agent_policy(&state, crate::server_policy(false));
         let status = get_json(addr, "/api/agent-status", &cookie).await;
         assert_eq!(status["mcp"], true);
         assert_eq!(status["read_only"], true);

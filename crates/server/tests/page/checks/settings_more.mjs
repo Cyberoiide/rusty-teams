@@ -178,6 +178,71 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   await quiet();
   check("Alt+Up the one before", (await ev(() => location.hash)) === "#/chat/c1");
 
+  // The slash command opens the same list, typing or not.
+  await ev(() => {
+    const input = document.querySelector(".composer-input");
+    input.focus();
+    input.value = "/shortcuts";
+    input.dispatchEvent(new Event("input"));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  await quiet();
+  const slashed = await ev(() => [...document.querySelectorAll("dialog[open] .settings-more-shortcut-label")].map((node) => node.textContent));
+  check("/shortcuts lists every shortcut", slashed.length >= 7 && slashed.includes("Search") && slashed.includes("Next chat"), slashed);
+  await ev(() => document.querySelectorAll("dialog[open]").forEach((node) => node.close()));
+
+  // The account's Enter key in the chat box: real key presses, which make new lines.
+  const sends = () => mock.take().filter(({ line }) => line === "POST /api/chats/c1/messages").length;
+  const press = async (modifiers = 0) => {
+    const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers };
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", ...enter, ...(modifiers ? {} : { text: "\r" }) });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+    await quiet();
+  };
+  const typeInBox = async (text) => {
+    await ev((value) => {
+      const input = document.querySelector(".composer-input");
+      input.focus();
+      input.value = value;
+      input.dispatchEvent(new Event("input"));
+    }, text);
+    // The first key has the account read.
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Shift", code: "ShiftLeft", modifiers: 8 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft" });
+    await quiet();
+  };
+  await typeInBox("hello");
+  mock.take();
+  await press();
+  check("by default Enter sends", sends() === 1);
+  mock.route("GET", "/api/settings/chats", () => ({
+    body: { read_receipts: true, message_density: "comfy", enter_key: "new_line", stale: true },
+  }));
+  await start();
+  await openChat("c1");
+  await typeInBox("first line");
+  mock.take();
+  await press();
+  const box = await ev(() => document.querySelector(".composer-input").value);
+  check("with Start a new line, Enter adds a line and sends nothing", sends() === 0 && box === "first line\n", box);
+  await press(2);
+  check("and Ctrl+Enter sends", sends() === 1);
+
+  await go("#/settings");
+  const stale = await ev(() => document.querySelector(".settings-section:nth-child(2)").textContent);
+  check("settings never read from Teams say so", stale.includes("Teams could not be reached: last known settings."), stale);
+
+  // The first day of the week reaches the calendar's month.
+  mock.route("GET", "/api/calendar", () => ({ body: { events: [] } }));
+  await choose("First day of week", "0");
+  await go("#/calendar");
+  await ev(() => document.querySelector(".calendar-button[aria-haspopup]").click());
+  await ev(() => [...document.querySelectorAll(".menu-item")].find((item) => item.textContent === "Month").click());
+  await quiet();
+  const names = await ev(() => [...document.querySelectorAll(".calendar-month-name")].map((node) => node.textContent));
+  check("a month starting on Sunday", names.join() === "Sun,Mon,Tue,Wed,Thu,Fri,Sat", names);
+  await choose("First day of week", "");
+
   // A phone.
   await page.size(390, 844, true);
   await page.send("Emulation.setTouchEmulationEnabled", { enabled: true });
