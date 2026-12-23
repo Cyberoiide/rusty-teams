@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use store::{ChatRecord, MemberRecord};
 use teams_core::FolderChange;
 
-use super::{listed, one_on_one_with, teams};
+use super::{Calls, listed, one_on_one_with, teams};
 use crate::web::api::{
     changed, error, failed, json, not_found, refused, sent_answer, write_failed,
 };
@@ -102,12 +102,31 @@ pub(super) async fn create(State(state): State<Arc<WebState>>, body: Bytes) -> R
     };
     let work = async move {
         let made = match (&people[..], &name) {
-            ([person], None) => teams.create_one_on_one(person).await,
+            ([person], None) => {
+                let made = teams.create_one_on_one(person).await;
+                if let Ok(chat) = &made {
+                    show_again(&*teams, chat).await;
+                }
+                made
+            }
             _ => teams.create_group(&people, name.as_deref()).await,
         };
         Sent::from(made)
     };
     sent_answer(send_once(&state, "", id, work).await)
+}
+
+/// The one-on-one chat with this person may be one that was hidden: the next read of the list would
+/// drop it again. The chat is there whatever comes of this.
+async fn show_again(teams: &dyn Calls, chat: &str) {
+    let shown = match teams.is_hidden(chat).await {
+        Ok(true) => teams.unhide_chat(chat).await,
+        Ok(false) => Ok(()),
+        Err(problem) => Err(problem),
+    };
+    if let Err(problem) = shown {
+        log::warn!("web unhide failed: {}", crate::loggable(&problem));
+    }
 }
 
 #[derive(Deserialize)]
@@ -616,6 +635,10 @@ mod tests {
             "{calls:?}"
         );
         assert!(store.chat("19:group@thread.v2").unwrap().is_some());
+        assert!(
+            !calls.iter().any(|call| call.starts_with("hidden at")),
+            "{calls:?}"
+        );
         // The same send id again makes nothing new.
         write(
             addr,
@@ -631,6 +654,24 @@ mod tests {
             .filter(|call| call.starts_with("one_on_one"))
             .count();
         assert_eq!(made, 1);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_one_on_one_is_shown_again() {
+        let fake = Arc::new(crate::web::fake::Fake::default());
+        fake.hidden_states
+            .lock()
+            .unwrap()
+            .push(("19:new@thread.v2".to_owned(), true));
+        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
+        let body = r#"{"people":["user-ada"],"id":"a"}"#;
+        let made = write(addr, "POST", "/api/chats", &cookie, body).await;
+        assert_eq!(made.1, r#"{"id":"19:new@thread.v2"}"#);
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&"hidden at 19:new@thread.v2 none".to_owned()),
+            "{calls:?}"
+        );
     }
 
     #[tokio::test]

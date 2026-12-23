@@ -55,3 +55,5 @@ live.push({ id: "presence", type: "presence", handle: ({ data }) => take(data) }
 // The page is (signed in) again, or was away: what it knows may be old.
 live.push({ id: "presence-status", type: "status", handle: refreshPresence });
 live.push({ id: "presence-resync", type: "resync", handle: refreshPresence });
+// A change after the first read and before live updates started was told to nobody.
+live.push({ id: "presence-connected", type: "connected", handle: refreshPresence });

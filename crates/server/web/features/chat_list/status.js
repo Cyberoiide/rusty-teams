@@ -115,7 +115,7 @@ async function noteDialog() {
   const shown = el("input");
   shown.type = "checkbox";
   shown.checked = Boolean(old?.show_when_messaged);
-  const save = (note) => api("PUT", "/api/status/own", { note }).then(refreshOwn);
+  const save = (note) => api("PUT", "/api/status/own", { note }).then(() => void refreshOwn());
   const until = () => {
     if (after.value === "never") return {};
     return { expires_at: after.value === "keep" ? old.expires_at : expiry(after.value).toISOString() };

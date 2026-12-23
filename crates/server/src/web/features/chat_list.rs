@@ -23,7 +23,9 @@ use chatsvc::{
 };
 use serde_json::{Map, Value, json};
 use store::{ChatRecord, FolderRecord, MemberRecord, MessageImportance, Store};
-use teams_core::{BoxFuture, ChatSection, CoreEvent, FolderChange, Presence, Result, SavedMessage};
+use teams_core::{
+    BoxFuture, ChatSection, CoreEvent, FolderChange, Presence, Remote as _, Result, SavedMessage,
+};
 use tokio::time::Instant;
 
 use super::for_engines;
@@ -163,6 +165,8 @@ pub trait Calls: Send + Sync {
     fn set_chat_muted<'a>(&'a self, chat: &'a str, muted: bool) -> BoxFuture<'a, Result<()>>;
     fn hide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
     fn unhide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// Whether Teams keeps the chat out of the list.
+    fn is_hidden<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<bool>>;
     fn rename_chat<'a>(&'a self, chat: &'a str, topic: &'a str) -> BoxFuture<'a, Result<()>>;
     fn leave_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>>;
     fn add_chat_members<'a>(
@@ -217,6 +221,17 @@ for_engines!(impl Calls {
     }
     fn unhide_chat<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.unhide_chat(chat))
+    }
+    fn is_hidden<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let states = self.remote().chat_states().await?;
+            Ok(states.iter().any(|state| {
+                state.id == chat
+                    && (state.hidden == Some(true)
+                        || state.hidden_at_ms.is_some()
+                        || state.history_cleared_ms.is_some())
+            }))
+        })
     }
     fn rename_chat<'a>(&'a self, chat: &'a str, topic: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.rename_chat(chat, topic))
@@ -381,23 +396,28 @@ impl Due {
 }
 
 /// Teams forgets a presence subscription that is not renewed, and pushes get lost: renews it, and
-/// while a page is open reads everyone's presence again.
+/// while a page is open reads everyone's presence again and tells the page all of it.
 async fn keep_presence(state: Arc<WebState>, teams: Arc<dyn Calls>) {
     let mut renew = Due::new(PRESENCE_RENEW);
     let mut read = Due::new(PRESENCE_READ);
+    let mut tell = Due::new(PRESENCE_READ);
     loop {
         tokio::time::sleep(PRESENCE_TICK).await;
         if renew.now() {
             renew.done("renewed", teams.resubscribe_presence().await);
         }
         // Each open page listens to the changes.
-        if read.now() && state.changes.receiver_count() > 0 {
+        if state.changes.receiver_count() == 0 {
+            continue;
+        }
+        if read.now() {
             let result = teams.refresh_presence(&people(&state.store)).await;
-            if result.is_ok() {
-                // All of them: a page may have missed a change.
-                tell_dots(&state, true);
-            }
             read.done("read again", result);
+        }
+        // Whatever the read said: a page may have missed a change.
+        if tell.now() {
+            tell_dots(&state, true);
+            tell.done("told", Ok(()));
         }
     }
 }
@@ -411,9 +431,10 @@ fn tell_dots(state: &WebState, all: bool) {
     let Some(teams) = teams(state) else {
         return;
     };
-    let mut dots = status::dots(state, &*teams);
     let told = state.ext::<Told>();
+    // Before the dots are read, or an older reading could be told last.
     let mut told = lock(&told.0);
+    let mut dots = status::dots(state, &*teams);
     if !all {
         dots.retain(|user, dot| told.get(user) != Some(dot));
     }

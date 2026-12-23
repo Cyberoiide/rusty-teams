@@ -9,6 +9,8 @@ import { enc, postOnce, textInput } from "./shared.js";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const MAX_QUERY = 100;
+// `partial`: the server did not wait longer, but keeps what the directory answers.
+export const SLOW = "The directory is slow. Type again to search it.";
 const CHIP_FACE = 20;
 const ROW_FACE = 32;
 
@@ -95,10 +97,11 @@ export function peopleField(changed, skip = new Set()) {
     timer = setTimeout(async () => {
       note.textContent = "Searching ...";
       try {
-        const { people } = await api("GET", `/api/people?q=${enc(typed)}`);
+        const { people, partial } = await api("GET", `/api/people?q=${enc(typed)}`);
         if (mine !== asked) return;
         drawResults(people);
-        note.textContent = results.childElementCount === 0 ? `No people found for "${typed}"` : "";
+        if (partial) note.textContent = SLOW;
+        else note.textContent = results.childElementCount === 0 ? `No people found for "${typed}"` : "";
       } catch (error) {
         if (mine !== asked) return;
         note.textContent = "Search failed";
@@ -128,7 +131,7 @@ export function newChat(people = []) {
   const name = textInput("Group name (optional)");
   let buttons = [];
   const field = peopleField(update);
-  const sender = postOnce("The chat may have been created. Check the list before you try again.");
+  const sender = postOnce("The chat may have been created. If it is not there, close this and start again.");
 
   function update() {
     const count = field.picked().length;

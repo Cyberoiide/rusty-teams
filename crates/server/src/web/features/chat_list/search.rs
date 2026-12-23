@@ -91,8 +91,8 @@ pub(super) async fn search(State(state): State<Arc<WebState>>, uri: Uri) -> Resp
             }))
         })
         .collect();
-    let people = people(&state, &text, SEARCH_PEOPLE, SEARCH_WAIT).await;
-    json(json!({"chats": chats, "people": people, "messages": messages}))
+    let (people, partial) = people(&state, &text, SEARCH_PEOPLE, SEARCH_WAIT).await;
+    json(json!({"chats": chats, "people": people, "partial": partial, "messages": messages}))
 }
 
 /// `GET /api/people?q=`
@@ -100,7 +100,8 @@ pub(super) async fn people_route(State(state): State<Arc<WebState>>, uri: Uri) -
     let Some(text) = text_of(&uri, MAX_PEOPLE_CHARS) else {
         return error(StatusCode::BAD_REQUEST, "q");
     };
-    json(json!({"people": people(&state, &text, PEOPLE, PEOPLE_WAIT).await}))
+    let (people, partial) = people(&state, &text, PEOPLE, PEOPLE_WAIT).await;
+    json(json!({"people": people, "partial": partial}))
 }
 
 fn person(id: &str, name: &str, mail: Option<&str>, title: Option<&str>) -> Value {
@@ -109,12 +110,14 @@ fn person(id: &str, name: &str, mail: Option<&str>, title: Option<&str>) -> Valu
 
 /// The members of stored chats whose name holds `text`, then the directory's, at most `max`, each
 /// once, never me. The directory gives the store's people their mail and title, which tell two of
-/// one name apart. One that fails, or takes longer than `wait`, leaves the store's as they are.
-async fn people(state: &WebState, text: &str, max: usize, wait: Duration) -> Vec<Value> {
+/// one name apart. One that fails, or takes longer than `wait`, leaves the store's as they are; true
+/// says that it is still looking.
+async fn people(state: &WebState, text: &str, max: usize, wait: Duration) -> (Vec<Value>, bool) {
     let needle = text.to_lowercase();
     let me = state.store.meta("me_user_id").ok().flatten();
     let mut seen: HashSet<String> = me.into_iter().collect();
     let mut found = Vec::new();
+    let mut partial = false;
     let chats = state.store.sidebar().map(|sidebar| sidebar.chats);
     for member in chats.iter().flatten().flat_map(|chat| &chat.members) {
         let Some(id) = member.user_id.as_deref() else {
@@ -152,11 +155,11 @@ async fn people(state: &WebState, text: &str, max: usize, wait: Duration) -> Vec
                 log::debug!("directory search failed: {}", crate::loggable(&problem));
             }
             Ok(Err(_)) => log::debug!("directory search ended"),
-            Err(_) => log::debug!("directory search is slow"),
+            Err(_) => partial = true,
         }
     }
     found.truncate(max);
-    found
+    (found, partial)
 }
 
 #[cfg(test)]
@@ -165,8 +168,8 @@ mod tests {
     use teams_core::SyncConfig;
 
     use super::*;
-    use crate::web::fake::Fake;
-    use crate::web::testing::{get, get_json, start_demo, start_live};
+    use crate::web::fake::{Fake, chat_engine};
+    use crate::web::testing::{get, get_json, start_demo, start_live, state_on};
 
     #[test]
     fn snippets_split_into_plain_parts() {
@@ -252,6 +255,32 @@ mod tests {
                 {"id": "user-adam", "name": "Adam Example", "mail": "adam@example.com", "title": "Engineer"},
             ])
         );
+        assert_eq!(found["partial"], false);
         assert!(fake.calls().contains(&"search ada".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_slow_directory_is_told_and_answers_the_next_time() {
+        let fake = Arc::new(Fake::default());
+        let engine = chat_engine(&fake, SyncConfig::default()).await;
+        let state = state_on(engine.store().clone());
+        assert!(state.engine.set(Arc::new(engine)).is_ok());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.directory_gate.lock().unwrap() = Some(gate.clone());
+        let wait = Duration::from_millis(20);
+        let (_, partial) = people(&state, "example", PEOPLE, wait).await;
+        assert!(partial);
+        gate.notify_one();
+        tokio::time::sleep(wait).await;
+        let (_, partial) = people(&state, "example", PEOPLE, PEOPLE_WAIT).await;
+        assert!(!partial);
+        // The first search went on, and its answer was kept.
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| *call == "search example")
+                .count(),
+            1
+        );
     }
 }

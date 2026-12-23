@@ -7,7 +7,7 @@ import { chatHref, el, icon } from "../../dom.js";
 import { app } from "../../registry.js";
 import { listTime } from "../../time.js";
 import { dialog } from "../../ui.js";
-import { newChat, personLine } from "./people.js";
+import { newChat, personLine, SLOW } from "./people.js";
 import { enc, isGroup } from "./shared.js";
 
 const SEARCH_DEBOUNCE_MS = 250;
@@ -131,7 +131,9 @@ export function openSearch() {
     timer = setTimeout(async () => {
       try {
         const found = await api("GET", `/api/search?q=${enc(typed)}`);
-        if (mine === asked) draw(found);
+        if (mine !== asked) return;
+        draw(found);
+        if (found.partial) note.textContent = SLOW;
       } catch (error) {
         app.failed(error);
         if (mine === asked) note.textContent = "Search failed";

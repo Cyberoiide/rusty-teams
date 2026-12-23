@@ -130,6 +130,8 @@ pub(crate) struct Fake {
     pub(crate) post_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) folder_requests: Mutex<usize>,
     pub(crate) directory_users: Mutex<Vec<User>>,
+    /// A directory search waits here before it answers.
+    pub(crate) directory_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) horizons: Mutex<Vec<chatsvc::MemberHorizon>>,
     pub(crate) horizon_calls: Mutex<usize>,
     pub(crate) thread_activities: Mutex<Vec<chatsvc::ThreadActivity>>,
@@ -1339,6 +1341,10 @@ impl Remote for Handle {
 
     async fn search_people(&self, query: &str) -> Result<Vec<User>> {
         self.record(format!("search {query}"));
+        let gate = self.directory_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let configured = self.directory_users.lock().unwrap().clone();
         if !configured.is_empty() {
             return Ok(configured);

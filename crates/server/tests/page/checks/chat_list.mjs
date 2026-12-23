@@ -92,8 +92,8 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
     },
   }));
   const item = { chat_id: "c1", message_id: "m3", author: "Ann Other", author_id: "u1", place: "Ann Other", at: mock.chats.c1.messages[3].at, preview: "keep this" };
-  mock.route("GET", "/api/saved", () => ({ body: { saved: [item] } }));
-  mock.route("GET", "/api/mentions", () => ({ body: { mentions: [] } }));
+  mock.route("GET", "/api/saved", () => ({ body: { saved: [item], left_out: 3 } }));
+  mock.route("GET", "/api/mentions", () => ({ body: { mentions: [], left_out: 0 } }));
 
   // In the page: the dialog on top, rows, menus.
   const ev = (code, ...values) => page.ev(code, ...values);
@@ -145,6 +145,7 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
 
   await start();
   let calls = mock.take();
+  check("presence is read again once live updates started", count(calls, "GET /api/presence") === 2);
   check("older chats load when the end of the list is in view", count(calls, "GET /api/chats/older") === 1, calls.map((call) => call.line));
   check("and their line goes once there are no more", await ev(() => document.querySelector(".chat-list-older") === null));
   check("a one-on-one row has a presence dot", (await glyph("c1")) === "busy" && (await dotShown("c1")));
@@ -324,6 +325,12 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   // While the request runs, another pick does not give the button back.
   const slow = hold();
   const back = mock.route("POST", "/api/chats", () => slow.held);
+  const slowDirectory = mock.route("GET", "/api/people", () => ({ body: { people: [], partial: true } }));
+  await ev(() => document.querySelector('.chat-list-header-button[aria-label="New chat"]').click());
+  await type(".chat-list-to-input", "pat");
+  check("a slow directory is not \"No people found\"", (await top(".chat-list-note")) === "The directory is slow. Type again to search it.");
+  slowDirectory();
+  await closeAll();
   await openNewChat("pat");
   await ev(() => [...document.querySelectorAll("dialog[open] button")].find((node) => node.textContent === "Start chat").click());
   await quiet(1);
@@ -337,14 +344,60 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   back();
   await closeAll();
 
-  // Pressed again after each answer: only a "no" of the server itself makes it a new request.
-  for (const [what, answer, same] of [
+  // Closed before the answer: the warning still shows, above the participants too.
+  const warned = async (path, open, button, words) => {
+    const answer = hold();
+    const undo = mock.route("POST", path, () => answer.held);
+    await open();
+    mock.take();
+    const click = () => ev((label) => [...document.querySelectorAll("dialog[open] button")].findLast((node) => node.textContent === label).click(), button);
+    await click();
+    await quiet(1);
+    if (button === "Create") {
+      await type(".chat-list-input", "Work again", 1);
+      await click();
+    }
+    await ev(() => [...document.querySelectorAll("dialog[open]")].at(-1).close());
+    answer.release({ status: 504, body: { error: "maybe sent" } });
+    await quiet();
+    const toast = await ev(() => document.querySelector(".toast:popover-open")?.textContent);
+    const posts = mock.take().filter((call) => call.line.startsWith("POST ")).length;
+    check(`closed while it runs, "${button}" still warns, and ran once`, toast?.startsWith(words) && posts === 1, [toast, posts]);
+    undo();
+    await closeAll();
+  };
+  await warned("/api/chats", () => openNewChat("pat"), "Start chat", "The chat may have been created.");
+  await warned(
+    "/api/chats/g1/members",
+    async () => {
+      await menuOf("g1");
+      await pick("View and add participants");
+      await press("Add people");
+      await pickPerson("pat");
+    },
+    "Add",
+    "They may have been added.",
+  );
+  await warned(
+    "/api/folders",
+    async () => {
+      await menuOf("c2");
+      await pick("Move to section");
+      await pick("New section");
+      await type(".chat-list-input", "Work");
+    },
+    "Create",
+    "The section may have been created.",
+  );
+
+  // Pressed again after each answer: only an answer the server keeps for the id makes it a new one.
+  for (const [what, answer, same, unsure = same] of [
     ["maybe sent", { status: 504, body: { error: "maybe sent" } }, true],
     ["a proxy's JSON error", { status: 502, body: { error: "bad gateway" } }, true],
     ["a proxy's 403", { status: 403, body: { error: "forbidden" } }, true],
     ["a broken connection", { drop: true }, true],
     ["not sent", { status: 502, body: { error: "not sent" } }, false],
-    ["a refused name", { status: 400, body: { error: "topic" } }, false],
+    ["a refused name", { status: 400, body: { error: "topic" } }, true, false],
   ]) {
     const takeBack = mock.route("POST", "/api/chats", () => answer);
     await openNewChat("pat");
@@ -353,7 +406,7 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
     const said = (await ev(() => document.querySelector("dialog[open]").textContent)).includes("may have been created");
     await press("Start chat");
     const ids = new Set(sent("POST /api/chats").map((call) => call.body.id));
-    check(`after ${what} the next press is ${same ? "the same request" : "a new one"}`, said === same && ids.size === (same ? 1 : 2), [said, ids.size]);
+    check(`after ${what} the next press is ${same ? "the same request" : "a new one"}`, said === unsure && ids.size === (same ? 1 : 2), [said, ids.size]);
     takeBack();
     await closeAll();
   }
@@ -414,6 +467,7 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   check("Mentions says when there are none", mentions[0]?.startsWith("No mentions yet."), mentions);
   check("Drafts lists the drafts of listed chats", draftsShown.length === 1 && draftsShown[0].includes("half a thought"), draftsShown);
   check("Saved lists the saved messages", saved.length === 1 && saved[0].includes("keep this"), saved);
+  check("and says how many it left out", (await top(".chat-list-left-out")) === "3 more in channels or older chats");
   check("quick views mark nothing read", !calls.some((call) => call.line.endsWith("/read")), calls.map((call) => call.line));
   await ev(() => document.querySelector("dialog[open] .chat-list-quick-item").click());
   await quiet();
@@ -455,6 +509,13 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   check("emptying the text is not clearing it", empty === "false,true", empty);
   await account();
   await pick("Set status message");
+  const unread = ownIs({ status: 502, body: { error: "teams" } });
+  await press("Done");
+  check("a saved message closes the editor, although it could not be read back", (await dialogs()) === 0);
+  unread();
+  await account();
+  await pick("Set status message");
+  mock.take();
   await press("Clear message");
   check("Clear message clears it", sent("PUT /api/status/own")[0]?.body?.note === null);
   ownIs({ status: 502, body: { error: "teams" } });

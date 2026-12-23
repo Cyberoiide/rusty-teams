@@ -45,13 +45,13 @@ function nameDialog({ title, action, placeholder, value = "", note = null, save 
 
 // Only makes the section, as the desktop app does: the chat stays where it is.
 function newSection() {
-  const sender = postOnce("The section may have been created. Check the list before you try again.");
+  const sender = postOnce("The section may have been created. If it is not there, close this and start again.");
   nameDialog({
     title: "New section",
     action: "Create",
     placeholder: "Section name",
     note: sender.note,
-    save: async (name) => (await sender.post("/api/folders", { name })) !== null,
+    save: async (name) => !sender.busy && (await sender.post("/api/folders", { name })) !== null,
   });
 }
 

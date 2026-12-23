@@ -50,7 +50,8 @@ function notDone({ name, status, code }) {
 
 // For a dialog whose button must not do its work twice. `post` gives the answer, throws when nothing
 // was done, and gives `null` when it may have worked: `note`, for the body of the dialog, then says
-// `unsure`. Pressed again for the same, it sends the same id, and the server does it once.
+// `unsure`, or a toast when that dialog is closed by then. Pressed again for the same, it sends the
+// same id, and the server does it once.
 export function postOnce(unsure) {
   const note = el("p", "dialog-problem");
   note.setAttribute("role", "alert");
@@ -68,14 +69,14 @@ export function postOnce(unsure) {
       try {
         return await api("POST", path, { ...body, id });
       } catch (error) {
-        if (notDone(error)) {
-          // The server keeps its answer to this id.
-          last = null;
-          throw error;
-        }
+        // The server keeps this answer to the id. After any other the id stays: a try before may have
+        // worked.
+        if (NOT_DONE.has(error.code)) last = null;
+        if (notDone(error)) throw error;
         app.failed(error);
         app.refreshList();
         note.textContent = unsure;
+        if (!note.closest("dialog[open]")) toast(unsure);
         return null;
       } finally {
         sender.busy = false;

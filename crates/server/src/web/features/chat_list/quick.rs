@@ -82,11 +82,18 @@ fn row(store: &Store, row: Row) -> Option<Value> {
     }))
 }
 
+/// The answer of a quick view: its rows, and how many it has none for.
+fn listed(view: &str, rows: Vec<Option<Value>>) -> Response {
+    let all = rows.len();
+    let rows: Vec<Value> = rows.into_iter().flatten().collect();
+    json(json!({"left_out": all - rows.len(), view: rows}))
+}
+
 /// The rows of stored demo messages.
-fn demo_rows(store: &Store, messages: &[(&str, usize)]) -> Vec<Value> {
+fn demo_rows(store: &Store, messages: &[(&str, usize)]) -> Vec<Option<Value>> {
     messages
         .iter()
-        .filter_map(|(chat, number)| {
+        .map(|(chat, number)| {
             let id = format!("{chat}-{number}");
             let message = store
                 .messages_by_id(chat, std::slice::from_ref(&id))
@@ -125,25 +132,22 @@ fn saved_row(store: &Store, saved: &SavedMessage) -> Option<Value> {
 /// `GET /api/saved`
 pub(super) async fn saved(State(state): State<Arc<WebState>>) -> Response {
     if state.demo {
-        return json(json!({"saved": demo_rows(&state.store, &DEMO_SAVED)}));
+        return listed("saved", demo_rows(&state.store, &DEMO_SAVED));
     }
     let Some(teams) = teams(&state) else {
         return refused(Failure::NotSignedIn);
     };
     match teams.list_saved().await {
         Ok(saved) => {
-            let rows: Vec<Value> = saved
-                .iter()
-                .filter_map(|saved| saved_row(&state.store, saved))
-                .collect();
-            json(json!({ "saved": rows }))
+            let rows = saved.iter().map(|saved| saved_row(&state.store, saved));
+            listed("saved", rows.collect())
         }
         Err(problem) => write_failed("saved", &problem),
     }
 }
 
 /// The mentions of the stored activity feed, newest first.
-fn stored_mentions(store: &Store) -> Vec<Value> {
+fn stored_mentions(store: &Store) -> Vec<Option<Value>> {
     let Some(feed) = teams_core::stored_activity_feed(store) else {
         return Vec::new();
     };
@@ -156,18 +160,16 @@ fn stored_mentions(store: &Store) -> Vec<Value> {
     mentions
         .into_iter()
         .filter_map(|item| {
-            row(
-                store,
-                Row {
-                    chat_id: &item.source_thread_id,
-                    message_id: item.source_message_id.as_deref()?,
-                    author: Some(item.source_user_name.as_str()).filter(|name| !name.is_empty()),
-                    author_id: item.source_user_id.as_deref(),
-                    at: DateTime::from_timestamp_millis(item.timestamp_ms)?,
-                    preview: &item.preview,
-                },
-            )
+            Some(Row {
+                chat_id: &item.source_thread_id,
+                message_id: item.source_message_id.as_deref()?,
+                author: Some(item.source_user_name.as_str()).filter(|name| !name.is_empty()),
+                author_id: item.source_user_id.as_deref(),
+                at: DateTime::from_timestamp_millis(item.timestamp_ms)?,
+                preview: &item.preview,
+            })
         })
+        .map(|item| row(store, item))
         .collect()
 }
 
@@ -178,7 +180,7 @@ pub(super) async fn mentions(State(state): State<Arc<WebState>>) -> Response {
     } else {
         stored_mentions(&state.store)
     };
-    json(json!({ "mentions": mentions }))
+    listed("mentions", mentions)
 }
 
 #[cfg(test)]
@@ -208,8 +210,10 @@ mod tests {
             .unwrap();
         assert_eq!(meeting["title"], "Weekly planning");
         let saved = get_json(addr, "/api/saved", &cookie).await;
+        let left_out = saved["left_out"].clone();
         let saved = saved["saved"].as_array().unwrap();
         assert_eq!(saved.len(), 2);
+        assert_eq!(left_out, 0);
         assert_eq!(saved[0]["place"], "Release planning");
         assert_eq!(saved[1]["chat_id"], "19:demo-atlas@thread.v2");
         assert_eq!(saved[1]["message_id"], "19:demo-atlas@thread.v2-2");
@@ -273,6 +277,7 @@ mod tests {
             .map(|row| row["message_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["3", "1"]);
+        assert_eq!(mentions["left_out"], 1);
         assert_eq!(mentions["mentions"][0]["place"], "Lunch crew");
         assert_eq!(mentions["mentions"][0]["at"], "1970-01-01T00:00:02.000Z");
     }

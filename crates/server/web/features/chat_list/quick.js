@@ -14,8 +14,13 @@ const DRAFTS_KEY = "rt.drafts";
 const GLYPH = 18;
 const FACE = 32;
 
-// Saved and mentions as the server gives them.
-const fromServer = (item) => ({
+// The items of a view of the server, and how many it left out.
+async function fromServer(id) {
+  const answer = await api("GET", `/api/${id}`);
+  return [answer[id].map(serverItem), answer.left_out];
+}
+
+const serverItem = (item) => ({
   avatar: face(item.author_id, item.author || "Unknown", FACE),
   author: item.author || "Unknown",
   place: item.place,
@@ -44,21 +49,21 @@ const VIEWS = [
     label: "Mentions",
     glyph: "alternate_email",
     empty: "No mentions yet. When someone @mentions you, it shows up here.",
-    load: async () => (await api("GET", "/api/mentions")).mentions.map(fromServer),
+    load: () => fromServer("mentions"),
   },
   {
     id: "drafts",
     label: "Drafts",
     glyph: "edit_note",
     empty: "No drafts. Messages you start and do not send show up here.",
-    load: async () => drafts(),
+    load: async () => [drafts(), 0],
   },
   {
     id: "saved",
     label: "Saved",
     glyph: "bookmark",
     empty: "No saved messages. Use Save message in the ... menu of a message.",
-    load: async () => (await api("GET", "/api/saved")).saved.map(fromServer),
+    load: () => fromServer("saved"),
   },
 ];
 
@@ -89,8 +94,10 @@ async function openView(view) {
   const list = el("div", "chat-list-people chat-list-quick-list");
   dialog({ title: view.label, body: list });
   try {
-    const items = await view.load();
-    list.replaceChildren(...(items.length ? items.map(itemLine) : [el("p", "chat-list-empty", view.empty)]));
+    const [items, leftOut] = await view.load();
+    const lines = items.map(itemLine);
+    if (leftOut > 0) lines.push(el("p", "chat-list-left-out", `${leftOut} more in channels or older chats`));
+    list.replaceChildren(...(lines.length ? lines : [el("p", "chat-list-empty", view.empty)]));
   } catch (error) {
     app.failed(error);
     list.replaceChildren(el("p", "chat-list-empty", "That did not work. Try again."));
