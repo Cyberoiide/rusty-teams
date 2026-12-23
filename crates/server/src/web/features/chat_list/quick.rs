@@ -43,8 +43,8 @@ pub(super) const MEETING: Chat = Chat {
 
 /// Demo saved messages and mentions: (chat, message number), newest first.
 const DEMO_SAVED: [(&str, usize); 2] = [
-    ("19:demo-atlas@thread.v2", 2),
     ("19:demo-release@thread.v2", 1),
+    ("19:demo-atlas@thread.v2", 2),
 ];
 const DEMO_MENTIONS: [(&str, usize); 1] = [(MEETING_ID, 2)];
 
@@ -217,13 +217,14 @@ mod tests {
         let saved = get_json(addr, "/api/saved", &cookie).await;
         let saved = saved["saved"].as_array().unwrap();
         assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0]["chat_id"], "19:demo-atlas@thread.v2");
-        assert_eq!(saved[0]["message_id"], "19:demo-atlas@thread.v2-2");
-        assert_eq!(saved[0]["author"], "Priya Nair");
-        assert_eq!(saved[0]["author_id"], "demo-priya");
-        assert_eq!(saved[0]["place"], "Atlas core team");
+        assert_eq!(saved[0]["place"], "Release planning");
+        assert_eq!(saved[1]["chat_id"], "19:demo-atlas@thread.v2");
+        assert_eq!(saved[1]["message_id"], "19:demo-atlas@thread.v2-2");
+        assert_eq!(saved[1]["author"], "Priya Nair");
+        assert_eq!(saved[1]["author_id"], "demo-priya");
+        assert_eq!(saved[1]["place"], "Atlas core team");
         assert!(
-            saved[0]["preview"]
+            saved[1]["preview"]
                 .as_str()
                 .unwrap()
                 .starts_with("Nice. Benchmarks")

@@ -573,3 +573,8 @@ button.chat-list-person:hover,
     font-size: 16px;
   }
 }
+
+/* The group name, between "To:" and what the search found. */
+.chat-list-field > .chat-list-input {
+  margin-top: 8px;
+}
