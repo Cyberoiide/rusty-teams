@@ -106,17 +106,18 @@ mod tests {
         tokio_tungstenite::connect_async(request).await.unwrap().0
     }
 
-    async fn next_text(
+    async fn next_json(
         client: &mut (
                  impl StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin
              ),
-    ) -> String {
+    ) -> serde_json::Value {
         let message = tokio::time::timeout(Duration::from_secs(5), client.next())
             .await
             .expect("the server answers")
             .expect("a message")
             .unwrap();
-        message.into_text().unwrap().as_str().to_owned()
+        // A value, not the text: the order of the keys depends on serde_json's features.
+        serde_json::from_str(message.into_text().unwrap().as_str()).unwrap()
     }
 
     #[tokio::test]
@@ -132,24 +133,24 @@ mod tests {
             .send(Change::Chat("19:a@thread.v2".to_owned()))
             .unwrap();
         assert_eq!(
-            next_text(&mut client).await,
-            r#"{"chat":"19:a@thread.v2","type":"changed"}"#
+            next_json(&mut client).await,
+            json!({"chat": "19:a@thread.v2", "type": "changed"})
         );
         state.changes.send(Change::List).unwrap();
         assert_eq!(
-            next_text(&mut client).await,
-            r#"{"chat":null,"type":"changed"}"#
+            next_json(&mut client).await,
+            json!({"chat": null, "type": "changed"})
         );
         state.changes.send(Change::Photos).unwrap();
-        assert_eq!(next_text(&mut client).await, r#"{"type":"photos"}"#);
+        assert_eq!(next_json(&mut client).await, json!({"type": "photos"}));
         let typing = Change::Event {
             kind: "typing",
             data: json!({"chat": "c"}),
         };
         state.changes.send(typing).unwrap();
         assert_eq!(
-            next_text(&mut client).await,
-            r#"{"data":{"chat":"c"},"type":"typing"}"#
+            next_json(&mut client).await,
+            json!({"data": {"chat": "c"}, "type": "typing"})
         );
     }
 
