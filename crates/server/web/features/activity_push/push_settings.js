@@ -250,6 +250,38 @@ live.push({
   handle: () => section?.element.getClientRects().length > 0 && section.read(),
 });
 
+// A tapped notification's address, kept for a reload: a login proxy that sends the page through its
+// login brings it back without the part after #.
+const OPEN_KEY = "rt.notification-open";
+const OPEN_FOR_MS = 120000;
+const isAddress = (href) => typeof href === "string" && href.startsWith("#/") && href.length < 2048;
+
+function openTapped(href) {
+  try {
+    sessionStorage.setItem(OPEN_KEY, JSON.stringify({ href, at: Date.now() }));
+  } catch {
+    // Private mode: it opens now, only not after a login.
+  }
+  location.hash = href;
+}
+
 navigator.serviceWorker?.addEventListener("message", ({ data }) => {
-  if (data?.type === "open" && typeof data.href === "string" && data.href.startsWith("#/")) location.hash = data.href;
+  if (data?.type === "open" && isAddress(data.href)) openTapped(data.href);
 });
+
+// Before app.js reads the address. A new window of the worker names it in `?open=` as well.
+(() => {
+  let kept = null;
+  try {
+    kept = JSON.parse(sessionStorage.getItem(OPEN_KEY));
+    sessionStorage.removeItem(OPEN_KEY);
+  } catch {
+    // Nothing kept.
+  }
+  const asked = new URLSearchParams(location.search).get("open");
+  const fresh = kept && Date.now() - kept.at < OPEN_FOR_MS ? kept.href : null;
+  const target = [asked, fresh].find(isAddress);
+  const here = location.hash.replace(/^#\/?$/, "");
+  if (asked !== null) history.replaceState(null, "", `/${here || target || ""}`);
+  else if (target && !here) location.hash = target;
+})();

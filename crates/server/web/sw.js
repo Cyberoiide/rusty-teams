@@ -44,7 +44,8 @@ async function open(href) {
   } catch {
     // It cannot be focused: a new window then.
   }
-  await self.clients.openWindow(`/${href}`);
+  // The query too: a login proxy in between drops the part after #.
+  await self.clients.openWindow(`/?open=${encodeURIComponent(href)}${href}`);
 }
 
 self.addEventListener("notificationclick", (event) => {

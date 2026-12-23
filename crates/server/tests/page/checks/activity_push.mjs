@@ -171,7 +171,7 @@ async function feedChecks({ mock, page, check, quiet, hold, start, count }) {
       [link.href, link.target, link.rel].join(" "),
       rows[3].querySelector(".activity-push-recap") !== null,
       rows[4].firstChild.tagName,
-      document.querySelectorAll(".activity-push-open button, a button").length,
+      document.querySelectorAll(".activity-push .activity-push-open button, .activity-push a button").length,
     ];
   });
   const wanted = ["@", "\u{1F389}", "#/chat/c1/m119", "Release crew", "Nov 5, 09:00 - 10:00", "https://recap.example/one _blank noopener noreferrer", true, "BUTTON", 0];
@@ -473,6 +473,25 @@ async function settingsChecks({ mock, page, check, quiet, start }) {
   await tell({ type: "open", href: "#/chat/c1" });
   await quiet();
   is("a tapped notification opens its chat, and nothing else", [before, await page.ev(() => location.hash)], ["#/settings", "#/chat/c1"]);
+  // A login proxy brought the page back without its address.
+  await page.ev(() => history.replaceState(null, "", "/"));
+  await page.send("Page.reload");
+  await page.until(() => document.querySelector(".chat-row") !== null);
+  await quiet();
+  is("after a login, the tapped chat opens", await page.ev(() => location.hash), "#/chat/c1");
+  await page.ev(() => history.replaceState(null, "", "/"));
+  await page.send("Page.reload");
+  await page.until(() => document.querySelector(".chat-row") !== null);
+  await quiet();
+  is("and only once", await page.ev(() => location.hash), "");
+  await page.send("Page.navigate", { url: `${mock.url}/?open=%23%2Fchat%2Fc2` });
+  await page.until(() => document.querySelector(".chat-row") !== null);
+  await quiet();
+  is("a new window opens the chat it names", await page.ev(() => location.pathname + location.search + location.hash), "/#/chat/c2");
+  await page.send("Page.navigate", { url: `${mock.url}/?open=https%3A%2F%2Fexample.com%2F` });
+  await page.until(() => document.querySelector(".chat-row") !== null);
+  await quiet();
+  is("and no other address", await page.ev(() => location.pathname + location.search + location.hash), "/");
 }
 
 async function workerChecks({ mock, page, check, quiet }) {
@@ -539,11 +558,11 @@ async function workerChecks({ mock, page, check, quiet }) {
   is("a tap goes to the focused window", await tap("#/chat/c1", { windows }), opened("focused", "#/chat/c1"));
   is("else to a visible one", await tap("#/chat/c1", { windows: windows.slice(0, 3) }), opened("visible", "#/chat/c1"));
   is("else to any", await tap("#/chat/c1", { windows: windows.slice(0, 2) }), opened("hidden", "#/chat/c1"));
-  is("a window on another path is not the app", await tap("#/chat/c1", { windows: windows.slice(0, 1) }), [asked, ["open", "/#/chat/c1"]]);
-  is("no window: a new one", await tap("#/chat/c1"), [asked, ["open", "/#/chat/c1"]]);
-  is("a window that cannot be focused: a new one", await tap("#/chat/c1", { windows, canFocus: false }), [asked, ["open", "/#/chat/c1"]]);
+  is("a window on another path is not the app", await tap("#/chat/c1", { windows: windows.slice(0, 1) }), [asked, ["open", "/?open=%23%2Fchat%2Fc1#/chat/c1"]]);
+  is("no window: a new one", await tap("#/chat/c1"), [asked, ["open", "/?open=%23%2Fchat%2Fc1#/chat/c1"]]);
+  is("a window that cannot be focused: a new one", await tap("#/chat/c1", { windows, canFocus: false }), [asked, ["open", "/?open=%23%2Fchat%2Fc1#/chat/c1"]]);
   for (const bad of [undefined, 7, "https://example.com/", "//example.com", "/login"]) {
-    is(`a bad address opens the app: ${bad}`, await tap(bad), [asked, ["open", "/#/"]]);
+    is(`a bad address opens the app: ${bad}`, await tap(bad), [asked, ["open", "/?open=%23%2F#/"]]);
   }
 
   // The real one, in the browser: it registers under the page's rules and controls the app.
