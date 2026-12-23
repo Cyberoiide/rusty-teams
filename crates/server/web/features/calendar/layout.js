@@ -48,15 +48,16 @@ export function isoLocal(date) {
 }
 
 export const isWorkDay = (day) => day.getDay() !== 0 && day.getDay() !== 6;
-const mondayOf = (day) => addDays(day, -((day.getDay() + 6) % 7));
+// The first day of the week of the regional format: Monday without one.
+const weekStartOf = (day) => addDays(day, -((day.getDay() + 7 - (handlers.firstDay?.() ?? 1)) % 7));
 const run = (first, count) => Array.from({ length: count }, (_, index) => addDays(first, index));
 
 // The days a view shows when `day` is chosen.
 export function daysOf(view, day) {
   if (view === "day") return [day];
   if (view === "agenda") return run(day, 7);
-  if (view === "week") return run(mondayOf(day), 7);
-  return run(mondayOf(new Date(day.getFullYear(), day.getMonth(), 1)), MONTH_DAYS);
+  if (view === "week") return run(weekStartOf(day), 7);
+  return run(weekStartOf(new Date(day.getFullYear(), day.getMonth(), 1)), MONTH_DAYS);
 }
 
 // One step back (-1) or forward (1). A shorter month takes its last day.
