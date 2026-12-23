@@ -52,6 +52,18 @@ export default async function (checks) {
   taken = lines();
   check("once Teams is there: synced and read", said(taken) === "sync,read", taken);
 
+  // A login that expires is a refused sync, not an answered one.
+  await closeChat();
+  await openChat("c2");
+  undo = syncAnswers(() => ({ status: 503, body: { error: "teams not signed in" } }));
+  await openChat("c1");
+  undo();
+  mock.take();
+  mock.tell({ type: "changed", chat: null });
+  await quiet();
+  taken = lines();
+  check("once an expired login is renewed: synced, and the notice goes", said(taken).startsWith("sync") && (await noNotice()), taken);
+
   mock.miss("c1");
   mock.tell({ type: "changed", chat: null });
   await quiet();

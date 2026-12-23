@@ -40,9 +40,10 @@ function hint() {
   );
 }
 
-// Custom ones first, each part those that start with the query before those that hold it.
-function matches(query, table) {
-  const custom = customMatches(query).map((row) => ({ custom: row, code: row.name }));
+// Custom ones first, each part those that start with the query before those that hold it. Only a
+// chat has custom ones: a channel post would go out with the plain `:name:`.
+function matches(query, table, kind) {
+  const custom = kind === "chat" ? customMatches(query).map((row) => ({ custom: row, code: row.name })) : [];
   const starts = [];
   const holds = [];
   for (const entry of query ? table : []) {
@@ -118,7 +119,7 @@ async function update(composer) {
   open = {
     composer,
     ...at,
-    matches: matches(at.query, table),
+    matches: matches(at.query, table, composer.kind),
     highlighted: same ? open.highlighted : 0,
     moved: same && open.moved,
   };

@@ -327,7 +327,11 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       offline = !answer.synced;
       notice.hidden = true;
     } catch (error) {
-      if (current === generation) notice.hidden = false;
+      if (current === generation) {
+        notice.hidden = false;
+        // The login of Teams expired: ask again once it is back.
+        offline = error.status === 503;
+      }
       onError(error);
       return;
     } finally {

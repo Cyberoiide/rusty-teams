@@ -23,7 +23,7 @@ const DEFAULT_EDGE: u32 = 1200;
 const MIN_EDGE: u32 = 64;
 const MAX_EDGE: u32 = 2048;
 /// Reads of older history for one request, when what Teams answers has nothing to show.
-const MAX_OLDER_READS: usize = 3;
+pub(crate) const MAX_OLDER_READS: usize = 3;
 const UNKNOWN_USER: &str = "Unknown user";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
 const PICTURE_CSP: &str = "default-src 'none'";
@@ -127,18 +127,18 @@ pub async fn messages(
     json(json!({"messages": messages, "more": page.more}))
 }
 
-struct StoredPage {
-    messages: Vec<MessageRecord>,
+pub(crate) struct StoredPage {
+    pub(crate) messages: Vec<MessageRecord>,
     /// There are older ones, stored or in Teams.
-    more: bool,
+    pub(crate) more: bool,
     /// Nothing stored to show, and Teams has more.
-    ran_out: bool,
+    pub(crate) ran_out: bool,
 }
 
 /// Up to `limit` stored messages before `before`. `live`: Teams can be asked, so messages stored
 /// before a gap wait until paging back reaches them, and `more` counts what Teams still has.
 /// Else only the store counts.
-fn stored_page(
+pub(crate) fn stored_page(
     store: &Store,
     chat_id: &str,
     before: Option<DateTime<Utc>>,
