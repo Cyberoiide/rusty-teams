@@ -19,6 +19,7 @@ const IMAGE_MAX_WIDTH = 360;
 const IMAGE_MAX_HEIGHT = 300;
 const IMAGE_MIN_SIDE = 48;
 const IMAGE_FALLBACK = [240, 160];
+const SENDING = "Sending…";
 
 const encode = encodeURIComponent;
 
@@ -147,6 +148,12 @@ function addActions(bubble, message, ctx) {
 function bubbleOf(message, hasPrev, hasNext, ctx) {
   const node = el("div", "bubble");
   node.style.borderRadius = corners(message.own, hasPrev, hasNext).map((corner) => `${corner}px`).join(" ");
+  // On its way to the server: nothing can be done with it yet, and features do not know it.
+  if (message.sending) {
+    node.classList.add("sending");
+    node.append(el("div", "body", renderSpans(message.spans), el("span", "meta-room", SENDING)), el("span", "meta inline", SENDING));
+    return node;
+  }
   if (message.deleted) {
     node.classList.add("deleted");
     node.append(el("span", "tombstone", "This message has been deleted."), ...parts("deleted", message, ctx, node));
@@ -171,7 +178,7 @@ function bubbleOf(message, hasPrev, hasNext, ctx) {
 
 function messageRow(message, hasPrev, hasNext, ctx) {
   const bubble = bubbleOf(message, hasPrev, hasNext, ctx);
-  const under = parts("under", message, ctx, bubble);
+  const under = message.sending ? [] : parts("under", message, ctx, bubble);
   if (message.own) return el("div", "own", el("div", "own-column", bubble, ...under));
   const lead = el("div", "lead");
   const column = el("div", "column");

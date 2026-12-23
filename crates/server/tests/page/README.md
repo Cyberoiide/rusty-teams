@@ -10,3 +10,5 @@ Use invented data only, and `await quiet()` rather than a fixed sleep: it waits 
 Demo screenshots, 390x844 (list and chat) and 1440x900: start `cargo run -p teams-server -- --demo --listen 127.0.0.1:40699`, then run
 `node crates/server/tests/page/shot.mjs http://127.0.0.1:40699 <folder>`.
 For other pages, add their addresses: `… <folder> "#/calendar" "#/settings"` takes each on a phone and on a desktop.
+
+Timings of the core loop (load, open, switch, send, scroll), on a desktop and on a throttled phone: `node crates/server/tests/page/bench.mjs` over the mock with chats sized like a real account, or `node crates/server/tests/page/bench.mjs http://127.0.0.1:40699` for the loads of a running `--demo` server. Never against a real account: opening a chat marks it read.

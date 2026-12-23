@@ -830,6 +830,11 @@ button.title-search {
   background: var(--bubble-own);
 }
 
+/* On its way to the server. */
+.bubble.sending {
+  opacity: 0.6;
+}
+
 .bubble.deleted {
   padding-top: 6px;
   padding-bottom: 6px;

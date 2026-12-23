@@ -298,7 +298,17 @@ pub async fn avatar(State(state): State<Arc<WebState>>, Path(user_id): Path<Stri
             content_type,
             ..
         })) => picture(bytes, &content_type),
-        Ok(_) => not_found(),
+        // Teams has no photo of them: kept like a photo, so the next visits do not ask again.
+        Ok(Some(_)) => {
+            let mut answer = not_found();
+            answer.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
+            answer
+        }
+        // Not fetched yet: it may come any moment.
+        Ok(None) => not_found(),
         Err(problem) => failed(problem),
     }
 }
@@ -801,9 +811,25 @@ mod tests {
                 fetched_at: Utc::now(),
             })
             .unwrap();
+        store
+            .upsert_avatar(&store::AvatarRecord {
+                user_id: "demo-priya".to_owned(),
+                bytes: None,
+                content_type: String::new(),
+                fetched_at: Utc::now(),
+            })
+            .unwrap();
         let (addr, cookie) = start(store).await;
-        let (status, _, _) = get(addr, "/api/avatars/demo-jonas", &cookie).await;
+        let (status, head, _) = get(addr, "/api/avatars/demo-jonas", &cookie).await;
         assert!(status.starts_with("http/1.1 404"), "{status}");
+        // Not asked yet: the page must be able to ask again soon.
+        assert!(!head.contains("cache-control"), "{head}");
+        let (status, head, _) = get(addr, "/api/avatars/demo-priya", &cookie).await;
+        assert!(status.starts_with("http/1.1 404"), "{status}");
+        assert!(
+            head.contains("cache-control: private, max-age=86400"),
+            "{head}"
+        );
         let (status, head, body) = get(addr, "/api/avatars/demo-mara", &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
         assert!(head.contains("content-type: image/jpeg"), "{head}");
