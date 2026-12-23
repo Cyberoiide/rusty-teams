@@ -1632,7 +1632,11 @@ impl AgentHub {
             reaction.writer.as_deref(),
             reaction.session_id.as_deref(),
         );
-        if reaction.direct || suppress_outcome || writer.is_none() {
+        // A direct write already told its agent it went out; anything else is news to it.
+        if (reaction.direct && outcome == ReactionOutcome::Accepted)
+            || suppress_outcome
+            || writer.is_none()
+        {
             return;
         }
         let message_id = reaction.message_id.clone();
@@ -1685,7 +1689,8 @@ impl AgentHub {
             proposal.writer.as_deref(),
             proposal.session_id.as_deref(),
         );
-        if proposal.direct || suppress_outcome || writer.is_none() {
+        // A direct write already told its agent it went out; anything else is news to it.
+        if (proposal.direct && outcome == Outcome::Sent) || suppress_outcome || writer.is_none() {
             return;
         }
         state.outcomes.record(UnseenOutcome {
@@ -2298,6 +2303,53 @@ mod tests {
         let (again, mut ui) = restart(store);
         assert!(again.revision("c1").unwrap().delivered);
         assert!(ui.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_direct_write_that_fails_is_an_unseen_outcome_and_one_that_goes_out_is_not() {
+        let (hub, _ui, _store) = hub_with(AgentPolicy {
+            review: false,
+            ..open_policy()
+        });
+        let writer = "connection:a".to_owned();
+        let direct = |text: &str| {
+            hub.add_proposal(NewProposal {
+                conversation_id: "c1".to_owned(),
+                text: text.to_owned(),
+                writer: Some(writer.clone()),
+                direct: true,
+                ..NewProposal::default()
+            })
+            .unwrap()
+        };
+        let sent = direct("one");
+        assert!(sent.direct);
+        assert!(hub.resolve(&sent.id, Outcome::Sent));
+        assert!(hub.take_outcomes(std::slice::from_ref(&writer)).is_empty());
+        hub.send_failed(&sent, Outcome::Failed, "HTTP 403".to_owned());
+        let failed = hub.take_outcomes(std::slice::from_ref(&writer));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].proposal_id, sent.id);
+        assert_eq!(failed[0].outcome, "failed");
+        assert_eq!(failed[0].feedback.as_deref(), Some("HTTP 403"));
+
+        let reaction = hub
+            .add_reaction_proposal(NewReactionProposal {
+                conversation_id: "c1".to_owned(),
+                message_id: "m1".to_owned(),
+                action: MessageAction::Delete,
+                writer: Some(writer.clone()),
+                direct: true,
+                ..NewReactionProposal::default()
+            })
+            .unwrap();
+        assert!(hub.resolve_reaction(&reaction.id, ReactionOutcome::Accepted));
+        assert!(hub.take_outcomes(std::slice::from_ref(&writer)).is_empty());
+        hub.reaction_failed(&reaction, ReactionOutcome::MaybeSent, "HTTP 503".to_owned());
+        let maybe = hub.take_outcomes(std::slice::from_ref(&writer));
+        assert_eq!(maybe.len(), 1);
+        assert_eq!(maybe[0].outcome, "maybe_sent");
+        assert_eq!(maybe[0].feedback.as_deref(), Some("HTTP 503"));
     }
 
     fn write_as(hub: &AgentHub, conversation_id: &str, writer: &str) -> Proposal {
