@@ -91,7 +91,7 @@ export async function startMock() {
     proxy: null,
 
     // Answers `method` calls to `path`, a string or a RegExp, before the routes added earlier.
-    // `body` is the JSON sent, or a Buffer for an upload.
+    // `body` is the JSON sent.
     // `answer({ url, params, body })` gives { status, body, headers }, { drop: true } to break the
     // connection, or nothing to leave the call to those. Returns a function that takes it back.
     route(method, path, answer) {
@@ -163,9 +163,8 @@ export async function startMock() {
     });
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const sent = Buffer.concat(chunks);
-    const upload = request.headers["content-type"] === "application/octet-stream";
-    const body = upload ? sent : sent.length > 0 ? JSON.parse(sent) : null;
+    const sent = Buffer.concat(chunks).toString();
+    const body = sent ? JSON.parse(sent) : null;
     if (url.pathname === "/" || url.pathname.startsWith("/api/")) {
       calls.push({ line: `${request.method} ${url.pathname}${url.search}`, body });
     }

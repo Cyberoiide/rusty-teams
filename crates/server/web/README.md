@@ -8,7 +8,7 @@ A feature lives in its own files and adds itself through the hooks below. The ot
 | Page | `web/features/<name>/<name>.js`, `<name>.css`, and any file beside them |
 | Checks | tests in your Rust module, `tests/page/checks/<name>.mjs` |
 
-Every file under `web/` is served at its path, except `.md`. All of `crates/app/assets/symbols/` is at `/symbols/`, the emoji table at `/data/emoticons.tsv`. No HTML strings (a test refuses `innerHTML` and the like), no inline scripts, nothing from another host: the CSP allows only `'self'`, plus `data:` and `blob:` pictures and `blob:` video.
+Every file under `web/` is served at its path, except `.md`; a type that `content_type` in `build.rs` does not know needs a line there. All of `crates/app/assets/symbols/` is at `/symbols/`, the emoji table at `/data/emoticons.tsv`. No HTML strings (a test refuses `innerHTML` and the like), no inline scripts, nothing from another host: the CSP allows only `'self'`, plus `data:` and `blob:` pictures and `blob:` video.
 
 ## Server
 
@@ -25,7 +25,7 @@ fn arrived(&self, state: &Arc<WebState>, chat: &str, message_id: &str, is_new: b
 fn decorate(&self, state: &Arc<WebState>, record: &MessageRecord, message: &mut Map<String, Value>) { message.insert("subject".into(), json!(record.subject)); }
 ```
 
-- **Routes** sit behind the session cookie. Path parameters are named `{id}` (chat) and `{mid}` (message) as elsewhere, or the server panics at start. A write needs the content type JSON: the session layer answers 415 to an `application/octet-stream` upload until the lead changes that rule. An upload route sets its own `DefaultBodyLimit`. Answers: `json`, `error`, `refused`, `write_failed`, `not_found`, `failed`, `picture`, `sent_answer`, `query`, `time` in `web/api.rs`; `message_json` makes a message for the page.
+- **Routes** sit behind the session cookie. Path parameters are named `{id}` (chat) and `{mid}` (message) as elsewhere, or the server panics at start. Every write is JSON. Uploads send base64 in JSON and set `DefaultBodyLimit::max(..)` on their own route (4/3 of the cap plus slack). Answers: `json`, `error`, `refused`, `write_failed`, `not_found`, `failed`, `picture`, `sent_answer`, `query`, `time` in `web/api.rs`; `message_json` makes a message for the page.
 - **Engine calls** go in your `Calls` trait, once in the trait and once in `for_engines!`:
   ```rust
   pub trait Calls: Send + Sync { fn pins<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Vec<Pin>>>; }
@@ -33,7 +33,7 @@ fn decorate(&self, state: &Arc<WebState>, record: &MessageRecord, message: &mut 
   ```
   Call them on `teams(&state)` of your module, never on `state.engine`: there, two features with a call of one name clash. `None` means not signed in: answer `refused(Failure::NotSignedIn)`.
 - **`send_once(&state, chat, id, work).await`** for every write that must not happen twice. `id` comes from the page (`sendId()`), `work` is a future that gives `Sent` and does everything, uploads included: a repeated request drops its own `work`. `Sent::from(result)` takes a `teams_core::Result<String>` with the id of what was made. `chat` is told as changed; `""` for none. Answer with `sent_answer(sent)`; refuse ids over `MAX_SEND_ID_BYTES`.
-- **`custom_emoji::outgoing_html(&state, chat, html).await`** inside `work`, for every message the user wrote: send, reply, edit, post. An `Err(failure)` is `Sent::No(failure)`; `send_message` in `features/composer.rs` shows both.
+- **`custom_emoji::outgoing_html(&state, chat, html).await`** inside `work`, for every message the user wrote: send, reply, edit, post. `Ok((html, ams))` gives the AMS object ids the HTML shows: pass them to the send call (`composer::Calls::send(chat, html, ams)`, and the same `ams: &[String]` on any reply, post or edit call you declare), which puts them in `MessageExtras::ams_references`. An `Err(failure)` is `Sent::No(failure)`. `send_message` in `features/composer.rs` shows both.
 - **State**: `state.db()` is `web.db` (never held across an `await`), `state.ext::<MyType>()` one value of your own type in memory, `state.session` the `Session` for `chatsvc` and `graph` clients, `state.store`, `state.source`. `state.demo`: answer reads with fixtures; writes answer 503 by themselves.
 - **Tell the page**: `state.changes.send(Change::Chat(id))`, `Change::List`, or `Change::Event { kind: "typing", data: json!({...}) }` for your `live` handler. No message text in it.
 - **Demo chats** are older than 3000 minutes. `add_chat` gives its messages; change them and store them again with `demo::save_messages`.
@@ -82,7 +82,7 @@ import { app, handlers, headerTabs, live, messageActions, rail, views } from "..
 
 **Channels** reuse `messageItems(messages, ctx)` of `message.js` with `keyedChildren(parent).draw(items)` of `dom.js`, and `createComposer({ send(chatId, payload) {}, placeholder, sendLabel: "Post to General", enterSends: false })` with `setChat(channelId, draftKey)`.
 
-**`api(method, path, body)`**: JSON, or a `Blob` as bytes (see the 415 above). Errors have `status` and `code`.
+**`api(method, path, body)`**: JSON in and out; an upload sends its bytes as base64 in the JSON. Errors have `status` and `code`.
 
 **`ui.js`**: `menu(anchor, [{ label, icon, run, danger, checked, disabled }, null, { node }])`, `popup(anchor, node, onClose)`, `dialog({ title, body, actions: [{ label, primary, danger, disabled, run }], small, onClose })`, `await confirm({ title, text, action, danger })`, `toast(text, { label, run })`, `await pickChats({ title, action, max, search: async (text) => rows })` (rows or `null`), `onLongPress(node, open)`. An anchor is an element or `{ x, y }`.
 

@@ -69,14 +69,11 @@ export function sendId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// JSON in, JSON out; a Blob goes as its bytes. A 401 of the server means the session cookie is missing or wrong. Other
+// JSON in, JSON out. A 401 of the server means the session cookie is missing or wrong. Other
 // failures carry `status`, and the server's own `code` when it is the server that answered.
 export async function api(method, path, body) {
   const init = { method, credentials: "same-origin", redirect: "manual", headers: {} };
-  if (body instanceof Blob) {
-    init.headers["content-type"] = "application/octet-stream";
-    init.body = body;
-  } else if (body !== undefined) {
+  if (body !== undefined) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(body);
   } else if (method !== "GET") {

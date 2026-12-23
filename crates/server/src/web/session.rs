@@ -116,9 +116,11 @@ pub async fn require_session(
     if !signed_in {
         return sign_in_first();
     }
-    let writes = matches!(
+    // Every method that may change something: a page of another site cannot send JSON without
+    // asking first.
+    let writes = !matches!(
         *request.method(),
-        Method::POST | Method::PUT | Method::DELETE
+        Method::GET | Method::HEAD | Method::OPTIONS
     );
     let json = request
         .headers()
@@ -246,7 +248,7 @@ mod tests {
         let key = key(&state.store).unwrap();
         let cookie = format!("cookie: rt_session={key}\r\n");
         let plain = format!("{cookie}content-type: text/plain\r\n");
-        for method in ["POST", "PUT", "DELETE"] {
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
             let answer = send(addr, method, "/api/ping", &plain, "x").await;
             assert!(answer.starts_with("HTTP/1.1 415"), "{answer}");
         }
