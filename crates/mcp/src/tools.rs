@@ -1171,11 +1171,14 @@ impl TeamsTools {
             .limit
             .unwrap_or(DEFAULT_MAIL_LIMIT)
             .clamp(1, MAX_MAIL_LIMIT);
-        let messages = self
+        let mut messages = self
             .source
             .list_mail(folder.to_owned(), params.before, limit)
             .await
             .map_err(failure)?;
+        for mail in &mut messages {
+            cut_to(&mut mail.subject, MAX_MAIL_SUBJECT);
+        }
         let next_before = (messages.len() == limit)
             .then(|| messages.last().and_then(|mail| mail.received))
             .flatten()
@@ -1203,11 +1206,9 @@ impl TeamsTools {
         let mut mail = self.source.read_mail(params.id).await.map_err(failure)?;
         let truncated = cut_to(&mut mail.text, MAX_MAIL_CHARACTERS);
         cut_to(&mut mail.subject, MAX_MAIL_SUBJECT);
-        for name in mail.from.iter_mut().chain(&mut mail.to).chain(&mut mail.cc) {
-            cut_to(name, MAX_MAIL_NAME);
-        }
+        // Names and addresses come cut by the source: cutting here could drop the address.
         for attachment in &mut mail.attachments {
-            cut_to(&mut attachment.name, MAX_MAIL_NAME);
+            cut_middle(&mut attachment.name, MAX_MAIL_NAME);
         }
         let more_recipients = mail.to.len().saturating_sub(MAX_MAIL_LIST)
             + mail.cc.len().saturating_sub(MAX_MAIL_LIST);
@@ -1381,6 +1382,18 @@ fn cut_to(text: &mut String, max: usize) -> bool {
         text.truncate(end);
     }
     end.is_some()
+}
+
+/// Cuts `name` to `max` characters in the middle, keeping its last 16 (the extension).
+fn cut_middle(name: &mut String, max: usize) {
+    const TAIL: usize = 16;
+    let count = name.chars().count();
+    if count <= max {
+        return;
+    }
+    let head: String = name.chars().take(max - TAIL - 1).collect();
+    let tail: String = name.chars().skip(count - TAIL).collect();
+    *name = format!("{head}…{tail}");
 }
 
 fn write_state(direct: bool) -> &'static str {

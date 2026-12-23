@@ -62,8 +62,17 @@ impl AppSource {
     }
 }
 
+/// A display name longer than this is cut, so a long one cannot push the address out of sight.
+const MAX_MAIL_DISPLAY_NAME: usize = 200;
+
+/// "Name <address>"; the name is cut to [`MAX_MAIL_DISPLAY_NAME`], the address never.
 fn mail_address(address: graph::MailAddress) -> String {
-    match (address.name.trim(), address.address.trim()) {
+    let name = address.name.trim();
+    let name = match name.char_indices().nth(MAX_MAIL_DISPLAY_NAME) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    };
+    match (name.as_str(), address.address.trim()) {
         ("", address) => address.to_owned(),
         (name, "") => name.to_owned(),
         (name, address) => format!("{name} <{address}>"),
@@ -460,6 +469,12 @@ mod tests {
         );
         assert_eq!(mail_address(address("", "x@example.com")), "x@example.com");
         assert_eq!(mail_address(address("Only Name", "")), "Only Name");
+        let long = mail_address(address(&"n".repeat(400), "attacker@example.com"));
+        assert!(long.ends_with("… <attacker@example.com>"), "{long}");
+        assert_eq!(
+            long.chars().count(),
+            200 + "… <attacker@example.com>".chars().count()
+        );
     }
 
     #[test]
