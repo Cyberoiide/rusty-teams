@@ -205,7 +205,7 @@ async fn the_list_asks_for_the_range_of_the_page() {
         (Problem::SignedOut, "http/1.1 503", "teams not signed in"),
     ] {
         fake.fail(Some(problem));
-        for path in [DAY, "/api/calendar/e"] {
+        for path in [DAY, "/api/calendar/event?id=e"] {
             let (got, _, body) = get(addr, path, &cookie).await;
             assert!(got.starts_with(status), "{path}: {got}");
             assert_eq!(body, json!({"error": code}).to_string().as_bytes());
@@ -216,15 +216,15 @@ async fn the_list_asks_for_the_range_of_the_page() {
 #[tokio::test]
 async fn without_a_session_everything_is_503() {
     let (addr, cookie) = start(demo_store()).await;
-    for path in [DAY, "/api/calendar/e"] {
+    for path in [DAY, "/api/calendar/event?id=e"] {
         let (status, _, _) = get(addr, path, &cookie).await;
         assert!(status.starts_with("http/1.1 503"), "{path}: {status}");
     }
-    let reply = r#"{"id":"r","response":"accept","notify":true,"uid":null}"#;
+    let reply = r#"{"id":"r","event":"e","response":"accept","notify":true,"uid":null}"#;
     let new = meeting().to_string();
     for (path, body) in [
         ("/api/calendar", new.as_str()),
-        ("/api/calendar/e/response", reply),
+        ("/api/calendar/response", reply),
     ] {
         let (status, body) = write(addr, "POST", path, &cookie, body).await;
         assert!(status.starts_with("HTTP/1.1 503"), "{path}: {status}");
@@ -380,6 +380,25 @@ fn the_zone_is_shown_when_it_says_something() {
     }
 }
 
+/// Graph ids hold `/`, `+` and `=`: in the query they arrive whole.
+#[tokio::test]
+async fn an_event_id_with_slashes_is_read_from_the_query() {
+    let id = "AAMk/a+b==";
+    let fake = Fake {
+        entries: HashMap::from([(id, json!({"location": {"displayName": "Room 9"}}))]),
+        ..Fake::default()
+    };
+    let (addr, cookie, fake, _) = start_fake(fake).await;
+    let path = "/api/calendar/event?id=AAMk%2Fa%2Bb%3D%3D&uid=u";
+    assert_eq!(get_json(addr, path, &cookie).await["location"], "Room 9");
+    assert_eq!(*lock(&fake.reads), [(id.to_owned(), Some("u".to_owned()))]);
+    for path in ["/api/calendar/event", "/api/calendar/event?id="] {
+        let (status, _, body) = get(addr, path, &cookie).await;
+        assert!(status.starts_with("http/1.1 400"), "{path}: {status}");
+        assert_eq!(body, br#"{"error":"event"}"#);
+    }
+}
+
 #[tokio::test]
 async fn an_occurrence_without_a_body_has_that_of_its_series() {
     let body = |text: &str| json!({"contentType": "html", "content": text});
@@ -398,11 +417,11 @@ async fn an_occurrence_without_a_body_has_that_of_its_series() {
     };
     let (addr, cookie, fake, _) = start_fake(fake).await;
     for (path, text) in [
-        ("empty?uid=u%201", json!([{"t": "text", "v": "Series"}])),
+        ("empty&uid=u%201", json!([{"t": "text", "v": "Series"}])),
         ("own", json!([{"t": "text", "v": "Own"}])),
-        ("orphan?uid=", json!([])),
+        ("orphan&uid=", json!([])),
     ] {
-        let details = get_json(addr, &format!("/api/calendar/{path}"), &cookie).await;
+        let details = get_json(addr, &format!("/api/calendar/event?id={path}"), &cookie).await;
         assert_eq!(details["body"], text, "{path}");
         assert_eq!(
             details["location"],
@@ -621,8 +640,9 @@ async fn a_new_event_is_sent_not_sent_or_maybe_sent() {
 
 #[tokio::test]
 async fn an_answer_is_sent_not_sent_or_maybe_sent() {
-    let answer = json!({"id": "", "response": "accept", "notify": true, "uid": null});
-    check_outcomes("/api/calendar/AAMk%2F1%3D/response", answer, "AAMk/1=").await;
+    let answer =
+        json!({"id": "", "event": "AAMk/1+x=", "response": "accept", "notify": true, "uid": null});
+    check_outcomes("/api/calendar/response", answer, "AAMk/1+x=").await;
 }
 
 /// Also when the repeated request has other attendees: the id names the send.
@@ -661,9 +681,11 @@ async fn a_repeated_new_event_is_made_once() {
 #[tokio::test]
 async fn an_answer_goes_out_as_asked() {
     let (addr, cookie, fake, _) = start_fake(Fake::default()).await;
-    let path = "/api/calendar/e/response";
-    let answer = json!({"id": "r", "response": "accept", "notify": true, "uid": "u"});
+    let path = "/api/calendar/response";
+    let answer = json!({"id": "r", "event": "e", "response": "accept", "notify": true, "uid": "u"});
     for (changes, code) in [
+        (json!({"event": null}), "body"),
+        (json!({"event": ""}), "event"),
         (json!({"notify": null}), "body"),
         (json!({"uid": 7}), "body"),
         (json!({"id": ""}), "id"),
@@ -766,13 +788,17 @@ async fn the_demo_has_a_calendar() {
     );
     // Every event of the list has details.
     for event in events {
-        let path = format!("/api/calendar/{}", event["id"].as_str().unwrap());
+        let id = event["id"].as_str().unwrap();
+        let path = format!(
+            "/api/calendar/event?id={}",
+            percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC)
+        );
         let details = get_json(addr, &path, &cookie).await;
         for key in ["location", "join_url", "organizer", "series", "master"] {
             assert_eq!(details[key], event[key], "{path} {key}");
         }
     }
-    let design = get_json(addr, "/api/calendar/demo-design", &cookie).await;
+    let design = get_json(addr, "/api/calendar/event?id=demo-design", &cookie).await;
     let answers: Vec<&str> = design["attendees"]
         .as_array()
         .unwrap()
@@ -790,9 +816,9 @@ async fn the_demo_has_a_calendar() {
     assert_eq!(answers, expected);
     assert!(!design.to_string().contains("script"), "{design}");
     assert_eq!(design["body"][0]["t"], "h");
-    let planning = get_json(addr, "/api/calendar/demo-planning", &cookie).await;
+    let planning = get_json(addr, "/api/calendar/event?id=demo-planning", &cookie).await;
     assert_eq!(planning["zone"], "America/New_York");
-    let (status, _, _) = get(addr, "/api/calendar/nope", &cookie).await;
+    let (status, _, _) = get(addr, "/api/calendar/event?id=nope", &cookie).await;
     assert!(status.starts_with("http/1.1 404"), "{status}");
     let (status, _) = send(addr, &cookie, &meeting()).await;
     assert!(status.starts_with("HTTP/1.1 503"), "{status}");

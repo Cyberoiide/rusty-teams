@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -43,8 +43,9 @@ impl super::Feature for Feature {
     fn routes(&self) -> Router<Arc<WebState>> {
         Router::new()
             .route("/api/calendar", get(list).post(create))
-            .route("/api/calendar/{id}", get(details))
-            .route("/api/calendar/{id}/response", post(respond))
+            // The event id goes in the query or the body: a proxy may refuse a `%2F` in a path.
+            .route("/api/calendar/event", get(details))
+            .route("/api/calendar/response", post(respond))
     }
 }
 
@@ -215,8 +216,11 @@ fn response_name(response: ResponseType) -> &'static str {
     }
 }
 
-/// `GET /api/calendar/{id}?uid=<ical uid>`: what the list does not have.
-async fn details(State(state): State<Arc<WebState>>, Path(id): Path<String>, uri: Uri) -> Response {
+/// `GET /api/calendar/event?id=<event id>&uid=<ical uid>`: what the list does not have.
+async fn details(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
+    let Some(id) = query(&uri, "id").filter(|id| !id.is_empty()) else {
+        return error(StatusCode::BAD_REQUEST, "event");
+    };
     if state.demo {
         return match demo::details(&id) {
             Some(entry) => {
@@ -472,21 +476,21 @@ fn event_body(meeting: &NewMeeting, mut event: NewEvent, zone: Option<String>) -
 #[derive(Deserialize)]
 struct Answer {
     id: String,
+    event: String,
     response: String,
     notify: bool,
     uid: Option<String>,
 }
 
-/// `POST /api/calendar/{id}/response`: the answer to an invitation. Without `notify` the organizer
-/// is told nothing.
-async fn respond(
-    State(state): State<Arc<WebState>>,
-    Path(event_id): Path<String>,
-    body: Bytes,
-) -> Response {
+/// `POST /api/calendar/response` `{"id", "event", "response", "notify", "uid"}`: the answer to an
+/// invitation. Without `notify` the organizer is told nothing.
+async fn respond(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
     let Ok(answer) = serde_json::from_slice::<Answer>(&body) else {
         return error(StatusCode::BAD_REQUEST, "body");
     };
+    if answer.event.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "event");
+    }
     if !is_send_id(&answer.id) {
         return error(StatusCode::BAD_REQUEST, "id");
     }
@@ -500,6 +504,7 @@ async fn respond(
         return refused(Failure::NotSignedIn);
     };
     let uid = answer.uid.filter(|uid| !uid.is_empty());
+    let event_id = answer.event;
     let work = {
         let state = state.clone();
         async move {

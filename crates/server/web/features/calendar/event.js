@@ -139,8 +139,9 @@ async function answer(event, { reply, response, done }, { whole, notify, close, 
   let problem = null;
   let sent = false;
   try {
-    const body = { id: sendId(), response: reply, notify, uid: whole ? null : event.uid };
-    await api("POST", `/api/calendar/${encode(target)}/response`, body);
+    // Without the uid an occurrence is never looked up by it, which could find its series.
+    const uid = whole || event.series || event.master ? null : event.uid;
+    await api("POST", "/api/calendar/response", { id: sendId(), event: target, response: reply, notify, uid });
     sent = true;
   } catch (error) {
     app.failed(error);
@@ -276,8 +277,9 @@ export function openEvent(listed, page) {
     },
   });
 
-  const uid = listed.uid ? `?uid=${encode(listed.uid)}` : "";
-  api("GET", `/api/calendar/${encode(listed.id)}${uid}`).then(
+  const uid = listed.uid ? `&uid=${encode(listed.uid)}` : "";
+  // In the query: a proxy may refuse the `%2F` of an id in a path.
+  api("GET", `/api/calendar/event?id=${encode(listed.id)}${uid}`).then(
     (details) => {
       if (!shown()) return;
       const known = Object.entries(details).filter(([, value]) => value !== null);

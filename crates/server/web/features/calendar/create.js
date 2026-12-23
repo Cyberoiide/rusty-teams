@@ -16,6 +16,8 @@ const MAX_NOTE = 20000;
 const MAX_ADDRESS = 254;
 const MAX_QUERY = 100;
 const SEARCH_DEBOUNCE_MS = 250;
+// The directory did not answer in time: it is asked once more.
+const PARTIAL_AGAIN_MS = 1000;
 const AVATAR_SIZE = 32;
 const LENGTH_MINUTES = 30;
 // The calendar service shows a new event a little later.
@@ -99,6 +101,8 @@ function peopleField(changed) {
   let rows = [];
   let active = -1;
   let timer = null;
+  // The text already searched once more after a partial answer.
+  let again = null;
 
   const chips = el("div", "calendar-chips");
   const input = el("input", "picker-input calendar-input");
@@ -202,12 +206,14 @@ function peopleField(changed) {
     clearTimeout(timer);
     drawRows();
     const text = typed();
-    if (!text || text.length > MAX_QUERY || found.text === text) return;
+    if (!text || text.length > MAX_QUERY || (found.text === text && !found.partial)) return;
     timer = setTimeout(async () => {
       let answer;
       try {
-        const { people } = await api("GET", `/api/people?q=${encodeURIComponent(text)}`);
-        answer = { text, people, said: people.length === 0 ? "No results" : "" };
+        const { people, partial } = await api("GET", `/api/people?q=${encodeURIComponent(text)}`);
+        const more = Boolean(partial) && again !== text;
+        const said = more ? "Still searching the directory…" : people.length === 0 ? "No results" : "";
+        answer = { text, people, said, partial: more };
       } catch (error) {
         app.failed(error);
         const said = error.status === 404 ? "Search is not available." : "Search failed.";
@@ -216,6 +222,9 @@ function peopleField(changed) {
       if (text !== typed()) return;
       found = answer;
       drawRows();
+      if (!answer.partial) return;
+      again = text;
+      setTimeout(() => text === typed() && search(), PARTIAL_AGAIN_MS);
     }, SEARCH_DEBOUNCE_MS);
   }
 
@@ -411,17 +420,14 @@ export function openCreate(page, { slot, from } = {}) {
   startDay.addEventListener("input", moveEnd);
   startTime.addEventListener("input", moveEnd);
 
-  // The try that was clearly not sent: the same content goes again under the same id.
-  let last = { content: null, id: null };
-
   async function send() {
     if (performance.now() - openedAt < ARM_MS || sending) return false;
     const form = readForm();
     const { problem, payload } = payloadOf(form, people.leftover());
     if (problem) return say(problem);
-    const content = JSON.stringify(payload);
-    if (content !== last.content) last = { content, id: sendId() };
-    const { id } = last;
+    // A new id on every tap: the server keeps the answer of an id, a "not sent" too. An unclear
+    // answer closes the form, and its details come back only under a new id.
+    const id = sendId();
     sending = { id, title: payload.title };
     putNotice({ id, form });
     fields.disabled = true;

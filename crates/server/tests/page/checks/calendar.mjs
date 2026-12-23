@@ -50,10 +50,18 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   let create = () => ({ status: 201, body: { id: "new" } });
   let respond = () => ({ status: 201, body: { id: "new" } });
   mock.route("GET", "/api/calendar", (call) => list(call));
-  mock.route("GET", /^\/api\/calendar\/([^/]+)$/, () => ({ body: { ...DETAILS, ...details } }));
+  mock.route("GET", "/api/calendar/event", () => ({ body: { ...DETAILS, ...details } }));
   mock.route("GET", "/api/people", (call) => search(call));
-  mock.route("POST", "/api/calendar", (call) => create(call));
-  mock.route("POST", /^\/api\/calendar\/([^/]+)\/response$/, (call) => respond(call));
+  // As send_once: a repeated id gets the answer of the first, a "not sent" too.
+  const once = (answer) => {
+    const known = new Map();
+    return (call) => {
+      if (!known.has(call.body.id)) known.set(call.body.id, Promise.resolve(answer(call)));
+      return known.get(call.body.id);
+    };
+  };
+  mock.route("POST", "/api/calendar", once((call) => create(call)));
+  mock.route("POST", "/api/calendar/response", once((call) => respond(call)));
 
   const wait = (ms) => page.ev((time) => new Promise((resolve) => setTimeout(resolve, time)), ms);
   const go = async (hash) => {
@@ -123,7 +131,8 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
 
   // Where it stands, and that looking writes nothing.
   const standup = december("Standup", 23, "09:00", "09:15", { join_url: JOIN, online: true, series: true, master: "m1" });
-  const review = december("Design review", 23, "10:00", "11:00", { join_url: JOIN, response: "none", location: "Room 4" });
+  // Graph ids hold `/`, `+` and `=`.
+  const review = december("Design review", 23, "10:00", "11:00", { id: "AAMk/r+v==", join_url: JOIN, response: "none", location: "Room 4" });
   events = [
     standup,
     review,
@@ -423,7 +432,13 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   await click(".calendar-block-open", "Design review");
   await click(".calendar-reply", "Accept");
   await quiet();
-  check("an answer button does nothing at once", writes().length === 0);
+  const opened = lines();
+  check("an answer button does nothing at once", opened.every(({ line }) => line.startsWith("GET ")));
+  check(
+    "the details are asked with the id in the query, slashes and all",
+    opened.some(({ line }) => line === `GET /api/calendar/event?id=${encodeURIComponent(review.id)}&uid=${review.uid}`),
+    opened.map(({ line }) => line),
+  );
   const slow = hold();
   respond = () => slow.held;
   await answerNow("Accept");
@@ -439,11 +454,11 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   const [accepted, ...more] = writes();
   check(
     "one tap is one answer, with every button off while it runs, also in a dialog opened anew",
-    during === "off,off,off" && anew === "off,off,off" && more.length === 0 && accepted.line === `POST /api/calendar/${review.id}/response`,
+    during === "off,off,off" && anew === "off,off,off" && more.length === 0 && accepted.line === "POST /api/calendar/response",
     [during, anew, more],
   );
   const { id: firstId, ...rest } = accepted.body;
-  check("what is sent", /^[0-9a-f]{32}$/.test(firstId) && JSON.stringify(rest) === JSON.stringify({ response: "accept", notify: true, uid: review.uid }), accepted.body);
+  check("what is sent", /^[0-9a-f]{32}$/.test(firstId) && JSON.stringify(rest) === JSON.stringify({ event: review.id, response: "accept", notify: true, uid: review.uid }), accepted.body);
   check("it is told, and shown before the calendar service has it", (await toast()) === "Accepted" && (await states()) === "off,on,on", [await toast(), await states()]);
   await close();
   await reload();
@@ -466,7 +481,7 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   const series = writes();
   check(
     "a whole series is accepted or declined, by its own id",
-    occurrence === "off,on,on" && whole === "on,-,on" && series.length === 1 && series[0].line === "POST /api/calendar/m1/response" && series[0].body.uid === null,
+    occurrence === "off,on,on" && whole === "on,-,on" && series.length === 1 && series[0].line === "POST /api/calendar/response" && series[0].body.event === "m1" && series[0].body.uid === null,
     [occurrence, whole, series],
   );
   events = [december("Interview", 23, "10:00", "11:00", { response: "none", series: true, master: "m2" })];
@@ -486,7 +501,9 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
     await answerNow("Tentative");
     await quiet();
     const all = lines();
-    tries.push(all.find(({ line }) => line.startsWith("POST")).body.id);
+    const sent = all.find(({ line }) => line.startsWith("POST")).body;
+    tries.push(sent.id);
+    if (tries.length === 1) check("one occurrence is answered without its uid, never by the series'", sent.event !== "m2" && sent.uid === null, sent);
     const told = stays ? await text(".calendar-problem") : await toast();
     const loaded = all.some(({ line }) => line.startsWith("GET /api/calendar?"));
     check(`an answer: ${name}`, tried(all) === 1 && (await isOpen()) === stays && told === message && (stays || loaded), [tried(all), told, loaded]);
@@ -606,6 +623,26 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   await quiet();
   const kept = await texts(".calendar-people-row");
   check("a late answer of the search is dropped", early === 0 && kept.length === 1 && kept[0].includes("akim2@example.com"), [early, kept]);
+  let partial = true;
+  const partialAsked = [];
+  search = ({ url }) => {
+    partialAsked.push(url.searchParams.get("q"));
+    const body = partial ? { people: [], partial: true } : { people: [PEOPLE[0]], partial: false };
+    partial = false;
+    return { body };
+  };
+  await set(PERSON, "kim");
+  await wait(300);
+  await quiet();
+  const still = await text(".calendar-people-list");
+  await wait(1300);
+  await quiet();
+  const afterwards = await texts(".calendar-people-row");
+  check(
+    "a partial answer says so and asks once more",
+    still === "Still searching the directory…" && partialAsked.join() === "kim,kim" && afterwards.length === 1 && afterwards[0].includes("alex.kim@example.com"),
+    [still, partialAsked, afterwards],
+  );
   const says = [];
   for (const status of [404, 502]) {
     search = () => ({ status, body: { error: status === 404 ? "not found" : "teams" } });
@@ -648,7 +685,7 @@ export default async function ({ mock, page, check, quiet, hold, start }) {
   await set(".calendar-note", "With notes");
   await send();
   const retried = writes().map(({ body }) => body.id);
-  check("the same content goes again under its id, a changed one under a new one", signedOut === "Not sent: Teams is not signed in." && retried[0] === createId && retried.length === 2 && retried[1] !== createId, [signedOut, retried]);
+  check("after a clear \"not sent\" every tap has a new id, so a try again can work", signedOut === "Not sent: Teams is not signed in." && retried.length === 2 && new Set([createId, ...retried]).size === 3, [signedOut, retried]);
   create = () => ({ status: 201, body: { id: "new" } });
   await click(".calendar-check", "All day");
   await set(field("End date"), "2027-07-02");
