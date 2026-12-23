@@ -249,7 +249,11 @@ async fn message(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
 /// `GET /api/mail/body?id=`: the body as its own document, under `BODY_HEADERS`.
 async fn body(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
     match read_message(&state, &uri).await {
-        Ok(mail) => (BODY_HEADERS, body_document(&mail)).into_response(),
+        // Parsing a hostile body can take a while: never on a worker of the runtime.
+        Ok(mail) => match tokio::task::spawn_blocking(move || body_document(&mail)).await {
+            Ok(document) => (BODY_HEADERS, document).into_response(),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "mail"),
+        },
         Err(answer) => answer,
     }
 }
@@ -261,7 +265,7 @@ fn body_document(mail: &MailMessage) -> String {
     } else if let Some(html) = inert(&mail.body) {
         return format!("{BASE}{html}");
     } else {
-        plain = store::plain_text(&mail.body);
+        plain = agent_source::mail_text(&mail.body);
         &plain
     };
     let text: String = body
@@ -331,9 +335,9 @@ const STRIPPED_ATTRIBUTES: [&str; 3] = ["srcset", "imagesrcset", "ping"];
 /// [`inert_once`] until its output stops changing; `None` when it still changes after
 /// [`INERT_ROUNDS`], as a serialisation that parses into something else would.
 fn inert(html: &str) -> Option<String> {
-    let mut out = inert_once(html);
+    let mut out = inert_once(html)?;
     for _ in 0..INERT_ROUNDS {
-        let next = inert_once(&out);
+        let next = inert_once(&out)?;
         if next == out {
             return Some(out);
         }
@@ -343,8 +347,8 @@ fn inert(html: &str) -> Option<String> {
 }
 
 /// The mail's HTML without [`STRIPPED`] elements and attributes, parsed as a browser would.
-fn inert_once(html: &str) -> String {
-    let mut document = scraper::Html::parse_document(html);
+fn inert_once(html: &str) -> Option<String> {
+    let mut document = parse_bounded(html)?;
     let ids: Vec<_> = document.tree.nodes().map(|node| node.id()).collect();
     for id in ids {
         let Some(mut node) = document.tree.get_mut(id) else {
@@ -365,7 +369,66 @@ fn inert_once(html: &str) -> String {
             })
             .collect();
     }
-    document.html()
+    let out = document.html();
+    (out.len() <= MAX_GROWTH * html.len() + 4096).then_some(out)
+}
+
+/// html5ever is quadratic on some shapes (deep nesting, many unclosed `<b>` reopened for each
+/// line): past these the mail is shown as text instead.
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NODES: usize = 25_000;
+const MAX_FORMATTING_TAGS: usize = 2_000;
+const MAX_GROWTH: usize = 4;
+const PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// Small enough that one chunk cannot grow the tree far past `MAX_NODES`.
+const PARSE_CHUNK: usize = 1024;
+/// The elements html5ever opens again for each new text: they bound what one chunk can add.
+const FORMATTING: [&str; 14] = [
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
+/// Start tags of [`FORMATTING`] elements, counted on the text: anything that looks like one.
+fn formatting_tags(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    html.match_indices('<')
+        .filter(|(at, _)| {
+            let rest = &bytes[at + 1..];
+            FORMATTING.iter().any(|tag| {
+                rest.len() > tag.len()
+                    && rest[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+                    && matches!(
+                        rest[tag.len()],
+                        b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r' | 0x0c
+                    )
+            })
+        })
+        .count()
+}
+
+/// The parsed document, or `None` past one of the limits above.
+fn parse_bounded(html: &str) -> Option<scraper::Html> {
+    use html5ever::tendril::{StrTendril, TendrilSink};
+    if html.len() > MAX_BODY_BYTES || formatting_tags(html) > MAX_FORMATTING_TAGS {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let sink = scraper::HtmlTreeSink::new(scraper::Html::new_document());
+    let mut parser = html5ever::driver::parse_document(sink, Default::default());
+    let mut rest = html;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(PARSE_CHUNK);
+        while !rest.is_char_boundary(end) {
+            end += 1;
+        }
+        let (chunk, tail) = rest.split_at(end);
+        parser.process(StrTendril::from_slice(chunk));
+        rest = tail;
+        let nodes = parser.tokenizer.sink.sink.0.borrow().tree.nodes().count();
+        if nodes > MAX_NODES || started.elapsed() > PARSE_BUDGET {
+            return None;
+        }
+    }
+    Some(parser.finish())
 }
 
 /// `attachment` with an ASCII `filename` for old clients and the real name in `filename*`.
@@ -817,6 +880,64 @@ mod tests {
                 && !html.contains("srcset")
                 && !html.contains("input"),
             "{html}"
+        );
+    }
+
+    fn text_mail(body: &str) -> MailMessage {
+        MailMessage {
+            html: true,
+            body: body.to_owned(),
+            ..MailMessage::default()
+        }
+    }
+
+    #[test]
+    fn a_mail_that_would_take_the_parser_down_comes_back_fast_as_text() {
+        let open = (0..1_500)
+            .map(|i| format!("<b id=b{i}>"))
+            .collect::<String>();
+        let shapes = [
+            "<div>".repeat(200_000),
+            format!("<p>{open}{}", "<div>x</div>".repeat(80_000)),
+            format!(
+                "<p>{}{}",
+                (0..3_000)
+                    .map(|i| format!("<b id=b{i}>"))
+                    .collect::<String>(),
+                "<div>x</div>".repeat(10)
+            ),
+            format!("<p>{}</p>", "x".repeat(MAX_BODY_BYTES)),
+        ];
+        for shape in shapes {
+            let started = std::time::Instant::now();
+            let served = body_document(&text_mail(&shape));
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert!(served.len() < shape.len() + 1024, "{}", served.len());
+            assert!(
+                served.starts_with(&format!("{BASE}<pre ")),
+                "served as text"
+            );
+        }
+    }
+
+    #[test]
+    fn the_text_fallback_reads_well_and_is_escaped() {
+        let mail = text_mail(
+            "<head><style>p{}</style></head><pre>one\n\n\n\ntwo &lt;b&gt;</pre><script>x()</script>",
+        );
+        let text = agent_source::mail_text(&mail.body);
+        assert_eq!(text, "one\n\ntwo <b>");
+        let plain = text_mail("<plaintext><b>raw</b> & more");
+        assert_eq!(agent_source::mail_text(&plain.body), "raw & more");
+        // The same text as `body_document` serves when parsing gives up, escaped.
+        let fallback = body_document(&MailMessage {
+            html: false,
+            body: text,
+            ..MailMessage::default()
+        });
+        assert!(
+            fallback.contains("one\n\ntwo &lt;b&gt;</pre>"),
+            "{fallback}"
         );
     }
 

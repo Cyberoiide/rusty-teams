@@ -28,6 +28,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ring = "0.17"
 rusqlite.workspace = true
 scraper.workspace = true
+# The parser scraper uses, driven in chunks for mail bodies (features/mail.rs).
+html5ever = "0.29"
 serde.workspace = true
 serde_json.workspace = true
 session.workspace = true
