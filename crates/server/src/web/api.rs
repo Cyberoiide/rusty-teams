@@ -369,6 +369,7 @@ pub(crate) fn refused(failure: Failure) -> Response {
         Failure::UnknownChat => not_found(),
         Failure::Teams => error(StatusCode::BAD_GATEWAY, "teams"),
         Failure::Mentions => error(StatusCode::BAD_REQUEST, "mentions"),
+        Failure::NoId => error(StatusCode::BAD_REQUEST, "id"),
     }
 }
 
@@ -388,7 +389,9 @@ pub(crate) fn sent_answer(sent: Sent) -> Response {
             json!({"id": id}).to_string(),
         )
             .into_response(),
-        Sent::No(failure @ (Failure::NotSignedIn | Failure::Mentions)) => refused(failure),
+        Sent::No(failure @ (Failure::NotSignedIn | Failure::Mentions | Failure::NoId)) => {
+            refused(failure)
+        }
         Sent::No(_) => error(StatusCode::BAD_GATEWAY, NOT_SENT),
         Sent::Maybe => error(StatusCode::GATEWAY_TIMEOUT, MAYBE_SENT),
     }

@@ -94,8 +94,8 @@ fn redirect(attempt: Attempt) -> reqwest::redirect::Action {
 }
 
 /// The client of `public_only` requests. `resolver` is [`PublicResolver`] but in tests.
-/// Behind an HTTPS proxy the proxy resolves the name of the target, so the address check does not
-/// protect there: it only sees the proxy's own name, and refuses a proxy with a private address.
+/// It ignores `HTTPS_PROXY` and the like: a proxy resolves the name of the target itself, past the
+/// address check.
 pub(crate) fn public_client<R: Resolve + 'static>(
     timeout: Duration,
     resolver: R,
@@ -105,6 +105,7 @@ pub(crate) fn public_client<R: Resolve + 'static>(
         .dns_resolver(Arc::new(resolver))
         .connector_layer(TimedConnectLayer)
         .redirect(Policy::custom(redirect))
+        .no_proxy()
         .build()
 }
 

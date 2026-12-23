@@ -337,25 +337,20 @@ impl NativeHttp {
             .get("Retry-After")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let cap = if request.public_only {
+            self.max_bytes.min(MAX_PUBLIC_BYTES)
+        } else {
+            self.max_bytes
+        };
         if request.binary && response.status().is_success() {
             let content_type = response
                 .headers()
                 .get("Content-Type")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let bytes = response.bytes().await?;
-            if bytes.len() as u64 > self.max_bytes {
-                let body = format!(
-                    "download is {} bytes, over the {} limit",
-                    bytes.len(),
-                    self.max_bytes
-                );
-                return Ok(ApiResponse {
-                    status: 413,
-                    body: Value::String(body),
-                    retry_after: None,
-                });
-            }
+            let Some(bytes) = read_capped(response, cap).await? else {
+                return Ok(too_large(cap));
+            };
             let body = json!({"base64": STANDARD.encode(&bytes), "contentType": content_type});
             return Ok(ApiResponse {
                 status,
@@ -368,7 +363,10 @@ impl NativeHttp {
             .get("Location")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let text = response.text().await?;
+        let Some(text) = read_capped(response, cap).await? else {
+            return Ok(too_large(cap));
+        };
+        let text = String::from_utf8_lossy(&text).into_owned();
         let mut body = if text.is_empty() {
             Value::Null
         } else {
@@ -389,6 +387,35 @@ impl NativeHttp {
             retry_after,
         })
     }
+}
+
+/// The download cap of a `public_only` request: its host is anyone a message names.
+const MAX_PUBLIC_BYTES: u64 = 10 * 1024 * 1024;
+
+fn too_large(cap: u64) -> ApiResponse {
+    ApiResponse {
+        status: 413,
+        body: Value::String(format!("download is over the {cap} bytes limit")),
+        retry_after: None,
+    }
+}
+
+/// The body, or `None` as soon as it is known to pass `cap`: the rest is never read.
+async fn read_capped(
+    mut response: reqwest::Response,
+    cap: u64,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    if response.content_length().is_some_and(|length| length > cap) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if (bytes.len() + chunk.len()) as u64 > cap {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
 }
 
 fn trace_token(line: &str) {
@@ -538,6 +565,32 @@ mod tests {
         let answer = http.exchange(&Request::delete(&url), None).await.unwrap();
         assert_eq!(answer.status, 200);
         assert!(server.await.unwrap().contains("content-length: 0"));
+    }
+
+    #[tokio::test]
+    async fn an_endless_download_is_refused_without_reading_it_all() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![0; 4096];
+            socket.read(&mut head).await.unwrap();
+            let start = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(start).await.unwrap();
+            let chunk = [b"1000\r\n".as_slice(), &[b'x'; 0x1000], b"\r\n"].concat();
+            let mut sent = 0;
+            // Writes until the client hangs up.
+            while socket.write_all(&chunk).await.is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let request = Request::anonymous_binary_get(&url, Vec::new());
+        let answer = http.execute(&request, None).await;
+        assert_eq!(answer.status, 413, "{:?}", answer.body);
+        assert!(server.await.unwrap() < 64 << 20);
     }
 
     /// Names nothing, so no test request leaves this machine.

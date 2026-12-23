@@ -114,6 +114,28 @@ pub async fn start_live(fake: &Arc<Fake>, config: SyncConfig) -> (SocketAddr, St
 
 pub const LIVE: &str = "/api/chats/19%3Achat%40thread.v2";
 
+/// A write to the live chat, with a fresh `id` in a JSON body that names none.
 pub async fn post(addr: SocketAddr, cookie: &str, path: &str, body: &str) -> (String, String) {
-    write(addr, "POST", &format!("{LIVE}/{path}"), cookie, body).await
+    write(
+        addr,
+        "POST",
+        &format!("{LIVE}/{path}"),
+        cookie,
+        &with_id(body),
+    )
+    .await
+}
+
+/// `body` with a fresh `id` when it is a JSON object without one: the page names each write
+/// (`send_once`). Any other body is kept as it is.
+pub fn with_id(body: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(mut map)) if !map.contains_key("id") => {
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            map.insert("id".into(), format!("test-{next}").into());
+            Value::Object(map).to_string()
+        }
+        _ => body.to_owned(),
+    }
 }
