@@ -34,14 +34,17 @@ function wait() {
 export function read() {
   if (reading) return reading;
   const before = epoch;
-  reading = api("GET", PATH)
+  const request = api("GET", PATH)
     .then((answer) => {
       if (epoch !== before) return;
       if (!answer.stale) [shown, fresh] = [answer, true];
       else if (!fresh) shown = answer;
     })
-    .finally(() => void (reading = null));
-  return reading;
+    .finally(() => {
+      if (reading === request) reading = null;
+    });
+  reading = request;
+  return request;
 }
 
 export async function save(body) {
@@ -61,6 +64,7 @@ live.push({
   handle({ data }) {
     if (data?.teams_signed_in !== false) return;
     epoch += 1;
+    reading = null;
     [shown, fresh, retryAt, retry] = [null, false, 0, RETRY_MIN_MS];
   },
 });
@@ -69,10 +73,13 @@ live.push({
 // only after a pause that doubles each time.
 function preload() {
   if (fresh || reading || Date.now() < retryAt) return;
-  read().then(
-    () => (fresh ? (retry = RETRY_MIN_MS) : wait()),
-    () => wait(),
-  );
+  const before = epoch;
+  const settled = () => {
+    if (before !== epoch) return;
+    if (fresh) retry = RETRY_MIN_MS;
+    else wait();
+  };
+  read().then(settled, settled);
 }
 
 const ours = (composer) => composer.kind === "chat" && !TOUCH.matches;

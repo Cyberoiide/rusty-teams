@@ -368,6 +368,36 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   undoLater();
 
+  // A sign-out severs both reads and saves from the next account's controls.
+  const oldRead = hold();
+  const stopOldRead = mock.route("GET", PATH, () => oldRead.held);
+  await start();
+  await openChat("c1", 1);
+  await signOut();
+  stopOldRead();
+  const stopFreshRead = answerWith(account("new_line"));
+  await ev(() => void (location.hash = "#/settings"));
+  await quiet(1);
+  oldRead.release(account("send"));
+  await quiet();
+  check("Settings reads again rather than waiting for the old login", (await control("When writing a message, press Enter to", "(node) => node?.value")) === "new_line");
+  stopFreshRead();
+
+  await start();
+  await go("#/settings");
+  const oldSave = hold();
+  const stopOldSave = mock.route("PUT", PATH, () => oldSave.held);
+  await choose("Message density", "compact");
+  await quiet(1);
+  await signOut();
+  oldSave.release(account("send", { message_density: "compact" }));
+  await quiet();
+  stopOldSave();
+  check("a save from a signed-out account leaves no stale controls", await ev(() => {
+    const chats = document.querySelector(".settings-section:nth-child(2)");
+    return !chats.querySelector("select, input") && chats.textContent.includes("The chat settings could not be read.");
+  }));
+
   // The first day of the week reaches the calendar's month.
   mock.route("GET", "/api/calendar", () => ({ body: { events: [] } }));
   await go("#/settings");

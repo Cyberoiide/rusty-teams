@@ -149,7 +149,8 @@ function chats() {
   // Not while a change is saved: its controls stay disabled until it settles and draws again.
   const draw = () => {
     const shown = chatSettings.current();
-    if (saving || !shown) return;
+    if (saving) return;
+    if (!shown) return box.replaceChildren(hint("The chat settings could not be read."));
     const change = (body) =>
       guard(async () => {
         if (saving) return;
@@ -190,8 +191,7 @@ function chats() {
     () => guard(draw),
     (error) => {
       app.failed(error);
-      if (chatSettings.current()) guard(draw);
-      else box.replaceChildren(hint("The chat settings could not be read."));
+      guard(draw);
     },
   );
   return el("div", "settings-more-section", hint("Read from your Teams account"), box, problem);
