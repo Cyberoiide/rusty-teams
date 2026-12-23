@@ -16,9 +16,9 @@ export default async function ({ mock, page, check, quiet, openChat, count }) {
   check("the token form leads to the app", await page.until(() => document.querySelector(".sidebar") !== null));
   const notice = await page.ev(() => {
     const node = document.querySelector(".sidebar-notice");
-    return [node.hidden, node.textContent, node.querySelector("a").getAttribute("href")];
+    return [node.hidden, node.querySelector("button.notice-action")?.textContent];
   });
-  check("Teams signed out: a notice links to /signin", notice.join() === "false,Sign in to Teams at /signin,/signin", notice);
+  check("Teams signed out: a notice offers the sign-in", notice.join() === "false,Sign in to Teams", notice);
 
   await openChat("c1");
   const type = (typed) =>

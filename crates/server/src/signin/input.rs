@@ -8,6 +8,11 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_KEY_BYTES: usize = 64;
 const MAX_POSITION: f64 = 100_000.0;
 const MAX_DELTA: f64 = 10_000.0;
+/// A page narrower than this gets the login drawn at its own width: Microsoft's phone layout.
+const NARROW: f64 = 700.0;
+const MIN_WIDTH: f64 = 360.0;
+const MIN_HEIGHT: f64 = 480.0;
+const MAX_HEIGHT: f64 = 1200.0;
 
 /// One JSON text message from the sign-in page.
 /// `Debug` is written by hand so neither the `Auth` token nor typed text reaches a log.
@@ -38,6 +43,11 @@ pub enum ClientMessage {
     },
     Text {
         text: String,
+    },
+    /// The size, in CSS pixels, the page has for the login.
+    Viewport {
+        width: f64,
+        height: f64,
     },
 }
 
@@ -79,6 +89,11 @@ impl fmt::Debug for ClientMessage {
             Self::Text { text } => f
                 .debug_struct("Text")
                 .field("text", &ByteCount(text))
+                .finish(),
+            Self::Viewport { width, height } => f
+                .debug_struct("Viewport")
+                .field("width", width)
+                .field("height", height)
                 .finish(),
         }
     }
@@ -133,7 +148,7 @@ pub enum KeyEvent {
 /// `scale` is `css_width / image_width`, from the frame's `metadata.deviceWidth`.
 pub fn cdp_command(message: &ClientMessage, scale: f64) -> Option<(&'static str, Value)> {
     match message {
-        ClientMessage::Auth { .. } => None,
+        ClientMessage::Auth { .. } | ClientMessage::Viewport { .. } => None,
         ClientMessage::Mouse {
             event,
             x,
@@ -204,6 +219,21 @@ pub fn cdp_command(message: &ClientMessage, scale: f64) -> Option<(&'static str,
     }
 }
 
+/// The `Emulation.setDeviceMetricsOverride` parameters for a page of `width` x `height`, or `None`
+/// when the page is wide enough for the browser's own size (or sent nonsense).
+pub fn device_metrics(width: f64, height: f64) -> Option<Value> {
+    if !(width.is_finite() && height.is_finite()) || width >= NARROW || width <= 0.0 {
+        return None;
+    }
+    Some(json!({
+        "width": width.max(MIN_WIDTH).round(),
+        "height": height.clamp(MIN_HEIGHT, MAX_HEIGHT).round(),
+        // Sharp on a phone's screen; the frames stay under the screencast's maximum size.
+        "deviceScaleFactor": 2,
+        "mobile": false,
+    }))
+}
+
 fn virtual_key_code(key: &str) -> Option<u32> {
     Some(match key {
         "Enter" => 13,
@@ -224,6 +254,31 @@ mod tests {
 
     fn parse(text: &str) -> ClientMessage {
         serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_phone_gets_its_own_width() {
+        let message = parse(r#"{"type":"viewport","width":390,"height":700}"#);
+        assert!(cdp_command(&message, 1.0).is_none());
+        assert_eq!(
+            device_metrics(390.0, 700.0),
+            Some(json!({"width": 390.0, "height": 700.0, "deviceScaleFactor": 2, "mobile": false}))
+        );
+        assert_eq!(device_metrics(320.0, 100.0).unwrap()["width"], 360.0);
+        assert_eq!(device_metrics(320.0, 100.0).unwrap()["height"], 480.0);
+        assert_eq!(device_metrics(500.0, 9000.0).unwrap()["height"], 1200.0);
+        for (width, height) in [
+            (700.0, 800.0),
+            (1440.0, 900.0),
+            (f64::NAN, 1.0),
+            (0.0, 800.0),
+        ] {
+            assert_eq!(device_metrics(width, height), None, "{width}x{height}");
+        }
+        assert_eq!(
+            format!("{message:?}"),
+            "Viewport { width: 390.0, height: 700.0 }"
+        );
     }
 
     #[test]
