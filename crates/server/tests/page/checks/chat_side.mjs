@@ -271,8 +271,16 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
     return [Math.round(box.left), Math.round(box.top), Math.round(box.width), Math.round(box.height), back.getClientRects().length > 0, back.getAttribute("aria-label")];
   });
   check("on a phone the details fill the screen with a back arrow", phone.join() === "0,0,390,844,true,Back", phone);
+  await quiet();
+  mock.take();
+  mock.arrive("c1");
+  await quiet();
+  const reads = () => mock.take().filter(({ line }) => line === "POST /api/chats/c1/read").length;
+  check("a message that arrives under the phone panel is not marked read", reads() === 0);
   await click(".chat-side-details .chat-side-panel-back");
   check("the back arrow closes them", !(await seen(".chat-side-details")) && (await seen(".conversation")));
+  await quiet();
+  check("and then the chat is read once", reads() === 1);
   await page.size(1440, 900);
   await quiet();
 
@@ -306,7 +314,12 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   check("and says when none match", (await search("zzz"))[2] === "No lines match.");
   const stored = await page.ev(() => JSON.stringify({ ...localStorage, ...sessionStorage }) + location.href);
   check("the transcript is kept nowhere but on the screen", !stored.includes("Budget") && !stored.includes("morning"));
+  await quiet();
+  mock.take();
   await click(".chat-side-recap-back");
+  await quiet();
+  const back = mock.take();
+  check("Back shows the list drawn before", onlyReads(back) && !back.some(({ line }) => line === "GET /api/chats/mt/recaps"), back);
   await page.ev(() => document.querySelectorAll(".chat-side-recap-row")[1].click());
   await quiet();
   check("a transcript without access says so", (await page.ev(() => document.querySelector(".chat-side-recap").textContent)).includes("Transcript not available: no access"));

@@ -1,7 +1,10 @@
 //! Meeting recaps of a chat: the recordings, and one with its transcript. Meeting content: never
-//! logged, never stored, never kept in memory, and every answer says `no-store`.
+//! logged or stored, and every answer says `no-store`. Only the list of recordings (ids, names,
+//! recording URLs) is kept in memory for a few minutes; a transcript never is.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -11,10 +14,10 @@ use chatsvc::{Occurrence, Recap, RecordingDetails, TranscriptError, TranscriptTu
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use super::{demo, no_store};
+use super::demo;
 use crate::web::WebState;
 use crate::web::api::{error, json, not_found, refused, time};
-use crate::web::teams::Failure;
+use crate::web::teams::{Failure, lock};
 
 /// Why a recap has no transcript: `"none"`, `"no access"` or `"failed"`.
 type Transcript = std::result::Result<Vec<TranscriptTurn>, &'static str>;
@@ -87,6 +90,31 @@ fn recap_failed(what: &str, problem: &TranscriptError) -> Response {
     }
 }
 
+/// How long the recordings of a chat are kept: listing them pages through the whole meeting chat.
+const OCCURRENCES_FRESH: Duration = Duration::from_secs(5 * 60);
+
+/// The recordings of each chat as last listed: ids, names and recording URLs, never a transcript.
+#[derive(Default)]
+struct Occurrences(Mutex<HashMap<String, (Instant, Vec<Occurrence>)>>);
+
+async fn occurrences(
+    state: &WebState,
+    recap: &Recap<'_>,
+    chat_id: &str,
+) -> std::result::Result<Vec<Occurrence>, TranscriptError> {
+    let kept = state.ext::<Occurrences>();
+    if let Some((at, found)) = lock(&kept.0).get(chat_id)
+        && at.elapsed() < OCCURRENCES_FRESH
+    {
+        return Ok(found.clone());
+    }
+    let found = recap.occurrences(chat_id).await?;
+    let mut kept = lock(&kept.0);
+    kept.retain(|_, (at, _)| at.elapsed() < OCCURRENCES_FRESH);
+    kept.insert(chat_id.to_owned(), (Instant::now(), found.clone()));
+    Ok(found)
+}
+
 /// `GET /api/chats/{id}/recaps`: the recordings of a meeting chat, newest first.
 pub(super) async fn list(
     State(state): State<Arc<WebState>>,
@@ -96,18 +124,18 @@ pub(super) async fn list(
         Ok(demo::occurrences(&chat_id, Utc::now()))
     } else {
         let Some(session) = state.session.get() else {
-            return no_store(refused(Failure::NotSignedIn));
+            return refused(Failure::NotSignedIn);
         };
-        Recap::new(session).occurrences(&chat_id).await
+        occurrences(&state, &Recap::new(session), &chat_id).await
     };
-    no_store(match occurrences {
+    match occurrences {
         Ok(occurrences) => {
             let recaps: Vec<Value> = occurrences.iter().map(recap_json).collect();
             json(json!({ "recaps": recaps }))
         }
         Err(TranscriptError::NoRecording) => json(json!({ "recaps": [] })),
         Err(problem) => recap_failed("recaps", &problem),
-    })
+    }
 }
 
 /// `GET /api/chats/{id}/recaps/{mid}`: one recording, `mid` the id of its message, with its
@@ -116,14 +144,14 @@ pub(super) async fn one(
     State(state): State<Arc<WebState>>,
     Path((chat_id, message_id)): Path<(String, String)>,
 ) -> Response {
-    no_store(if state.demo {
+    if state.demo {
         demo_one(&chat_id, &message_id)
     } else {
         match state.session.get() {
-            Some(session) => live_one(&Recap::new(session), &chat_id, &message_id).await,
+            Some(session) => live_one(&state, &Recap::new(session), &chat_id, &message_id).await,
             None => refused(Failure::NotSignedIn),
         }
-    })
+    }
 }
 
 fn demo_one(chat_id: &str, message_id: &str) -> Response {
@@ -143,8 +171,13 @@ fn demo_one(chat_id: &str, message_id: &str) -> Response {
     json(details_json(occurrence, &details, transcript))
 }
 
-async fn live_one(recap: &Recap<'_>, chat_id: &str, message_id: &str) -> Response {
-    let occurrences = match recap.occurrences(chat_id).await {
+async fn live_one(
+    state: &WebState,
+    recap: &Recap<'_>,
+    chat_id: &str,
+    message_id: &str,
+) -> Response {
+    let occurrences = match occurrences(state, recap, chat_id).await {
         Ok(occurrences) => occurrences,
         Err(TranscriptError::NoRecording) => return not_found(),
         Err(problem) => return recap_failed("recaps", &problem),

@@ -9,6 +9,9 @@ import { toast } from "../../ui.js";
 import { closePanel, openKind, openPanel } from "./panel.js";
 import { UNCLEAR, chatPath, guarded } from "./shared.js";
 
+// On a touch screen Return makes a new line and only Send sends, as in composer.js.
+const TOUCH = window.matchMedia("(pointer: coarse)");
+
 export const KIND = "copilot";
 const NAME = "Copilot";
 const SUGGESTIONS = ["What decisions were made?", "What are open items?", "Summarize this chat"];
@@ -99,7 +102,7 @@ export function openCopilot(chat, mark) {
   input.addEventListener(
     "keydown",
     guarded((event) => {
-      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229 || TOUCH.matches) return;
       event.preventDefault();
       ask(input.value, true);
     }),

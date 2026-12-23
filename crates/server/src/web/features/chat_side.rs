@@ -13,7 +13,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::CACHE_CONTROL;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::middleware::map_response;
 use axum::response::Response;
 use axum::routing::{get, post};
 use chatsvc::{MessageEvent, PinnedMessage, RealtimeEvent, StatusKind};
@@ -25,13 +26,18 @@ use teams_core::{Availability, BoxFuture, CoreEvent, ImageKind, PersonProfile, R
 use super::composer::{copilot_refused, plain_text};
 use super::for_engines;
 use super::message_content;
-use crate::web::api::{changed, error, failed, json, not_found, refused, time, write_failed};
+use crate::web::api::{
+    changed, error, failed, json, not_found, query, refused, time, write_failed,
+};
 use crate::web::spans::segment;
 use crate::web::teams::{Failure, lock};
 use crate::web::{Change, WebState};
 
 /// The messages the Shared tab looks through: `ITEM_SCAN_LIMIT` of the desktop.
 const SHARED_SCAN_LIMIT: usize = 5000;
+/// Messages read at a time when `/shared` has a `limit`.
+const SHARED_PAGE: usize = 200;
+const MAX_SHARED_LIMIT: usize = 50;
 const MAX_PERSON_ID_BYTES: usize = 512;
 const MAX_PROMPT_CHARS: usize = 2000;
 
@@ -46,6 +52,7 @@ impl super::Feature for Feature {
             .route("/api/chats/{id}/recaps", get(recaps::list))
             .route("/api/chats/{id}/recaps/{mid}", get(recaps::one))
             .route("/api/chats/{id}/copilot", post(copilot))
+            .layer(map_response(no_store))
     }
 
     fn demo(&self, state: &Arc<WebState>) -> store::Result<()> {
@@ -112,59 +119,100 @@ fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
     Some(state.engine.get()?.clone())
 }
 
-/// Meeting content and Copilot answers stay out of every cache on the way.
-fn no_store(mut answer: Response) -> Response {
+/// Meeting content, Copilot answers, cards and what a chat holds stay out of every cache on the
+/// way: every answer of this feature.
+async fn no_store(mut answer: Response) -> Response {
     answer
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     answer
 }
 
-/// `GET /api/chats/{id}/shared`: the files, links and pictures of the stored messages, newest
-/// first, as `shared_items` of crates/app-base/src/channel_files.rs finds them.
-async fn shared(State(state): State<Arc<WebState>>, Path(chat_id): Path<String>) -> Response {
+/// `GET /api/chats/{id}/shared?limit=<1..=50>`: the files, links and pictures of the stored
+/// messages, newest first, as `shared_items` of crates/app-base/src/channel_files.rs finds them.
+/// With `limit`, each list holds at most that many and the scan stops once all three are full.
+async fn shared(
+    State(state): State<Arc<WebState>>,
+    Path(chat_id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let limit = match query(&uri, "limit").map(|text| text.parse::<usize>()) {
+        None => usize::MAX,
+        Some(Ok(limit @ 1..=MAX_SHARED_LIMIT)) => limit,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "limit"),
+    };
     match state.store.chat(&chat_id) {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(),
         Err(problem) => return failed(problem),
     }
-    let mut records = match state.store.messages(&chat_id, None, SHARED_SCAN_LIMIT) {
-        Ok(records) => records,
-        Err(problem) => return failed(problem),
+    // shortcut: pages split at a time, so messages of the same millisecond at a page edge may be
+    // missed with `limit`; page by id too if that ever matters.
+    let page = if limit == usize::MAX {
+        SHARED_SCAN_LIMIT
+    } else {
+        SHARED_PAGE
     };
-    records.retain(|record| !record.deleted);
-    records.sort_by_key(|record| std::cmp::Reverse(record.created_at));
     let (mut files, mut links, mut pictures) = (Vec::new(), Vec::new(), Vec::new());
-    for record in &records {
-        let from = |mut item: Value| {
-            item["message_id"] = json!(record.message_id);
-            item["at"] = json!(time(record.created_at));
-            item["author"] = json!(record.sender_name);
-            item
+    let (mut before, mut scanned) = (None, 0);
+    while scanned < SHARED_SCAN_LIMIT
+        && (files.len() < limit || links.len() < limit || pictures.len() < limit)
+    {
+        let mut records = match state.store.messages(&chat_id, before, page) {
+            Ok(records) => records,
+            Err(problem) => return failed(problem),
         };
-        if let Value::Array(found) = message_content::files(record) {
-            files.extend(found.into_iter().map(from));
+        let full = records.len() == page;
+        scanned += records.len();
+        before = records.first().map(|record| record.created_at);
+        records.retain(|record| !record.deleted);
+        records.sort_by_key(|record| std::cmp::Reverse(record.created_at));
+        for record in &records {
+            add_shared(record, &mut files, &mut links, &mut pictures);
         }
-        // `public_links` gives http and https links only, each once.
-        links.extend(
-            teams_core::public_links(record)
-                .into_iter()
-                .map(|url| from(json!({ "url": url }))),
-        );
-        pictures.extend(
-            teams_core::images(record)
-                .into_iter()
-                .filter(|image| image.kind() == ImageKind::Inline && image.video_url().is_none())
-                .map(|image| {
-                    from(json!({
-                        "src": picture_src(record, &image.id),
-                        "width": image.width,
-                        "height": image.height,
-                    }))
-                }),
-        );
+        if !full || before.is_none() {
+            break;
+        }
+    }
+    for list in [&mut files, &mut links, &mut pictures] {
+        list.truncate(limit);
     }
     json(json!({ "files": files, "links": links, "pictures": pictures }))
+}
+
+fn add_shared(
+    record: &MessageRecord,
+    files: &mut Vec<Value>,
+    links: &mut Vec<Value>,
+    pictures: &mut Vec<Value>,
+) {
+    let from = |mut item: Value| {
+        item["message_id"] = json!(record.message_id);
+        item["at"] = json!(time(record.created_at));
+        item["author"] = json!(record.sender_name);
+        item
+    };
+    if let Value::Array(found) = message_content::files(record) {
+        files.extend(found.into_iter().map(from));
+    }
+    // `public_links` gives http and https links only, each once.
+    links.extend(
+        teams_core::public_links(record)
+            .into_iter()
+            .map(|url| from(json!({ "url": url }))),
+    );
+    pictures.extend(
+        teams_core::images(record)
+            .into_iter()
+            .filter(|image| image.kind() == ImageKind::Inline && image.video_url().is_none())
+            .map(|image| {
+                from(json!({
+                    "src": picture_src(record, &image.id),
+                    "width": image.width,
+                    "height": image.height,
+                }))
+            }),
+    );
 }
 
 /// The address `api::image` serves a picture of a message at.
@@ -318,7 +366,7 @@ async fn copilot(
     Path(chat_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    no_store(ask_copilot(&state, &chat_id, &body).await)
+    ask_copilot(&state, &chat_id, &body).await
 }
 
 async fn ask_copilot(state: &WebState, chat_id: &str, body: &[u8]) -> Response {
@@ -404,6 +452,39 @@ mod tests {
         assert!(at(&shared["links"][0]) > at(&files[0]));
         let unknown = status(addr, "/api/chats/nope/shared", &cookie).await;
         assert!(unknown.starts_with("http/1.1 404"), "{unknown}");
+    }
+
+    /// With a limit the scan goes back page by page until each list is full, and no further.
+    #[tokio::test]
+    async fn chat_side_shared_with_a_limit_pages_back_to_the_oldest_file() {
+        let store = crate::web::testing::demo_store();
+        demo::add(&store).unwrap();
+        // 450 newer plain messages: the file is three pages back.
+        let plain_id = format!("{}-3", demo::CHAT_ID);
+        let plain = store
+            .messages_by_id(demo::CHAT_ID, std::slice::from_ref(&plain_id))
+            .unwrap()
+            .remove(&plain_id)
+            .unwrap();
+        let newer: Vec<MessageRecord> = (0..450)
+            .map(|index| MessageRecord {
+                message_id: format!("plain-{index}"),
+                created_at: chrono::Utc::now() + chrono::Duration::seconds(index),
+                ..plain.clone()
+            })
+            .collect();
+        crate::demo::save_messages(&store, &newer).unwrap();
+        let (addr, cookie) = crate::web::testing::start(store).await;
+        let shared = get_json(addr, &format!("{}?limit=1", chat_path("shared")), &cookie).await;
+        assert_eq!(shared["files"].as_array().unwrap().len(), 1);
+        assert_eq!(shared["files"][0]["name"], "Standup agenda.pptx");
+        assert_eq!(shared["links"].as_array().unwrap().len(), 1);
+        assert_eq!(shared["pictures"].as_array().unwrap().len(), 1);
+        for bad in ["0", "51", "x"] {
+            let path = format!("{}?limit={bad}", chat_path("shared"));
+            let answer = status(addr, &path, &cookie).await;
+            assert!(answer.starts_with("http/1.1 400"), "{bad}: {answer}");
+        }
     }
 
     #[tokio::test]

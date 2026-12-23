@@ -151,7 +151,7 @@ export function openDetails(chat, mark) {
   });
   loadPins();
   loadInto(sharedPart, {
-    load: () => api("GET", chatPath(chat.id, "/shared")),
+    load: () => api("GET", chatPath(chat.id, "/shared?limit=3")),
     draw: (data) => sharedFiles(data || {}),
     failed: "Could not load the shared files.",
     alive: () => alive,

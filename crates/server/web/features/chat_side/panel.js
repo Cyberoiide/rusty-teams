@@ -2,9 +2,9 @@
 // time, an island right of the conversation, full screen on a phone with a back arrow.
 import { el } from "../../dom.js";
 import { app, guard } from "../../registry.js";
-import { iconButton } from "./shared.js";
+import { PHONE, iconButton } from "./shared.js";
 
-// { kind, chatId, element, onClose }
+// { kind, chatId, element, onClose, kept }: `kept` is what keepUnread was before a phone panel.
 let open = null;
 
 export const openKind = () => (open ? open.kind : null);
@@ -15,6 +15,7 @@ export function closePanel() {
   const was = open;
   open = null;
   was.element.remove();
+  if (was.kept !== null) app.conversation.keepUnread(was.kept);
   if (was.onClose) guard(was.onClose);
 }
 
@@ -35,7 +36,9 @@ export function openPanel({ kind, chatId, title, label, closeLabel, body, classN
   );
   element.setAttribute("aria-label", label);
   app.islands.append(element);
-  open = { kind, chatId, element, onClose };
+  // On a phone the panel covers the chat: what arrives meanwhile is not seen, so not read.
+  const kept = PHONE.matches ? app.conversation.keepUnread(true) : null;
+  open = { kind, chatId, element, onClose, kept };
   return element;
 }
 

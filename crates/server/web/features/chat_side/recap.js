@@ -108,9 +108,13 @@ export function recapTab(chat) {
   let closed = false;
   const element = el("div", "chat-side-recap");
   const alive = () => !closed;
+  let list = null;
+
+  // Back shows the list drawn before: listing pages through the whole meeting chat.
+  const back = () => element.replaceChildren(list);
 
   function showList() {
-    const list = el("div", "chat-side-recap-list");
+    list = el("div", "chat-side-recap-list");
     element.replaceChildren(list);
     loadInto(list, {
       load: () => api("GET", chatPath(chat.id, "/recaps")),
@@ -144,7 +148,7 @@ export function recapTab(chat) {
     const header = el(
       "header",
       "chat-side-recap-header",
-      iconButton("arrow_back", "Back", "chat-side-recap-back", showList),
+      iconButton("arrow_back", "Back", "chat-side-recap-back", back),
       el(
         "div",
         "chat-side-link-text",
@@ -167,6 +171,7 @@ export function recapTab(chat) {
     element,
     close() {
       closed = true;
+      list = null;
       element.replaceChildren();
     },
   };
