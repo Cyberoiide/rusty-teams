@@ -402,7 +402,7 @@ fn import_emoji(data_dir: &std::path::Path, file: &std::path::Path) -> Result<()
         done.refused.len()
     );
     for (name, reason) in &done.refused {
-        println!("  {name}: {reason}");
+        println!("  {name:?}: {reason}");
     }
     Ok(())
 }
