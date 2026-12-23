@@ -4,8 +4,9 @@ use std::time::Duration;
 use chatsvc::{Attendee, Calendar, NewEvent, Repeat, ShowAs, Transcripts};
 use chrono::{DateTime, Utc};
 use mcp::{
-    BusySlot, CreatedMeeting, EncodedImage, Meeting, MeetingDraft, MessageExtras,
-    PersonAvailability, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
+    BusySlot, CreatedMeeting, EncodedImage, MailAttachmentInfo, MailContent, MailItem, Meeting,
+    MeetingDraft, MessageExtras, PersonAvailability, SourceError, SourceFuture, TeamsSource,
+    Transcript, TranscriptTurn,
 };
 use store::{MessageRecord, Store};
 use teams_core::CoreEvent;
@@ -17,6 +18,9 @@ type Engine = teams_core::SyncEngine<graph::Graph>;
 
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
 const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
+const GUEST_ORG_NO_MAIL: &str = "mail is not available while a guest org is open";
+/// Elements whose text is not part of what a mail says.
+const HIDDEN_ELEMENTS: [&str; 3] = ["head", "style", "script"];
 
 pub struct AppSource {
     store: Arc<Store>,
@@ -47,6 +51,77 @@ impl AppSource {
         }
         Ok(Calendar::new(session))
     }
+
+    /// The Outlook mailbox of the open org, read-only. A guest has none there, as for the calendar.
+    fn mail_api(&self) -> Result<&graph::Graph, SourceError> {
+        let graph = self.engine()?.remote();
+        if graph.session().tenant().is_some() {
+            return Err(SourceError::Failed(GUEST_ORG_NO_MAIL.to_owned()));
+        }
+        Ok(graph)
+    }
+}
+
+fn mail_address(address: graph::MailAddress) -> String {
+    match (address.name.trim(), address.address.trim()) {
+        ("", address) => address.to_owned(),
+        (name, "") => name.to_owned(),
+        (name, address) => format!("{name} <{address}>"),
+    }
+}
+
+/// A short fixed text and the HTTP status: the Graph answer may quote the mail, so it stays out.
+fn mail_failure(what: &str, error: &graph::Error) -> SourceError {
+    // shortcut: reads the status from the error text, as agent-source does not depend on session.
+    let text = error.to_string();
+    let status = text
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.get(..3))
+        .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()));
+    SourceError::Failed(match status {
+        Some(status) => format!("{what} failed (HTTP {status})"),
+        None => format!("{what} failed"),
+    })
+}
+
+/// Mail HTML as plain text, without the text of `<head>`, `<style>` and `<script>`.
+fn mail_text(html: &str) -> String {
+    let mut html = html.to_owned();
+    for tag in HIDDEN_ELEMENTS {
+        html = without_element(&html, tag);
+    }
+    store::plain_text(&html)
+}
+
+/// Drops every `<tag ...>...</tag>`, ASCII case-insensitive; an unclosed one runs to the end.
+fn without_element(html: &str, tag: &str) -> String {
+    // ASCII lowercasing keeps every byte offset, so offsets in `lower` index `html` too.
+    let lower = html.to_ascii_lowercase();
+    let (open, close) = (format!("<{tag}"), format!("</{tag}"));
+    let mut kept = String::with_capacity(html.len());
+    let mut at = 0;
+    while let Some(found) = lower[at..].find(&open) {
+        let start = at + found;
+        let after = lower.as_bytes().get(start + open.len()).copied();
+        if !matches!(
+            after,
+            None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+        ) {
+            kept.push_str(&html[at..start + open.len()]);
+            at = start + open.len();
+            continue;
+        }
+        kept.push_str(&html[at..start]);
+        at = match lower[start..].find(&close) {
+            Some(end) => {
+                let end = start + end;
+                lower[end..].find('>').map_or(html.len(), |gt| end + gt + 1)
+            }
+            None => html.len(),
+        };
+    }
+    kept.push_str(&html[at..]);
+    kept
 }
 
 impl TeamsSource for AppSource {
@@ -247,6 +322,65 @@ impl TeamsSource for AppSource {
         })
     }
 
+    fn list_mail(
+        &self,
+        folder: String,
+        before: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> SourceFuture<'_, Vec<MailItem>> {
+        Box::pin(async move {
+            let mails = self
+                .mail_api()?
+                .mail_messages(&folder, before, limit)
+                .await
+                .map_err(|error| mail_failure("listing mail", &error))?;
+            Ok(mails
+                .into_iter()
+                .map(|mail| MailItem {
+                    id: mail.id,
+                    subject: mail.subject,
+                    from: mail.from.map(mail_address),
+                    received: mail.received,
+                    preview: mail.preview,
+                    is_read: mail.is_read,
+                    has_attachments: mail.has_attachments,
+                })
+                .collect())
+        })
+    }
+
+    fn read_mail(&self, id: String) -> SourceFuture<'_, MailContent> {
+        Box::pin(async move {
+            let mail = self
+                .mail_api()?
+                .mail_message(&id)
+                .await
+                .map_err(|error| mail_failure("reading mail", &error))?;
+            Ok(MailContent {
+                id: mail.summary.id,
+                subject: mail.summary.subject,
+                from: mail.summary.from.map(mail_address),
+                to: mail.to.into_iter().map(mail_address).collect(),
+                cc: mail.cc.into_iter().map(mail_address).collect(),
+                received: mail.summary.received,
+                text: if mail.html {
+                    mail_text(&mail.body)
+                } else {
+                    mail.body
+                },
+                attachments: mail
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| MailAttachmentInfo {
+                        name: attachment.name,
+                        size: attachment.size,
+                        content_type: attachment.content_type,
+                    })
+                    .collect(),
+            })
+        })
+    }
+
     fn transcript<'a>(&'a self, meeting_chat_id: &'a str) -> SourceFuture<'a, Transcript> {
         Box::pin(async move {
             let engine = self.engine()?;
@@ -294,7 +428,39 @@ mod tests {
     use mcp::TeamsSource;
     use store::Store;
 
-    use super::{AppSource, new_event};
+    use super::{AppSource, mail_address, mail_failure, mail_text, new_event};
+
+    #[test]
+    fn mail_errors_never_carry_the_graph_text() {
+        let error = graph::Error::Download("Subject: secret".to_owned());
+        assert_eq!(
+            mail_failure("reading mail", &error).to_string(),
+            "reading mail failed"
+        );
+    }
+
+    #[test]
+    fn mail_html_drops_head_style_and_script_text() {
+        let html = "<HTML><head><title>T</title><STYLE>p { color: red }</style></head>\
+            <body><p>Hello <b>there</b></p><script type=x>alert(1)</script>\
+            <styles-not>kept</styles-not><style>unclosed";
+        assert_eq!(mail_text(html), "Hello there kept");
+        assert_eq!(mail_text("<p>plain</p>"), "plain");
+    }
+
+    #[test]
+    fn mail_addresses_read_name_and_address() {
+        let address = |name: &str, address: &str| graph::MailAddress {
+            name: name.to_owned(),
+            address: address.to_owned(),
+        };
+        assert_eq!(
+            mail_address(address("Ada Example", "ada@example.com")),
+            "Ada Example <ada@example.com>"
+        );
+        assert_eq!(mail_address(address("", "x@example.com")), "x@example.com");
+        assert_eq!(mail_address(address("Only Name", "")), "Only Name");
+    }
 
     #[test]
     fn invitees_carry_their_name_or_fall_back_to_the_address() {
