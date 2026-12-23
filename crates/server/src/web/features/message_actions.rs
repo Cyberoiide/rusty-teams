@@ -25,8 +25,11 @@ use mcp::TeamsSource;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use store::MessageRecord;
-use teams_core::{BoxFuture, CoreEvent, Draft, MessageExtras, ReceiptState, Result, Span};
+use teams_core::{
+    BoxFuture, CoreEvent, Draft, MentionInput, MessageExtras, ReceiptState, Result, Span,
+};
 
+use super::composer::{Mention, mention_inputs};
 use super::{custom_emoji, for_engines};
 use crate::demo;
 use crate::web::api::{
@@ -233,6 +236,7 @@ pub trait Calls: Send + Sync {
         chat: &'a str,
         message: &'a str,
         html: &'a str,
+        mentions: &'a [MentionInput],
         ams: &'a [String],
     ) -> BoxFuture<'a, Result<MessageRecord>>;
     /// Keeps the quote, pictures and files of the message, as the desktop's edit does.
@@ -295,6 +299,7 @@ for_engines!(impl Calls {
         chat: &'a str,
         message: &'a str,
         html: &'a str,
+        mentions: &'a [MentionInput],
         ams: &'a [String],
     ) -> BoxFuture<'a, Result<MessageRecord>> {
         Box::pin(async move {
@@ -302,7 +307,8 @@ for_engines!(impl Calls {
                 ams_references: ams.to_vec(),
                 ..MessageExtras::default()
             };
-            self.reply_to_with_extras(chat, message, html, &[], &extras).await
+            self.reply_to_with_extras(chat, message, html, mentions, &extras)
+                .await
         })
     }
     fn edit<'a>(
@@ -482,10 +488,14 @@ struct Written {
     text: String,
     /// Names this write, so the same request arriving twice writes once.
     id: Option<String>,
+    /// Of a reply: an edit keeps those the message has and takes no new ones.
+    #[serde(default)]
+    mentions: Vec<Mention>,
 }
 
-fn written(body: &[u8]) -> std::result::Result<(String, Option<String>), Response> {
-    let Ok(Written { text, id }) = serde_json::from_slice(body) else {
+/// The HTML, the id and the mentions.
+fn written(body: &[u8]) -> std::result::Result<(String, Option<String>, Vec<Mention>), Response> {
+    let Ok(Written { text, id, mentions }) = serde_json::from_slice(body) else {
         return Err(error(StatusCode::BAD_REQUEST, "text"));
     };
     if text.trim().is_empty() || text.chars().count() > MAX_TEXT_CHARS {
@@ -494,7 +504,7 @@ fn written(body: &[u8]) -> std::result::Result<(String, Option<String>), Respons
     if id.as_ref().is_some_and(|id| id.len() > MAX_SEND_ID_BYTES) {
         return Err(error(StatusCode::BAD_REQUEST, "id"));
     }
-    Ok((html_of(&text), id))
+    Ok((html_of(&text), id, mentions))
 }
 
 /// `PUT /api/chats/{id}/messages/{mid}/reactions/{emoji}`
@@ -539,15 +549,18 @@ fn done(state: &WebState, chat_id: &str) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// `POST …/reply` `{"text", "id"}`: a new message in the chat that quotes this one.
+/// `POST …/reply` `{"text", "id", "mentions"}`: a new message in the chat that quotes this one.
 async fn reply(
     State(state): State<Arc<WebState>>,
     Path((chat_id, message_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let (html, id) = match written(&body) {
+    let (html, id, mentions) = match written(&body) {
         Ok(written) => written,
         Err(answer) => return answer,
+    };
+    let Some(mentions) = mention_inputs(&chat_id, &html, &mentions) else {
+        return error(StatusCode::BAD_REQUEST, "mentions");
     };
     if let Err(answer) = stored(&state, &chat_id, &message_id) {
         return answer;
@@ -560,7 +573,9 @@ async fn reply(
         async move {
             match custom_emoji::outgoing_html(&state, &chat_id, html).await {
                 Ok((html, ams)) => {
-                    let sent = teams.reply(&chat_id, &message_id, &html, &ams).await;
+                    let sent = teams
+                        .reply(&chat_id, &message_id, &html, &mentions, &ams)
+                        .await;
                     Sent::from(sent.map(|message| message.message_id))
                 }
                 Err(failure) => Sent::No(failure),
@@ -592,7 +607,7 @@ async fn edit(
     Path((chat_id, message_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let (html, id) = match written(&body) {
+    let (html, id, _) = match written(&body) {
         Ok(written) => written,
         Err(answer) => return answer,
     };
@@ -1517,6 +1532,29 @@ mod tests {
         .await;
         assert!(got.starts_with("HTTP/1.1 204"), "{got}");
         assert_eq!(called(&fake, "read bookmark").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reply_names_the_people_it_mentions_or_is_refused() {
+        let (addr, cookie, _store, fake) = live().await;
+        let path = format!("{LIVE}/messages/m2/reply");
+        let body = |text: &str| {
+            format!(
+                r#"{{"text":"{text}","mentions":[{{"kind":"user","id":"user-ada","text":"Ada"}}]}}"#
+            )
+        };
+        let (got, answer) = write(addr, "POST", &path, &cookie, &body("**@Ada **")).await;
+        assert!(got.starts_with("HTTP/1.1 400"), "{got}");
+        assert_eq!(answer, r#"{"error":"mentions"}"#);
+        assert!(fake.chatsvc_posts.lock().unwrap().is_empty());
+        let (got, _) = write(addr, "POST", &path, &cookie, &body("sure @Ada")).await;
+        assert!(got.starts_with("HTTP/1.1 201"), "{got}");
+        let posts = fake.chatsvc_posts.lock().unwrap();
+        assert!(
+            posts[0].1.contains("schema.skype.com/Mention"),
+            "{}",
+            posts[0].1
+        );
     }
 
     #[tokio::test]
