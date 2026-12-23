@@ -21,7 +21,6 @@ pub fn segment(text: &str) -> String {
 
 /// Spans without their message. No image has an id here, so images are left out: a message
 /// body goes through `message_body`.
-#[allow(dead_code)]
 pub fn to_json(spans: &[Span], chat_id: &str, message_id: &str) -> Value {
     with_image_ids(spans, chat_id, message_id, &HashMap::new())
 }
