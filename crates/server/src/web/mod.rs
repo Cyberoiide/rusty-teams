@@ -24,9 +24,13 @@ use std::time::Duration;
 
 use agent_source::AppSource;
 use axum::Router;
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
-use axum::http::{Method, StatusCode, Uri};
-use axum::middleware::from_fn_with_state;
+use axum::extract::Request;
+use axum::http::header::{
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rusqlite::Connection;
@@ -38,12 +42,23 @@ pub use features::chat_list::face_ids;
 pub use session::{load_or_create_token, right_token};
 pub use teams::{Core, Teams};
 
+/// A file of the page, as build.rs embeds it.
+struct Asset {
+    url: &'static str,
+    body: &'static [u8],
+    gzip: Option<&'static [u8]>,
+    kind: &'static str,
+    etag: &'static str,
+}
+
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 /// The page's own files are asked for again on each visit, so an update never mixes old and new.
 const CACHE_PAGE: &str = "no-cache";
 const CACHE_ART: &str = "public, max-age=86400";
+/// Smaller JSON answers gain less than the work costs.
+const GZIP_MIN_BYTES: usize = 1024;
 
 /// Whether Teams is signed in. A future because the real check asks the browser.
 pub type SignedIn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -197,39 +212,100 @@ fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
         );
     #[cfg(test)]
     let routes = routes.route("/api/ping", axum::routing::any(|| async { "pong" }));
-    routes.layer(from_fn_with_state(state, session::require_session))
+    routes
+        .layer(from_fn_with_state(state, session::require_session))
+        .layer(from_fn(gzip_json))
 }
 
-async fn files(method: Method, uri: Uri) -> Response {
+/// Whether the client takes gzip: `Accept-Encoding` names it, or `*`, without `q=0`.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let codings = headers.get_all(ACCEPT_ENCODING).iter();
+    let codings = codings.filter_map(|value| value.to_str().ok());
+    codings.flat_map(|value| value.split(',')).any(|coding| {
+        let mut parts = coding.split(';').map(str::trim);
+        let name = parts.next().unwrap_or_default();
+        let refused = parts.any(|part| {
+            part.strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .is_some_and(|q| q == 0.0)
+        });
+        (name.eq_ignore_ascii_case("gzip") || name == "*") && !refused
+    })
+}
+
+/// The chat list and message pages are tens of KB of JSON: 4 to 7 times less over a phone's link.
+async fn gzip_json(request: Request, next: Next) -> Response {
+    let gzip = accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    let headers = response.headers();
+    let json = headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+    if !gzip || !json || headers.contains_key(CONTENT_ENCODING) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    // Every JSON answer is built in memory, so reading it again cannot fail.
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if bytes.len() < GZIP_MIN_BYTES {
+        return Response::from_parts(parts, bytes.into());
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let packed = std::io::Write::write_all(&mut encoder, &bytes).and_then(|()| encoder.finish());
+    let Ok(packed) = packed else {
+        return Response::from_parts(parts, bytes.into());
+    };
+    parts
+        .headers
+        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts
+        .headers
+        .insert(VARY, HeaderValue::from_static("accept-encoding"));
+    parts.headers.remove(CONTENT_LENGTH);
+    Response::from_parts(parts, packed.into())
+}
+
+async fn files(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let Some((body, content_type)) = asset(uri.path()) else {
+    let Some(asset) = asset(uri.path()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let cache = if content_type.starts_with("image/") || content_type.starts_with("font/") {
+    let cache = if asset.kind.starts_with("image/") || asset.kind.starts_with("font/") {
         CACHE_ART
     } else {
         CACHE_PAGE
     };
-    (
-        [
-            (CONTENT_TYPE, content_type),
-            (CONTENT_SECURITY_POLICY, CSP),
-            (CACHE_CONTROL, cache),
-        ],
-        body,
-    )
-        .into_response()
+    let tag = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
+    let unchanged = headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|seen| tag(seen) == tag(asset.etag) || seen.trim() == "*");
+    let kept = [
+        (ETAG, asset.etag),
+        (CACHE_CONTROL, cache),
+        (VARY, "accept-encoding"),
+    ];
+    // `no-cache` asks again on each visit; an unchanged file then costs a few header bytes.
+    if unchanged {
+        return (StatusCode::NOT_MODIFIED, kept).into_response();
+    }
+    let page = [(CONTENT_TYPE, asset.kind), (CONTENT_SECURITY_POLICY, CSP)];
+    match asset.gzip.filter(|_| accepts_gzip(&headers)) {
+        Some(packed) => (kept, page, [(CONTENT_ENCODING, "gzip")], packed).into_response(),
+        None => (kept, page, asset.body).into_response(),
+    }
 }
 
-/// A file of the page and its content type, from the table build.rs writes.
-fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+/// A file of the page, from the table build.rs writes.
+fn asset(path: &str) -> Option<&'static Asset> {
     let path = if path == "/" { "/index.html" } else { path };
-    ASSETS
-        .iter()
-        .find(|(url, ..)| *url == path)
-        .map(|(_, body, content_type)| (*body, *content_type))
+    ASSETS.iter().find(|asset| asset.url == path)
 }
 
 #[cfg(test)]
@@ -309,6 +385,75 @@ mod tests {
         }
     }
 
+    /// A visit after an update downloads only the files that changed, packed when the browser
+    /// takes gzip.
+    #[tokio::test]
+    async fn page_files_come_packed_and_once() {
+        use std::io::Read;
+        let addr = start().await;
+        let (_, first, _) = testing::get(addr, "/app.js", "accept-encoding: gzip, br\r\n").await;
+        assert!(first.contains("content-encoding: gzip"), "{first}");
+        assert!(first.contains("vary: accept-encoding"), "{first}");
+        let etag = asset("/app.js").unwrap().etag;
+        assert!(first.contains(&format!("etag: {}", etag.to_ascii_lowercase())));
+        let seen = format!("if-none-match: {etag}\r\n");
+        let (again, head, body) = testing::get(addr, "/app.js", &seen).await;
+        assert!(again.starts_with("http/1.1 304"), "{again}");
+        assert!(
+            head.contains("cache-control: no-cache") && body.is_empty(),
+            "{head}"
+        );
+        let (other, ..) = testing::get(addr, "/app.css", &seen).await;
+        assert!(other.starts_with("http/1.1 200"), "{other}");
+        for refused in [
+            "",
+            "accept-encoding: gzip;q=0\r\n",
+            "accept-encoding: br\r\n",
+        ] {
+            let (_, head, body) = testing::get(addr, "/app.js", refused).await;
+            assert!(!head.contains("content-encoding"), "{refused}: {head}");
+            assert_eq!(body, asset("/app.js").unwrap().body);
+        }
+        // Pictures that are packed already stay as they are.
+        assert!(asset("/icon.png").unwrap().gzip.is_none());
+        for asset in ASSETS.iter().filter(|asset| asset.gzip.is_some()) {
+            let mut opened = Vec::new();
+            let packed = asset.gzip.unwrap();
+            flate2::read::GzDecoder::new(packed)
+                .read_to_end(&mut opened)
+                .unwrap();
+            assert_eq!(opened, asset.body, "{}", asset.url);
+        }
+    }
+
+    /// The chat list and message pages go packed; small answers do not.
+    #[tokio::test]
+    async fn json_answers_come_packed() {
+        use std::io::Read;
+        let (addr, cookie) = testing::start_demo().await;
+        let plain = testing::get_json(addr, "/api/sidebar", &cookie).await;
+        let (status, head, body) = testing::get(
+            addr,
+            "/api/sidebar",
+            &format!("{cookie}accept-encoding: gzip\r\n"),
+        )
+        .await;
+        assert!(status.starts_with("http/1.1 200"), "{status}");
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        let mut opened = Vec::new();
+        flate2::read::GzDecoder::new(&body[..])
+            .read_to_end(&mut opened)
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&opened).unwrap(), plain);
+        let small = format!("{cookie}accept-encoding: gzip\r\n");
+        let (_, head, body) = testing::get(addr, "/api/status", &small).await;
+        assert!(!head.contains("content-encoding"), "{head}");
+        serde_json::from_slice::<Value>(&body).unwrap();
+        let (status, head, _) =
+            testing::get(addr, "/api/status", "accept-encoding: gzip\r\n").await;
+        assert!(status.starts_with("http/1.1 401") && !head.contains("content-encoding"));
+    }
+
     /// The home screen app: served as a manifest, its colors the dark `--background`, its icon
     /// a file the server has.
     #[tokio::test]
@@ -320,7 +465,7 @@ mod tests {
             answer.contains("content-type: application/manifest+json"),
             "{answer}"
         );
-        let (body, _) = asset("/manifest.webmanifest").unwrap();
+        let body = asset("/manifest.webmanifest").unwrap().body;
         let manifest: serde_json::Value = serde_json::from_slice(body).unwrap();
         let theme = include_str!("../../web/theme.css");
         let background = theme
@@ -332,15 +477,15 @@ mod tests {
         assert_eq!(manifest["background_color"], background);
         assert_eq!(manifest["display"], "standalone");
         let icon = manifest["icons"][0]["src"].as_str().unwrap();
-        assert_eq!(asset(icon).map(|(_, kind)| kind), Some("image/png"));
+        assert_eq!(asset(icon).map(|asset| asset.kind), Some("image/png"));
     }
 
     /// The text of every page file with this extension, with its address.
     fn page_texts(extension: &str) -> Vec<(&'static str, &'static str)> {
         let texts: Vec<_> = ASSETS
             .iter()
-            .filter(|(url, ..)| url.ends_with(extension) && !url.starts_with("/symbols/"))
-            .map(|(url, body, _)| (*url, std::str::from_utf8(body).unwrap()))
+            .filter(|asset| asset.url.ends_with(extension) && !asset.url.starts_with("/symbols/"))
+            .map(|asset| (asset.url, std::str::from_utf8(asset.body).unwrap()))
             .collect();
         assert!(!texts.is_empty());
         texts

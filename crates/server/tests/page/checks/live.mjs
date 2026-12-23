@@ -41,7 +41,8 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   mock.tell({ type: "photos" });
   await quiet();
   calls = mock.take();
-  const asked = calls.some(({ line }) => line === "GET /api/avatars/u1");
+  // With a new query: the browser may keep the 404 of the last time.
+  const asked = calls.some(({ line }) => line.startsWith("GET /api/avatars/u1?v="));
   check("new photos are asked for, and only they", asked && calls.every(({ line }) => line.includes("/api/avatars/")), calls);
   check("the faces in the chat are drawn again", !(await page.ev(() => face.isConnected)));
 }

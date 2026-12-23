@@ -13,6 +13,8 @@ const page = document.getElementById("app");
 const TITLE_AVATAR_SIZE = 28;
 const LIST_AVATAR_SIZE = 32;
 const LIST_DEBOUNCE_MS = 300;
+// The first chats of the list are fetched ahead, once the list is drawn.
+const WARM_CHATS = 3;
 const STATUS_POLL_MS = 30000;
 // PING_EVERY in src/web/live.rs. A socket silent for two of them is dead, whatever it says.
 const PING_MS = 25000;
@@ -209,16 +211,23 @@ function createShell(status) {
   let teamsSignedIn = status.teams_signed_in;
   let listLoading = false;
   let listAgain = false;
+  let warmed = false;
 
   const sidebar = createSidebar(ownAvatar(status.me, LIST_AVATAR_SIZE));
   const composer = createComposer({
     async send(chatId, payload) {
+      // Shown at once; the composer keeps the text of one that fails.
+      if (payload.text.trim()) conversation.sending(chatId, payload.id, payload.text, status.me);
+      let answer;
       try {
-        await api("POST", `/api/chats/${encodeURIComponent(chatId)}/messages`, payload);
+        answer = await api("POST", `/api/chats/${encodeURIComponent(chatId)}/messages`, payload);
       } catch (error) {
+        conversation.failed(chatId, payload.id);
         failed(error);
         throw error;
       }
+      if (answer?.id) conversation.sent(chatId, payload.id, answer.id);
+      else conversation.failed(chatId, payload.id);
       // Not only the own message: others may have written while live updates were down.
       catchUp(chatId);
     },
@@ -247,6 +256,10 @@ function createShell(status) {
       if (stopped) return;
       sidebar.render(data.sections, conversation.current());
       conversation.listed();
+      if (!warmed) {
+        warmed = true;
+        for (const { id } of sidebar.chats().slice(0, WARM_CHATS)) conversation.prefetch(id);
+      }
     } catch (error) {
       failed(error);
     } finally {
@@ -460,6 +473,19 @@ function createShell(status) {
     root.classList.toggle("inside", parts.length > 0);
     drawRail();
     next.open(parts);
+  }
+
+  // A pointer on a row, or a finger on it: its messages are on their way before the click.
+  for (const type of ["pointerover", "pointerdown"]) {
+    sidebar.element.addEventListener(
+      type,
+      (event) => {
+        const href = event.target.closest?.(".chat-row")?.getAttribute("href") || "";
+        const [, id] = /^#\/chat\/([^/]+)$/.exec(href) || [];
+        if (id) conversation.prefetch(decodeURIComponent(id));
+      },
+      { passive: true },
+    );
   }
 
   const showChat = (id, messageId) => {
