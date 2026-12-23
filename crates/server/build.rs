@@ -68,6 +68,12 @@ fn content_type(path: &Path) -> Option<&'static str> {
         "ttf" => "font/ttf",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "json" => "application/json",
         "webmanifest" => "application/manifest+json",
         "md" => return None,
         other => panic!(

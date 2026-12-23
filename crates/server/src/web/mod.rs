@@ -207,9 +207,10 @@ async fn files(method: Method, uri: Uri) -> Response {
     let Some((body, content_type)) = asset(uri.path()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let cache = match content_type {
-        "font/ttf" | "image/svg+xml" | "image/png" => CACHE_ART,
-        _ => CACHE_PAGE,
+    let cache = if content_type.starts_with("image/") || content_type.starts_with("font/") {
+        CACHE_ART
+    } else {
+        CACHE_PAGE
     };
     (
         [
