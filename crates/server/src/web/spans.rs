@@ -29,12 +29,18 @@ pub fn to_json(spans: &[Span], chat_id: &str, message_id: &str) -> Value {
 /// The body of a stored message, its images named with the ids of `teams_core::images`, the
 /// same ids `TeamsSource::message_extras` lists.
 pub fn message_body(record: &MessageRecord) -> Value {
+    record_spans(record, &teams_core::message_spans(record))
+}
+
+/// Spans of a part of `record` (a forwarded original, say), its images named as in
+/// `message_body`.
+pub fn record_spans(record: &MessageRecord, spans: &[Span]) -> Value {
     let image_ids: HashMap<String, String> = teams_core::images(record)
         .into_iter()
         .map(|image| (image.url, image.id))
         .collect();
     with_image_ids(
-        &teams_core::message_spans(record),
+        spans,
         &record.conversation_id,
         &record.message_id,
         &image_ids,
