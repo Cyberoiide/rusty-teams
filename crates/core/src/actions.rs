@@ -1008,6 +1008,17 @@ impl<R: Remote> SyncEngine<R> {
         self.remote.set_reaction(&target, reaction_type).await
     }
 
+    /// `unset_reaction` without reading the message back, so an error is about the reaction itself.
+    pub async fn delete_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        reaction_type: &str,
+    ) -> Result<()> {
+        let target = self.message_target(conversation_id, message_id)?;
+        self.remote.unset_reaction(&target, reaction_type).await
+    }
+
     pub async fn unset_reaction(
         &self,
         conversation_id: &str,

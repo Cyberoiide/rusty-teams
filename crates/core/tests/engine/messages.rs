@@ -626,6 +626,28 @@ async fn chat_actions_call_the_remote_with_the_right_ids() {
     assert!(calls.contains(&format!("undo_soft_delete {ME} m0003")));
     assert!(!engine.sidebar().unwrap().chats[0].unread);
 }
+/// A message that cannot be read back still had its reaction taken away: no error for that.
+#[tokio::test]
+async fn deleting_a_reaction_does_not_read_the_message_back() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(1));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    fake.set_chat_messages(Vec::new());
+    engine.delete_reaction(CHAT, "m0001", "like").await.unwrap();
+    assert!(engine.unset_reaction(CHAT, "m0001", "like").await.is_err());
+    let calls = fake.calls();
+    let reads = calls
+        .iter()
+        .filter(|call| *call == "chat_message m0001")
+        .count();
+    assert_eq!(reads, 1, "only unset_reaction reads back: {calls:?}");
+    let unset = calls
+        .iter()
+        .filter(|call| *call == "unset_reaction m0001 like")
+        .count();
+    assert_eq!(unset, 2, "{calls:?}");
+}
 #[tokio::test]
 async fn local_search_finds_cached_messages_and_titles() {
     let fake = Arc::new(Fake::default());

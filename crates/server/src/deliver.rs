@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use agent_source::emoticons::base_glyph;
 use agent_source::message_html::send_html;
-use agent_source::reactions::{api_reaction, reaction_glyph};
+use agent_source::reactions::{api_reaction, own_reaction_glyph, reaction_glyph};
 use chrono::{DateTime, Utc};
 use mcp::{AgentHub, MessageAction, Outcome, Proposal, ReactionOutcome, ReactionProposal, UiEvent};
 use store::{MessageRecord, Store};
@@ -112,24 +111,25 @@ pub fn settle(
     Some(delivery)
 }
 
-/// The reaction counterpart of `settle`: true when the reaction is to be sent.
+/// The counterpart of `settle` for a change to a message: true when it is to be carried out.
 pub fn settle_reaction(
     hub: &AgentHub,
     reaction: &ReactionProposal,
     ready_at: DateTime<Utc>,
 ) -> bool {
     let (id, conversation_id) = (&reaction.id, &reaction.conversation_id);
+    let kind = reaction.action.name();
     if !reaction_still_pending(hub, reaction) {
-        log::info!("reaction {id} in {conversation_id} was replaced before sending, skipped");
+        log::info!("{kind} {id} in {conversation_id} was replaced before sending, skipped");
         return false;
     }
     if created_before_ready(reaction.created_at, ready_at) {
-        log::info!("reaction {id} in {conversation_id} was asked before sign-in, not sent");
+        log::info!("{kind} {id} in {conversation_id} was asked before sign-in, not sent");
         hub.resolve_reaction(id, ReactionOutcome::Stale);
         return false;
     }
     if !hub.resolve_reaction(id, ReactionOutcome::Accepted) {
-        log::info!("reaction {id} in {conversation_id} was replaced before sending, skipped");
+        log::info!("{kind} {id} in {conversation_id} was replaced before sending, skipped");
         return false;
     }
     true
@@ -244,8 +244,7 @@ pub fn reaction_value(emoji: &str) -> String {
     api_reaction(&reaction_glyph(emoji))
 }
 
-/// The own reaction to take back: the stored one that matches `emoji` regardless of skin tone,
-/// as the app's `own_reaction_glyph`. `None` when there is none, then nothing is sent.
+/// The own reaction to take back, `None` when there is none: then nothing is sent.
 fn own_reaction(store: &Store, reaction: &ReactionProposal, emoji: &str) -> Option<String> {
     let me = store.meta("me_user_id").ok().flatten()?;
     let record = store
@@ -255,14 +254,7 @@ fn own_reaction(store: &Store, reaction: &ReactionProposal, emoji: &str) -> Opti
         )
         .ok()?
         .remove(&reaction.message_id)?;
-    let wanted = base_glyph(&reaction_glyph(emoji));
-    teams_core::reactions(&record)
-        .into_iter()
-        .find(|own| {
-            own.user_id.as_deref() == Some(me.as_str())
-                && base_glyph(&reaction_glyph(&own.reaction_type)) == wanted
-        })
-        .map(|own| reaction_glyph(&own.reaction_type))
+    own_reaction_glyph(&teams_core::reactions(&record), emoji, Some(&me))
 }
 
 /// Carries out a change to one existing message, as the app's `agent_direct::apply_change`.
@@ -282,7 +274,7 @@ async fn react<R: Remote>(
         MessageAction::Unreact { emoji } => match own_reaction(store, reaction, emoji) {
             Some(glyph) => {
                 engine
-                    .unset_reaction(conversation_id, message_id, &api_reaction(&glyph))
+                    .delete_reaction(conversation_id, message_id, &api_reaction(&glyph))
                     .await
             }
             None => Ok(()),
@@ -309,10 +301,14 @@ async fn react<R: Remote>(
                 "{} done on {message_id} in {conversation_id}",
                 reaction.action.name()
             );
-            if !matches!(reaction.action, MessageAction::React { .. }) {
+            // An edit or delete reads the message back itself.
+            if matches!(
+                reaction.action,
+                MessageAction::Edit { .. } | MessageAction::Delete
+            ) {
                 return;
             }
-            // The reaction is set: only the cache misses it until the next sync of the message.
+            // The reaction is done: only the cache misses it until the next sync of the message.
             if let Err(error) = engine.refresh_message(conversation_id, message_id).await {
                 log::warn!("message not read after a reaction: {}", loggable(&error));
             }

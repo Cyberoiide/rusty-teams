@@ -41,7 +41,7 @@ pub struct Arguments {
     /// Folder of the cache database and the two tokens.
     #[arg(long, env = "TEAMS_SERVER_DATA")]
     data_dir: Option<PathBuf>,
-    /// Read only: the agent cannot write, react or send.
+    /// Read only: the agent cannot write, react, send, edit or delete messages, or remove reactions.
     #[arg(
         long,
         env = "TEAMS_SERVER_READ_ONLY",
