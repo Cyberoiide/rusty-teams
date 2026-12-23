@@ -220,6 +220,19 @@ export default async function ({ mock, page, check, quiet: settle, hold, start, 
   await quiet();
   const tap = [await hash(), stayed];
   check("a tap on a row still opens the chat after a list redraw", tap.join() === "#/chat/c2,true", tap);
+  // A second click on the selected row leaves it focused, without redrawing it.
+  const at = await ev((selector) => {
+    const rect = document.querySelector(selector).getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  }, rowOf("c2"));
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await page.send("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+  }
+  await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+  check("the time returns when the mouse leaves a clicked row", await page.until((selector) => {
+    const row = document.querySelector(selector);
+    return row === document.activeElement && getComputedStyle(row.querySelector(".chat-time")).visibility === "visible";
+  }, rowOf("c2")));
   await ev(() => void (location.hash = "#/"));
   await quiet();
 
