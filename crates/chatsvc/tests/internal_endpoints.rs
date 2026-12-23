@@ -34,6 +34,10 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
     ("core/src/links.rs", "link classification"),
     ("core/src/meeting_join.rs", "meeting join link parsing"),
     ("core/src/message_link.rs", "message link parsing"),
+    (
+        "server/web/features/message_actions/message_actions.js",
+        "message link the page copies",
+    ),
     ("core/src/call_event.rs", "recording link host check"),
     ("core/src/external_image.rs", "GIF host check"),
     ("app-call-model/src/agenda.rs", "demo join link"),
