@@ -1,8 +1,12 @@
 //! Writes the table of files the page may ask for (`ASSETS` in src/web/mod.rs): all of `web/`, and
 //! what the page shares with the desktop app.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 const ART: &str = "../app/assets";
 const FONTS: [&str; 4] = [
@@ -24,16 +28,52 @@ fn main() {
     files.push(("/data/emoticons.tsv".into(), art.join("emoticons.tsv")));
     files.push(("/data/emoji-en.tsv".into(), art.join("emoji/emoji-en.tsv")));
     let here = env::current_dir().unwrap();
-    let mut table = String::from("static ASSETS: &[(&str, &[u8], &str)] = &[\n");
-    for (url, path) in files {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut table = String::from("static ASSETS: &[Asset] = &[\n");
+    for (number, (url, path)) in files.into_iter().enumerate() {
         if let Some(kind) = content_type(&path) {
+            println!("cargo::rerun-if-changed={}", path.display());
             let path = here.join(path);
-            table += &format!("    ({url:?}, include_bytes!({path:?}), {kind:?}),\n");
+            let bytes = fs::read(&path).unwrap();
+            let gzip = match gzip(&bytes, kind) {
+                Some(packed) => {
+                    let file = out.join(format!("{number}.gz"));
+                    fs::write(&file, packed).unwrap();
+                    format!("Some(include_bytes!({file:?}))")
+                }
+                None => "None".to_owned(),
+            };
+            // Weak: the gzip and the plain bytes share it.
+            let etag = format!("W/\"{:016x}\"", fnv(&bytes));
+            table += &format!(
+                "    Asset {{ url: {url:?}, body: include_bytes!({path:?}), gzip: {gzip}, kind: {kind:?}, etag: {etag:?} }},\n"
+            );
         }
     }
     table += "];\n";
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("assets.rs"), table).unwrap();
+}
+
+/// The bytes packed with gzip, for text, pictures drawn as text and fonts, when that saves a tenth.
+fn gzip(bytes: &[u8], kind: &str) -> Option<Vec<u8>> {
+    let packs = kind.starts_with("text/")
+        || kind.starts_with("application/")
+        || kind == "image/svg+xml"
+        || kind == "font/ttf";
+    if !packs {
+        return None;
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(bytes).unwrap();
+    let packed = encoder.finish().unwrap();
+    (packed.len() < bytes.len() * 9 / 10).then_some(packed)
+}
+
+/// FNV-1a: the same bytes give the same tag in every build.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The files of `folder` and the folders in it, each with its address under `url`.
