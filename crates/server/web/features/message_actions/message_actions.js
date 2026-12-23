@@ -147,7 +147,12 @@ async function forward(message, ctx) {
     if (answer.maybe.length > 0) said.push(`Maybe forwarded to ${answer.maybe.map(title).join(", ")}: check before trying again.`);
     toast(said.join(" "));
   } catch (error) {
-    notDone(error);
+    // Only these answers say nothing went out; after any other the server may be forwarding still.
+    if (error.status === 400 || error.status === 503) notDone(error);
+    else {
+      app.failed(error);
+      toast("Maybe forwarded: check the chats before trying again.");
+    }
   }
 }
 
@@ -179,11 +184,13 @@ async function remove(message, ctx) {
 
 async function markUnread(message, ctx) {
   // First: the server's news of the change would have the open chat marked read again.
-  if (app.conversation.current() === ctx.chatId) app.conversation.keepUnread();
+  const here = app.conversation.current() === ctx.chatId;
+  if (here) app.conversation.keepUnread();
   try {
     await api("POST", path(ctx, message, "/unread"));
     app.refreshList();
   } catch (error) {
+    if (here && app.conversation.current() === ctx.chatId) app.conversation.keepUnread(false);
     notDone(error);
   }
 }

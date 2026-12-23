@@ -43,6 +43,9 @@ const MAX_FORWARD_TARGETS: usize = 5;
 const TYPING_EVERY: Duration = Duration::from_secs(5);
 /// How long someone shows as typing without a new signal: `REMOTE_TIMEOUT` of app-state/src/typing.rs.
 const TYPING_SHOWN: Duration = Duration::from_secs(22);
+/// The saved list is read again from Teams when a menu opens this long after: another device may
+/// have saved since.
+const SAVED_FRESH: Duration = Duration::from_secs(10 * 60);
 /// The receipts of a chat are read again from Teams at most this often while its messages are read.
 const RECEIPTS_EVERY: Duration = Duration::from_secs(60);
 /// What the box cannot write and so cannot keep. The span check in `editable_text` covers the rest.
@@ -414,10 +417,9 @@ fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
     Some(state.engine.get()?.clone())
 }
 
-/// Saved messages as Teams listed them once, with what this app saved or unsaved since. `None`
-/// until the list was read.
+/// Saved messages as Teams listed them, and when; `None` until the list was read.
 #[derive(Default)]
-struct Saved(Mutex<Option<HashSet<(String, String)>>>);
+struct Saved(Mutex<Option<(Instant, HashSet<(String, String)>)>>);
 
 /// Who types in which chat; `until` is `None` for the demo's, who never stops.
 #[derive(Default)]
@@ -688,8 +690,26 @@ async fn forward(
             Err(problem) => return failed(problem),
         }
     }
-    let Some(teams) = teams(&state) else {
+    if teams(&state).is_none() {
         return refused(Failure::NotSignedIn);
+    }
+    // Its own task: a phone that drops the request still has every target done, once.
+    let all = tokio::spawn(forward_to(state, chat_id, message_id, targets, id));
+    match all.await {
+        Ok(answer) => json(answer),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "maybe sent"),
+    }
+}
+
+async fn forward_to(
+    state: Arc<WebState>,
+    chat_id: String,
+    message_id: String,
+    targets: Vec<String>,
+    id: Option<String>,
+) -> Value {
+    let Some(teams) = teams(&state) else {
+        return json!({"sent": [], "not_sent": targets, "maybe": []});
     };
     let (mut sent, mut not_sent, mut maybe) = (Vec::new(), Vec::new(), Vec::new());
     for target in targets {
@@ -710,7 +730,7 @@ async fn forward(
             Sent::Maybe => maybe.push(target),
         }
     }
-    json(json!({"sent": sent, "not_sent": not_sent, "maybe": maybe}))
+    json!({"sent": sent, "not_sent": not_sent, "maybe": maybe})
 }
 
 /// `PUT …/saved`
@@ -739,7 +759,14 @@ async fn set_saved(state: &WebState, chat_id: String, message_id: String, on: bo
     if let Err(problem) = teams.save(&chat_id, &message_id, on).await {
         return write_failed("save", &problem);
     }
-    if let Some(saved) = lock(&state.ext::<Saved>().0).as_mut() {
+    // Read again, with this write on top: the list may not have it yet.
+    let listed = teams.saved().await.ok();
+    let kept = state.ext::<Saved>();
+    let mut kept = lock(&kept.0);
+    if let Some(listed) = listed {
+        *kept = Some((Instant::now(), listed.into_iter().collect()));
+    }
+    if let Some((_, saved)) = kept.as_mut() {
         let key = (chat_id, message_id);
         if on {
             saved.insert(key);
@@ -809,12 +836,14 @@ async fn is_saved(
 ) -> Option<bool> {
     let key = (chat_id.to_owned(), message_id.to_owned());
     let kept = state.ext::<Saved>();
-    if let Some(saved) = lock(&kept.0).as_ref() {
+    if let Some((at, saved)) = lock(&kept.0).as_ref()
+        && at.elapsed() < SAVED_FRESH
+    {
         return Some(saved.contains(&key));
     }
     let listed: HashSet<_> = teams.saved().await.ok()?.into_iter().collect();
     let found = listed.contains(&key);
-    lock(&kept.0).get_or_insert(listed);
+    *lock(&kept.0) = Some((Instant::now(), listed));
     Some(found)
 }
 
@@ -996,6 +1025,17 @@ fn ask_receipts(state: &WebState, teams: &Arc<dyn Calls>, chat: &str) {
 /// text unchanged sends the message as it is, with every format, mention, picture and file.
 /// `None`: edit it in Teams.
 fn editable_text(record: &MessageRecord) -> Option<String> {
+    // The span check cannot see these: a forward's blockquote reads as a quote, and the edit sends
+    // no files, link preview or card again.
+    if teams_core::is_forwarded(record)
+        || !teams_core::files(record).is_empty()
+        || teams_core::link_preview(record).is_some()
+        || teams_core::attachments(record)
+            .iter()
+            .any(teams_core::AttachmentInfo::is_card)
+    {
+        return None;
+    }
     if record.deleted || !known_tags(&record.body_html) {
         return None;
     }
@@ -1244,6 +1284,30 @@ mod tests {
         }
     }
 
+    /// What the edit would drop for everyone, whatever the body says.
+    #[test]
+    fn forwards_files_previews_and_cards_are_edited_in_teams() {
+        let forward = r#"<blockquote itemtype="http://schema.skype.com/Forward" itemid="1"><p>the original</p></blockquote><p>mine</p>"#;
+        assert_eq!(editable_text(&record(forward)), None);
+        let with = |attachments: &str, links: &str, body: &str| {
+            let mut found = record(body);
+            found.attachments_json = attachments.into();
+            found.links_json = links.into();
+            editable_text(&found)
+        };
+        let file = r#"[{"content_type":"reference","name":"plan.docx","url":"https://example.com/plan.docx"}]"#;
+        let card = r#"[{"content_type":"application/vnd.microsoft.card.adaptive","content":"{\"type\":\"AdaptiveCard\",\"body\":[]}"}]"#;
+        let link = r#"<p><a href="https://example.com/a">https://example.com/a</a></p>"#;
+        let preview = r#"[{"url":"https://example.com/a","previewenabled":true,"preview":{"title":"A page","description":"About a"}}]"#;
+        assert_eq!(
+            with("[]", "[]", link).as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(with(file, "[]", "<p>see</p>"), None);
+        assert_eq!(with(card, "[]", "<p>see</p>"), None);
+        assert_eq!(with("[]", preview, link), None);
+    }
+
     #[test]
     fn an_edit_keeps_the_quote_out_of_the_box() {
         let body = r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1"><strong itemprop="mri" itemid="8:orgid:ada">Ada Example</strong><span itemprop="time" itemid="1"></span><p itemprop="preview">the question</p></blockquote><p>the answer</p>"#;
@@ -1446,6 +1510,45 @@ mod tests {
             1,
             "a repeated request forwards once"
         );
+    }
+
+    /// A phone that drops the request while the first target is under way: every target is still
+    /// forwarded to, and only once.
+    #[tokio::test]
+    async fn a_dropped_forward_still_reaches_every_target_once() {
+        let (addr, cookie, store, fake) = live().await;
+        let other = "19:other@thread.v2";
+        store
+            .upsert_chats(&[store::ChatRecord {
+                id: other.into(),
+                kind: "group".into(),
+                ..store::ChatRecord::default()
+            }])
+            .unwrap();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.chat_page_gate.lock().unwrap() = Some(gate.clone());
+        let body = format!(r#"{{"targets":["{CHAT}","{other}"],"id":"f2"}}"#);
+        let path = format!("{LIVE}/messages/m2/forward");
+        let phone = tokio::spawn(async move { write(addr, "POST", &path, &cookie, &body).await });
+        let wait = Duration::from_millis(20);
+        // The first target's refresh waits at the gate.
+        while fake.chat_page_gate.lock().unwrap().is_some() {
+            tokio::time::sleep(wait).await;
+        }
+        phone.abort();
+        assert!(phone.await.is_err());
+        tokio::time::sleep(wait * 5).await;
+        gate.notify_one();
+        for _ in 0..100 {
+            if called(&fake, "forward").len() == 2 {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+        }
+        tokio::time::sleep(wait * 5).await;
+        let forwards = called(&fake, "forward");
+        assert_eq!(forwards.len(), 2, "{forwards:?}");
+        assert!(forwards[1].contains(other), "{forwards:?}");
     }
 
     #[tokio::test]

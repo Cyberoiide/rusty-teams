@@ -145,6 +145,25 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
     asked === "To: Ben Sample" && early === 0 && forwarded.length === 1 && forwarded[0].body.targets.join() === "c2" && (await toastText()) === "Forwarded to Ben Sample.",
     [asked, forwarded],
   );
+  const forwardAgain = async () => {
+    await openMenu(OWN);
+    await pick("Forward");
+    await page.until(() => document.querySelector(".picker-row") !== null);
+    await press(".picker-row", "BSBen Sample");
+    await press(".dialog-button.primary", "Forward");
+    await press("dialog[open] .dialog-button.primary", "Forward");
+    return toastText();
+  };
+  answers[`POST ${AT}/${OWN}/forward`] = { status: 504, body: { error: "maybe sent" } };
+  const unclear = await forwardAgain();
+  answers[`POST ${AT}/${OWN}/forward`] = { status: 503, body: { error: "teams not signed in" } };
+  const refusedForward = await forwardAgain();
+  check(
+    "a forward without a clear answer may have gone",
+    unclear === "Maybe forwarded: check the chats before trying again." && refusedForward === "Not done: Teams is not signed in.",
+    [unclear, refusedForward],
+  );
+  mock.take();
 
   // Save and pin.
   await openMenu(OWN);
@@ -171,6 +190,12 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   await openChat("c2");
   await openChat("c1");
   check("opened again, it is", count(mock.take(), "POST /api/chats/c1/read") === 1);
+  answers[`POST ${AT}/${ANNS}/unread`] = { status: 502, body: { error: "teams" } };
+  await openMenu(ANNS);
+  await pick("Mark as unread");
+  mock.arrive("c1");
+  await quiet();
+  check("a mark as unread that failed lets the chat be read", count(mock.take(), "POST /api/chats/c1/read") >= 1);
 
   // Typing: shown from live updates, sent only for real keys, at most every 5 seconds.
   const typing = () => page.ev(() => {
