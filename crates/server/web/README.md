@@ -77,14 +77,14 @@ import { app, handlers, headerTabs, live, messageActions, rail, views } from "..
 **A row is drawn again** whenever its message changes. Keep what must outlive that in your module, by message id (`const open = new Map()`), draw it in a `messageParts` entry, and call `ctx.redraw(message.id)`. A node you keep and give back again is moved, not rebuilt. Menus and dialogs are not inside the row, so they stay open.
 
 **`app`** is the running page, for use inside callbacks: `me`, `chats()`, `chat(id)`, `refreshList()`, `drawRail()`, `redraw()`, `teamsSignedIn()`, `root`, `islands` (append an `.island` for a side panel), `failed(error)` (give it every failed call), and
-- `app.conversation`: `current()`, `message(id)`, `refresh()`, `redraw(id)`, `reveal(messageId)`, `keepUnread()` (after "mark as unread"). `chatHref(id, messageId)` of `dom.js` is the address of a message.
+- `app.conversation`: `current()`, `message(id)`, `refresh()`, `redraw(id)`, `reveal(messageId)`, `keepUnread(kept = true)` (after "mark as unread"; `false` when that failed; gives whether it was kept unread before). `chatHref(id, messageId)` of `dom.js` is the address of a message.
 - `app.composer`: `chatId`, `key`, `input`, `insert(text)`, `submit()`, `refresh()`, `setMode({ title, preview, initialText, submit(payload) })`. With `initialText` it is an edit and the draft waits; without, a reply that keeps the draft. `setMode(null)` ends it.
 
 **Channels** reuse `messageItems(messages, ctx)` of `message.js` with `keyedChildren(parent).draw(items)` of `dom.js`, and `createComposer({ send(chatId, payload) {}, placeholder, sendLabel: "Post to General", enterSends: false })` with `setChat(channelId, draftKey)`.
 
 **`api(method, path, body)`**: JSON in and out; an upload sends its bytes as base64 in the JSON. Errors have `status` and `code`.
 
-**`ui.js`**: `menu(anchor, [{ label, icon, run, danger, checked, disabled }, null, { node }])`, `popup(anchor, node, onClose)`, `dialog({ title, body, actions: [{ label, primary, danger, disabled, run }], small, onClose })`, `await confirm({ title, text, action, danger })`, `toast(text, { label, run })`, `await pickChats({ title, action, max, search: async (text) => rows })` (rows or `null`), `onLongPress(node, open)`. An anchor is an element or `{ x, y }`.
+**`ui.js`**: `menu(anchor, [{ label, icon, run, danger, checked, disabled }, null, { node }])`, `popup(anchor, node, onClose)`, `dialog({ title, body, actions: [{ label, primary, danger, disabled, run }], small, onClose })`, `await confirm({ title, text, action, danger })` (its button does nothing for 400 ms after it opens), `toast(text, { label, run })`, `await pickChats({ title, action, max, search: async (text) => rows })` (rows or `null`), `onLongPress(node, open)`. An anchor is an element or `{ x, y }`.
 
 **`pickEmoji(anchor)`** of `features/custom_emoji/picker.js` gives `{ glyph }`, `{ custom: name }` or `null`.
 
