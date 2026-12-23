@@ -1,4 +1,5 @@
 // Time labels with the desktop app's rules (app_base::format, English).
+import { handlers } from "./registry.js";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = [
@@ -11,6 +12,7 @@ const DAY_MS = 86400000;
 const pad = (number) => String(number).padStart(2, "0");
 
 export function clock(date) {
+  if (handlers.clock) return handlers.clock(date);
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
@@ -34,6 +36,7 @@ export function listTime(iso) {
   const ago = daysAgo(date);
   if (ago <= 0) return clock(date);
   if (ago <= WEEKDAY_WINDOW_DAYS) return WEEKDAYS[date.getDay()];
+  if (handlers.date) return handlers.date(date, "short");
   return `${MONTHS[date.getMonth()].slice(0, 3)} ${date.getDate()}`;
 }
 
@@ -42,5 +45,6 @@ export function dayLabel(date) {
   const ago = daysAgo(date);
   if (ago === 0) return "Today";
   if (ago === 1) return "Yesterday";
+  if (handlers.date) return handlers.date(date, "long");
   return `${WEEKDAYS[date.getDay()]}, ${MONTHS[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
 }

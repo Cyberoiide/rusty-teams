@@ -63,6 +63,12 @@ function loginWorks() {
   stuck = false;
 }
 
+// Names a send: browsers repeat a request when its connection breaks, and the server then knows it.
+// Not `crypto.randomUUID`, which plain http, as on the mesh address, does not have.
+export function sendId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 // JSON in, JSON out. A 401 of the server means the session cookie is missing or wrong. Other
 // failures carry `status`, and the server's own `code` when it is the server that answered.
 export async function api(method, path, body) {

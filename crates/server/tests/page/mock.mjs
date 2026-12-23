@@ -12,6 +12,7 @@ const TYPES = {
   ".js": "text/javascript",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".tsv": "text/tab-separated-values",
   ".ttf": "font/ttf",
   ".webmanifest": "application/manifest+json",
 };
@@ -42,8 +43,10 @@ export function message(i, more = {}) {
   };
 }
 
-function chat(id, title, spans) {
+// A chat of 120 messages, for `mock.chats`. `row` replaces fields of its row in the chat list.
+export function chat(id, title, spans = (i) => text(`message ${i}`), row = {}) {
   return {
+    row,
     id,
     title,
     unread: true,
@@ -64,6 +67,7 @@ function frame(value) {
 function pageFile(path) {
   if (path === "/") return join(SERVER, "web/index.html");
   if (path === "/icon.png") return join(ART, "icon/teams-fast-256.png");
+  if (path === "/data/emoticons.tsv") return join(ART, "emoticons.tsv");
   if (path.startsWith("/symbols/") || path.startsWith("/fonts/")) return join(ART, path);
   return join(SERVER, "web", path);
 }
@@ -78,7 +82,7 @@ export async function startMock() {
   const mock = {
     url: "",
     chats: {
-      c1: chat("c1", "Ann Other", (i) => text(`message ${i}`)),
+      c1: chat("c1", "Ann Other"),
       c2: chat("c2", "Ben Sample", (i) => text(`other ${i}`)),
     },
     // The session the server takes. Another value ends the one the page has.
@@ -87,6 +91,7 @@ export async function startMock() {
     proxy: null,
 
     // Answers `method` calls to `path`, a string or a RegExp, before the routes added earlier.
+    // `body` is the JSON sent.
     // `answer({ url, params, body })` gives { status, body, headers }, { drop: true } to break the
     // connection, or nothing to leave the call to those. Returns a function that takes it back.
     route(method, path, answer) {
@@ -197,7 +202,7 @@ export async function startMock() {
   }));
   mock.route("GET", "/api/status", () => ({ body: { teams_signed_in: true, me: ME } }));
   mock.route("GET", "/api/sidebar", () => {
-    const chats = Object.values(mock.chats).map(({ id, title, unread, at, messages, missed }) => ({
+    const chats = Object.values(mock.chats).map(({ id, title, unread, at, messages, missed, row }) => ({
       id,
       title,
       kind: "oneOnOne",
@@ -209,6 +214,7 @@ export async function startMock() {
       muted: false,
       members: [{ id: ANN.id, name: title }],
       picture: null,
+      ...row,
     }));
     return { body: { sections: [{ id: "others", title: "Other chats", chats }] } };
   });

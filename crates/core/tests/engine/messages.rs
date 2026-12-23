@@ -182,6 +182,7 @@ async fn the_notes_chat_takes_every_write_without_a_graph_chat_lookup() {
     let fake = Arc::new(Fake::default());
     let engine = chat_engine(&fake, small_pages()).await;
     let extras = MessageExtras {
+        ams_references: Vec::new(),
         kept: Vec::new(),
         images: vec![HostedImage {
             content_type: "image/png".into(),

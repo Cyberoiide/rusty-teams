@@ -104,10 +104,11 @@ export async function launch() {
         ev,
         size: (width, height, phone = false) =>
           send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: phone ? 3 : 1, mobile: phone }),
-        // True once `code` gives something truthy, false if it never does.
+        // True once `code` gives something truthy, false if it never does. A page that loads again
+        // drops the call, so that is a no for now.
         async until(code, ...values) {
           for (const end = Date.now() + UNTIL_MS; Date.now() < end; await sleep(50)) {
-            if (await ev(code, ...values)) return true;
+            if (await ev(code, ...values).catch(() => false)) return true;
           }
           return false;
         },

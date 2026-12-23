@@ -1,0 +1,18 @@
+/* Every rule starts with a class of this feature. */
+
+.emoji-picker {
+  display: flex;
+  justify-content: space-around;
+  padding: 6px;
+}
+
+.emoji-choice {
+  width: 40px;
+  height: 40px;
+  border-radius: 7px;
+  font-size: 22px;
+}
+
+.emoji-choice:hover {
+  background: var(--popup-hover);
+}

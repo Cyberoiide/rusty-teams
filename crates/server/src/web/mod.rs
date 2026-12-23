@@ -6,14 +6,21 @@ mod api;
 #[allow(dead_code)]
 #[path = "../../../core/tests/engine/common.rs"]
 pub mod fake;
+pub mod features;
 mod live;
 mod session;
 mod spans;
 mod teams;
+#[cfg(test)]
+pub mod testing;
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use agent_source::AppSource;
 use axum::Router;
@@ -21,22 +28,19 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
+use rusqlite::Connection;
+use serde_json::Value;
 use store::Store;
 use tokio::sync::{OnceCell, broadcast};
 
-pub use api::face_ids;
+pub use features::chat_list::face_ids;
 pub use session::{load_or_create_token, right_token};
-pub use teams::Teams;
+pub use teams::{Core, Teams};
 
-const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self'; font-src 'self'";
-const HTML: &str = "text/html; charset=utf-8";
-const JS: &str = "text/javascript; charset=utf-8";
-const CSS: &str = "text/css; charset=utf-8";
-const FONT: &str = "font/ttf";
-const SVG: &str = "image/svg+xml";
-const PNG: &str = "image/png";
-const MANIFEST: &str = "application/manifest+json";
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+
+const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self'; font-src 'self'";
 /// The page's own files are asked for again on each visit, so an update never mixes old and new.
 const CACHE_PAGE: &str = "no-cache";
 const CACHE_ART: &str = "public, max-age=86400";
@@ -53,40 +57,110 @@ pub enum Change {
     Chat(String),
     /// Photos that were missing may be there now.
     Photos,
+    /// For the page's handler of `kind`, with no message text in `data`.
+    #[allow(dead_code)]
+    Event { kind: &'static str, data: Value },
 }
 
 /// What the web routes share.
 pub struct WebState {
     pub store: Arc<Store>,
-    /// Set once sync is ready.
+    /// Set once sync is ready. Reached through `core`, or the `teams` function of a feature.
     pub engine: OnceCell<Arc<dyn Teams>>,
+    /// Set with `engine`, for the clients of `chatsvc` and `graph` that the engine has no call for.
+    pub session: OnceCell<::session::Session>,
     pub source: Arc<AppSource>,
     /// The web token. The agent's MCP token does not open the web app.
     pub token: String,
     pub changes: broadcast::Sender<Change>,
     pub signed_in: SignedIn,
+    /// `--demo`: what needs Teams answers with invented data.
+    pub demo: bool,
     pub reads: teams::Reads,
     pub sends: teams::Sends,
+    db: Mutex<Connection>,
+    ext: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl WebState {
+    /// With a `web.db` in memory; `with_db` gives it a real one.
     pub fn new(
         store: Arc<Store>,
         source: Arc<AppSource>,
         token: String,
         signed_in: SignedIn,
     ) -> Self {
+        let db = Connection::open_in_memory().and_then(prepare_db);
         WebState {
             store,
             engine: OnceCell::new(),
+            session: OnceCell::new(),
             source,
             token,
             changes: broadcast::channel(64).0,
             signed_in,
+            demo: false,
             reads: teams::Reads::default(),
             sends: teams::Sends::default(),
+            db: Mutex::new(db.expect("a database in memory opens")),
+            ext: Mutex::default(),
         }
     }
+
+    pub fn with_db(mut self, db: Connection) -> Self {
+        self.db = Mutex::new(db);
+        self
+    }
+
+    /// The core engine calls; `None` before sign-in and in demo mode.
+    pub fn core(&self) -> Option<Arc<dyn Core>> {
+        Some(self.engine.get()?.clone())
+    }
+
+    /// `web.db`: what only the web app keeps. Never held across an `await`.
+    #[allow(dead_code)]
+    pub fn db(&self) -> MutexGuard<'_, Connection> {
+        teams::lock(&self.db)
+    }
+
+    /// The one `T` of this server, made on first use: what a feature keeps in memory. `T` is a
+    /// type of the feature's own.
+    #[allow(dead_code)]
+    pub fn ext<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
+        let mut kept = teams::lock(&self.ext);
+        let found = kept
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone();
+        found.downcast().expect("kept under its own type")
+    }
+}
+
+/// Opens `web.db` in the data folder, with the tables of every feature. Another process may have
+/// it open too.
+pub fn open_db(data_dir: &Path) -> store::Result<Connection> {
+    let path = data_dir.join("web.db");
+    // It holds secrets. SQLite gives the files beside it the same mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    Ok(prepare_db(db)?)
+}
+
+fn prepare_db(db: Connection) -> rusqlite::Result<Connection> {
+    for tables in features::tables() {
+        db.execute_batch(tables)?;
+    }
+    Ok(db)
 }
 
 pub fn routes(state: Arc<WebState>) -> Router {
@@ -100,19 +174,11 @@ pub fn routes(state: Arc<WebState>) -> Router {
 /// Every `/api/*` route but `POST /api/session` goes in here, behind the session layer. The
 /// catch-all keeps unknown `/api/` paths behind it too: 401 signed out, 404 signed in.
 fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
-    let routes = Router::new()
+    let routes = features::routes()
         .route("/api/status", get(api::status))
-        .route("/api/sidebar", get(api::sidebar))
-        .route(
-            "/api/chats/{id}/messages",
-            get(api::messages).post(api::send_message),
-        )
+        .route("/api/chats/{id}/messages", get(api::messages))
         .route("/api/chats/{id}/sync", post(api::sync))
         .route("/api/chats/{id}/read", post(api::mark_read))
-        .route(
-            "/api/chats/{id}/messages/{mid}/reactions/{emoji}",
-            put(api::set_reaction).delete(api::unset_reaction),
-        )
         .route("/api/live", get(live::live))
         .route(
             "/api/chats/{id}/messages/{mid}/images/{image_id}",
@@ -141,9 +207,10 @@ async fn files(method: Method, uri: Uri) -> Response {
     let Some((body, content_type)) = asset(uri.path()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let cache = match content_type {
-        FONT | SVG | PNG => CACHE_ART,
-        _ => CACHE_PAGE,
+    let cache = if content_type.starts_with("image/") || content_type.starts_with("font/") {
+        CACHE_ART
+    } else {
+        CACHE_PAGE
     };
     (
         [
@@ -156,75 +223,13 @@ async fn files(method: Method, uri: Uri) -> Response {
         .into_response()
 }
 
-/// The fixed list of files the page may ask for.
+/// A file of the page and its content type, from the table build.rs writes.
 fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
-    let found: (&'static [u8], &'static str) = match path {
-        "/" | "/index.html" => (include_bytes!("../../web/index.html"), HTML),
-        "/app.js" => (include_bytes!("../../web/app.js"), JS),
-        "/api.js" => (include_bytes!("../../web/api.js"), JS),
-        "/avatar.js" => (include_bytes!("../../web/avatar.js"), JS),
-        "/composer.js" => (include_bytes!("../../web/composer.js"), JS),
-        "/conversation.js" => (include_bytes!("../../web/conversation.js"), JS),
-        "/dom.js" => (include_bytes!("../../web/dom.js"), JS),
-        "/sidebar.js" => (include_bytes!("../../web/sidebar.js"), JS),
-        "/spans.js" => (include_bytes!("../../web/spans.js"), JS),
-        "/time.js" => (include_bytes!("../../web/time.js"), JS),
-        "/icon.png" => (
-            include_bytes!("../../../app/assets/icon/teams-fast-256.png"),
-            PNG,
-        ),
-        "/manifest.webmanifest" => (include_bytes!("../../web/manifest.webmanifest"), MANIFEST),
-        "/app.css" => (include_bytes!("../../web/app.css"), CSS),
-        "/theme.css" => (include_bytes!("../../web/theme.css"), CSS),
-        "/fonts/GoogleSansFlex-Regular.ttf" => (
-            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-Regular.ttf"),
-            FONT,
-        ),
-        "/fonts/GoogleSansFlex-SemiBold.ttf" => (
-            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-SemiBold.ttf"),
-            FONT,
-        ),
-        "/fonts/GoogleSansFlex-Bold.ttf" => (
-            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-Bold.ttf"),
-            FONT,
-        ),
-        "/fonts/GoogleSansFlex-Italic.ttf" => (
-            include_bytes!("../../../app/assets/fonts/GoogleSansFlex-Italic.ttf"),
-            FONT,
-        ),
-        "/symbols/arrow_back.svg" => (
-            include_bytes!("../../../app/assets/symbols/arrow_back.svg"),
-            SVG,
-        ),
-        "/symbols/send.svg" => (include_bytes!("../../../app/assets/symbols/send.svg"), SVG),
-        "/symbols/add.svg" => (include_bytes!("../../../app/assets/symbols/add.svg"), SVG),
-        "/symbols/calendar_month.svg" => (
-            include_bytes!("../../../app/assets/symbols/calendar_month.svg"),
-            SVG,
-        ),
-        "/symbols/chat_bubble_fill.svg" => (
-            include_bytes!("../../../app/assets/symbols/chat_bubble_fill.svg"),
-            SVG,
-        ),
-        "/symbols/keyboard_arrow_down.svg" => (
-            include_bytes!("../../../app/assets/symbols/keyboard_arrow_down.svg"),
-            SVG,
-        ),
-        "/symbols/keyboard_arrow_right.svg" => (
-            include_bytes!("../../../app/assets/symbols/keyboard_arrow_right.svg"),
-            SVG,
-        ),
-        "/symbols/notifications_off.svg" => (
-            include_bytes!("../../../app/assets/symbols/notifications_off.svg"),
-            SVG,
-        ),
-        "/symbols/search.svg" => (
-            include_bytes!("../../../app/assets/symbols/search.svg"),
-            SVG,
-        ),
-        _ => return None,
-    };
-    Some(found)
+    let path = if path == "/" { "/index.html" } else { path };
+    ASSETS
+        .iter()
+        .find(|(url, ..)| *url == path)
+        .map(|(_, body, content_type)| (*body, *content_type))
 }
 
 #[cfg(test)]
@@ -323,65 +328,102 @@ mod tests {
         assert_eq!(manifest["background_color"], background);
         assert_eq!(manifest["display"], "standalone");
         let icon = manifest["icons"][0]["src"].as_str().unwrap();
-        assert_eq!(asset(icon).map(|(_, kind)| kind), Some(PNG));
+        assert_eq!(asset(icon).map(|(_, kind)| kind), Some("image/png"));
+    }
+
+    /// The text of every page file with this extension, with its address.
+    fn page_texts(extension: &str) -> Vec<(&'static str, &'static str)> {
+        let texts: Vec<_> = ASSETS
+            .iter()
+            .filter(|(url, ..)| url.ends_with(extension) && !url.starts_with("/symbols/"))
+            .map(|(url, body, _)| (*url, std::str::from_utf8(body).unwrap()))
+            .collect();
+        assert!(!texts.is_empty());
+        texts
     }
 
     #[test]
     fn page_scripts_build_no_html_strings() {
-        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/web");
-        let mut seen = 0;
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "js") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                for banned in [
-                    "innerHTML",
-                    "outerHTML",
-                    "insertAdjacentHTML",
-                    "document.write",
-                ] {
-                    assert!(!text.contains(banned), "{} uses {banned}", path.display());
-                }
-                seen += 1;
+        for (url, text) in page_texts(".js") {
+            for banned in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "createContextualFragment",
+                "document.write",
+            ] {
+                assert!(!text.contains(banned), "{url} uses {banned}");
             }
         }
-        assert!(seen > 0);
     }
 
-    /// Every module a script imports and every symbol it draws is in the `asset` match. A
-    /// symbol is a quoted word inside `icon(…)` or `iconDisc(…)` with a file in
-    /// `crates/app/assets/symbols/`.
+    /// The quoted text after each `marker`.
+    fn quoted<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
+        text.split(marker)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect()
+    }
+
+    /// Every file a page file names is served: imports, what index.html links, and symbols.
     #[test]
     fn page_files_are_served() {
-        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/web");
-        let symbols = concat!(env!("CARGO_MANIFEST_DIR"), "/../app/assets/symbols");
         let mut wanted = Vec::new();
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|extension| extension != "js") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            for piece in text.split("from \"./").skip(1) {
-                wanted.push(format!("/{}", piece.split('"').next().unwrap_or_default()));
-            }
-            for marker in ["icon(", "iconDisc("] {
-                for piece in text.split(marker).skip(1) {
-                    let call = piece.split(')').next().unwrap_or_default();
-                    for word in call.split('"').skip(1).step_by(2) {
-                        if std::path::Path::new(symbols)
-                            .join(format!("{word}.svg"))
-                            .exists()
-                        {
-                            wanted.push(format!("/symbols/{word}.svg"));
-                        }
+        for (url, text) in page_texts(".js").into_iter().chain(page_texts(".html")) {
+            let mut named = quoted(text, "from \"");
+            named.extend(quoted(text, "import \""));
+            named.extend(quoted(text, " href=\""));
+            named.extend(quoted(text, " src=\""));
+            let folder = url.rsplit_once('/').unwrap().0;
+            for name in named {
+                let mut path: Vec<&str> = folder.split('/').collect();
+                for step in name.split('/') {
+                    match step {
+                        "." => {}
+                        ".." => assert!(path.pop().is_some(), "{url}: {name}"),
+                        step => path.push(step),
                     }
                 }
+                wanted.push((url, path.join("/")));
+            }
+            for marker in ["icon(\"", "iconDisc(\"", "icon: \"", "activeIcon: \""] {
+                let symbols = quoted(text, marker).into_iter();
+                wanted.extend(symbols.map(|name| (url, format!("/symbols/{name}.svg"))));
             }
         }
-        assert!(wanted.iter().any(|path| path.starts_with("/symbols/")));
-        for path in wanted {
-            assert!(asset(&path).is_some(), "{path} is not served");
+        for folder in ["/features/calls/", "/symbols/"] {
+            assert!(wanted.iter().any(|(_, path)| path.starts_with(folder)));
+        }
+        for (url, path) in wanted {
+            assert!(asset(&path).is_some(), "{url} names {path}");
+        }
+    }
+
+    #[test]
+    fn a_feature_keeps_its_own_state_and_tables() {
+        #[derive(Default)]
+        struct Seen(Mutex<u32>);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let state = testing::state_on(store);
+        *state.ext::<Seen>().0.lock().unwrap() += 1;
+        assert_eq!(*state.ext::<Seen>().0.lock().unwrap(), 1);
+        assert!(state.db().is_autocommit());
+
+        let folder = tempfile::tempdir().unwrap();
+        let one = open_db(folder.path()).unwrap();
+        one.execute_batch("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (7);")
+            .unwrap();
+        // The import command runs while the server has it open.
+        let two = open_db(folder.path()).unwrap();
+        let read: i64 = two
+            .query_row("SELECT n FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(read, 7);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(folder.path().join("web.db"));
+            assert_eq!(mode.unwrap().permissions().mode() & 0o777, 0o600);
         }
     }
 }

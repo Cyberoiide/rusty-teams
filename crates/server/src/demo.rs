@@ -5,33 +5,34 @@ use store::{ChatRecord, FolderRecord, ImageRecord, MemberRecord, MessageRecord, 
 
 pub const ME_ID: &str = "demo-me";
 const ME_NAME: &str = "Dana Demo";
-const MARA: (&str, &str) = ("demo-mara", "Mara Lindqvist");
-const JONAS: (&str, &str) = ("demo-jonas", "Jonas Ortega");
-const PRIYA: (&str, &str) = ("demo-priya", "Priya Nair");
-const LEA: (&str, &str) = ("demo-lea", "Lea Schneider");
-const ME: (&str, &str) = (ME_ID, ME_NAME);
+pub const MARA: (&str, &str) = ("demo-mara", "Mara Lindqvist");
+pub const JONAS: (&str, &str) = ("demo-jonas", "Jonas Ortega");
+pub const PRIYA: (&str, &str) = ("demo-priya", "Priya Nair");
+pub const LEA: (&str, &str) = ("demo-lea", "Lea Schneider");
+pub const ME: (&str, &str) = (ME_ID, ME_NAME);
 const GAP_MINUTES: i64 = 7;
-const NO_REACTIONS: &str = "[]";
+pub const NO_REACTIONS: &str = "[]";
 /// Drawn for every picture of a demo message: the demo URLs lead nowhere.
 const PLACEHOLDER_IMAGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270"><rect width="480" height="270" fill="#5b5fc7"/><path d="M40 230 L160 120 L240 180 L320 90 L440 230 Z" fill="#ffffff" fill-opacity="0.5"/></svg>"##;
 const IMAGE_CACHE_BYTES: u64 = 1 << 20;
 
 /// One message: sender, HTML body, reactions as stored JSON.
-type Line = (
+pub type Line = (
     &'static (&'static str, &'static str),
     &'static str,
     &'static str,
 );
 
-struct Chat {
-    id: &'static str,
-    kind: &'static str,
-    title: &'static str,
-    others: &'static [(&'static str, &'static str)],
+pub struct Chat {
+    pub id: &'static str,
+    /// `group`, `oneOnOne` or `meeting`.
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub others: &'static [(&'static str, &'static str)],
     /// Minutes between now and the newest message.
-    newest_ago: i64,
-    unread: bool,
-    lines: &'static [Line],
+    pub newest_ago: i64,
+    pub unread: bool,
+    pub lines: &'static [Line],
 }
 
 const CHATS: [Chat; 7] = [
@@ -203,7 +204,6 @@ fn plain(html: &str) -> String {
 
 /// Writes the demo chats, folders, members, messages, placeholder pictures and the signed-in user.
 pub fn fill(store: &Store) -> store::Result<()> {
-    let now = Utc::now();
     store.set_meta("me_user_id", ME_ID)?;
     store.set_meta("me_display_name", ME_NAME)?;
     store.replace_folders(
@@ -229,70 +229,85 @@ pub fn fill(store: &Store) -> store::Result<()> {
         &[],
     )?;
     for chat in &CHATS {
-        let count = i64::try_from(chat.lines.len()).unwrap_or(0);
-        let time_of = |index: usize| {
-            let from_end = count - i64::try_from(index).unwrap_or(0) - 1;
-            now - Duration::minutes(chat.newest_ago + from_end * GAP_MINUTES)
-        };
-        let mut members: Vec<MemberRecord> = chat
-            .others
-            .iter()
-            .chain([&ME])
-            .map(|(id, name)| MemberRecord {
-                user_id: Some((*id).to_owned()),
-                display_name: (*name).to_owned(),
-            })
-            .collect();
-        members.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        let last = chat.lines.last();
-        store.upsert_chats(&[ChatRecord {
-            id: chat.id.to_owned(),
-            kind: chat.kind.to_owned(),
-            title: if chat.kind == "group" {
-                chat.title.to_owned()
-            } else {
-                String::new()
+        add_chat(store, chat)?;
+    }
+    Ok(())
+}
+
+/// Stores one chat with its messages, and gives the messages: a feature changes what `Line` has no
+/// room for (attachments, a subject) and stores them again with `save_messages`. The chat of a
+/// feature is older than 3000 minutes, so it stays below the ones above.
+pub fn add_chat(store: &Store, chat: &Chat) -> store::Result<Vec<MessageRecord>> {
+    let now = Utc::now();
+    let count = i64::try_from(chat.lines.len()).unwrap_or(0);
+    let time_of = |index: usize| {
+        let from_end = count - i64::try_from(index).unwrap_or(0) - 1;
+        now - Duration::minutes(chat.newest_ago + from_end * GAP_MINUTES)
+    };
+    let mut members: Vec<MemberRecord> = chat
+        .others
+        .iter()
+        .chain([&ME])
+        .map(|(id, name)| MemberRecord {
+            user_id: Some((*id).to_owned()),
+            display_name: (*name).to_owned(),
+        })
+        .collect();
+    members.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    let last = chat.lines.last();
+    store.upsert_chats(&[ChatRecord {
+        id: chat.id.to_owned(),
+        kind: chat.kind.to_owned(),
+        title: if chat.kind == "group" {
+            chat.title.to_owned()
+        } else {
+            String::new()
+        },
+        member_summary: chat.title.to_owned(),
+        last_message_at: Some(time_of(chat.lines.len().saturating_sub(1))),
+        preview_at: Some(time_of(chat.lines.len().saturating_sub(1))),
+        unread: chat.unread,
+        members,
+        last_message_preview: last.map(|(_, html, _)| plain(html)),
+        last_message_sender_id: last.map(|(sender, _, _)| sender.0.to_owned()),
+        last_message_sender_name: last.map(|(sender, _, _)| sender.1.to_owned()),
+        ..ChatRecord::default()
+    }])?;
+    let messages: Vec<MessageRecord> = chat
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, (sender, html, reactions))| MessageRecord {
+            conversation_id: chat.id.to_owned(),
+            message_id: format!("{}-{}", chat.id, index + 1),
+            sender_id: Some(sender.0.to_owned()),
+            sender_name: Some(sender.1.to_owned()),
+            created_at: time_of(index),
+            body_html: (*html).to_owned(),
+            attachments_json: "[]".to_owned(),
+            reactions_json: (*reactions).to_owned(),
+            mentions_json: "[]".to_owned(),
+            links_json: "[]".to_owned(),
+            ..MessageRecord::default()
+        })
+        .collect();
+    save_messages(store, &messages)?;
+    Ok(messages)
+}
+
+/// Stores messages, with a placeholder for each of their pictures.
+pub fn save_messages(store: &Store, messages: &[MessageRecord]) -> store::Result<()> {
+    store.upsert_messages(messages)?;
+    for image in messages.iter().flat_map(teams_core::images) {
+        store.put_image(
+            &ImageRecord {
+                key: image.key().to_owned(),
+                bytes: PLACEHOLDER_IMAGE.as_bytes().to_vec(),
+                content_type: "image/svg+xml".to_owned(),
+                fetched_at: Utc::now(),
             },
-            member_summary: chat.title.to_owned(),
-            last_message_at: Some(time_of(chat.lines.len().saturating_sub(1))),
-            preview_at: Some(time_of(chat.lines.len().saturating_sub(1))),
-            unread: chat.unread,
-            members,
-            last_message_preview: last.map(|(_, html, _)| plain(html)),
-            last_message_sender_id: last.map(|(sender, _, _)| sender.0.to_owned()),
-            last_message_sender_name: last.map(|(sender, _, _)| sender.1.to_owned()),
-            ..ChatRecord::default()
-        }])?;
-        let messages: Vec<MessageRecord> = chat
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(index, (sender, html, reactions))| MessageRecord {
-                conversation_id: chat.id.to_owned(),
-                message_id: format!("{}-{}", chat.id, index + 1),
-                sender_id: Some(sender.0.to_owned()),
-                sender_name: Some(sender.1.to_owned()),
-                created_at: time_of(index),
-                body_html: (*html).to_owned(),
-                attachments_json: "[]".to_owned(),
-                reactions_json: (*reactions).to_owned(),
-                mentions_json: "[]".to_owned(),
-                links_json: "[]".to_owned(),
-                ..MessageRecord::default()
-            })
-            .collect();
-        store.upsert_messages(&messages)?;
-        for image in messages.iter().flat_map(teams_core::images) {
-            store.put_image(
-                &ImageRecord {
-                    key: image.key().to_owned(),
-                    bytes: PLACEHOLDER_IMAGE.as_bytes().to_vec(),
-                    content_type: "image/svg+xml".to_owned(),
-                    fetched_at: now,
-                },
-                IMAGE_CACHE_BYTES,
-            )?;
-        }
+            IMAGE_CACHE_BYTES,
+        )?;
     }
     Ok(())
 }

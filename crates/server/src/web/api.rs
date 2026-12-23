@@ -1,10 +1,9 @@
-//! The read API of the web app: status, the chat list, message pages, avatars and images. Every
-//! route here sits behind the session layer. Nothing here logs message content.
+//! What the web app needs whatever its features are: status, message pages, sync, read marks,
+//! avatars and images, and the answers every route builds on. Every route here sits behind the
+//! session layer. Nothing here logs message content.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode, Uri};
@@ -12,43 +11,32 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mcp::{SourceError, TeamsSource};
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use store::{ChatRecord, FolderRecord, MessageRecord, Store};
-use teams_core::ChatSection;
+use store::{MemberRecord, MessageRecord, Store};
 
-use super::spans::{self, segment};
 use super::teams::{self, Failure, Read, Sent};
-use super::{Change, WebState};
+use super::{Change, WebState, features, spans};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
 const DEFAULT_EDGE: u32 = 1200;
 const MIN_EDGE: u32 = 64;
 const MAX_EDGE: u32 = 2048;
-const FACES: usize = 2;
 /// Reads of older history for one request, when what Teams answers has nothing to show.
 const MAX_OLDER_READS: usize = 3;
-const FAVORITES: &str = "Favorites";
-const OTHER_CHATS: &str = "Other chats";
-const MUTED: &str = "Muted";
-const OTHERS_ID: &str = "others";
-const MUTED_ID: &str = "muted_chats";
-const MAX_TEXT_CHARS: usize = 28_000;
-const MAX_SEND_ID_BYTES: usize = 64;
-const DELETED: &str = "Message deleted";
 const UNKNOWN_USER: &str = "Unknown user";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
 const PICTURE_CSP: &str = "default-src 'none'";
-/// A GIF past the limits of `agent_source::image_scale` is scaled to a still frame instead.
+/// A GIF past these is scaled to a still frame instead: past the limits of
+/// `agent_source::image_scale`, or a canvas large enough to kill a phone's tab.
 const MAX_GIF_BYTES: usize = 3_750_000;
-const MAX_GIF_EDGE: u32 = 16_384;
+const MAX_GIF_EDGE: u32 = 2048;
 
-fn json(value: Value) -> Response {
+pub(crate) fn json(value: Value) -> Response {
     ([(CONTENT_TYPE, "application/json")], value.to_string()).into_response()
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error(status: StatusCode, message: &str) -> Response {
     (
         status,
         [(CONTENT_TYPE, "application/json")],
@@ -57,21 +45,21 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "not found")
 }
 
-fn failed(problem: store::Error) -> Response {
+pub(crate) fn failed(problem: store::Error) -> Response {
     log::error!("web api: {problem}");
     error(StatusCode::INTERNAL_SERVER_ERROR, "store")
 }
 
-fn time(at: DateTime<Utc>) -> String {
+pub(crate) fn time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// The decoded value of `key` in the query. `+` stays a plus, so a raw RFC 3339 offset works.
-fn query(uri: &Uri, key: &str) -> Option<String> {
+pub(crate) fn query(uri: &Uri, key: &str) -> Option<String> {
     uri.query()?.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         (name == key).then(|| percent_decode_str(value).decode_utf8_lossy().into_owned())
@@ -85,227 +73,6 @@ pub async fn status(State(state): State<Arc<WebState>>) -> Response {
     let me = meta("me_user_id")
         .map(|id| json!({"id": id, "name": meta("me_display_name").unwrap_or_default()}));
     json(json!({"teams_signed_in": signed_in, "me": me}))
-}
-
-/// `GET /api/sidebar`
-pub async fn sidebar(State(state): State<Arc<WebState>>) -> Response {
-    let store = &state.store;
-    let (sidebar, folders) = match (store.sidebar(), store.folders()) {
-        (Ok(sidebar), Ok(folders)) => (sidebar, folders),
-        (Err(problem), _) | (_, Err(problem)) => return failed(problem),
-    };
-    let me = store.meta("me_user_id").ok().flatten();
-    let muted_section = teams_core::stored_section_settings(store).enabled(ChatSection::Muted);
-    let sections: Vec<Value> = sections(&sidebar.chats, &folders, muted_section)
-        .into_iter()
-        .map(|section| {
-            let chats: Vec<Value> = section
-                .chats
-                .iter()
-                .map(|chat| chat_row(chat, me.as_deref()))
-                .collect();
-            json!({"id": section.id, "title": section.title, "chats": chats})
-        })
-        .collect();
-    json(json!({ "sections": sections }))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FolderKind {
-    Favorites,
-    UserCreated,
-    Recent,
-    Meeting,
-    Muted,
-}
-
-/// As `folder_kind` in `crates/app-state/src/data.rs`.
-fn folder_kind(kind: &str) -> FolderKind {
-    let lowered = kind.to_ascii_lowercase();
-    if lowered.contains("favorite") {
-        FolderKind::Favorites
-    } else if lowered.contains("recent") {
-        FolderKind::Recent
-    } else if lowered.contains("meeting") {
-        FolderKind::Meeting
-    } else if lowered.contains("muted") {
-        FolderKind::Muted
-    } else {
-        FolderKind::UserCreated
-    }
-}
-
-struct Section<'a> {
-    id: String,
-    title: String,
-    chats: Vec<&'a ChatRecord>,
-}
-
-/// The Chat list sections in the desktop order: a port of `build_sections` in
-/// `crates/app-state/src/sidebar_model.rs` for chats only (no channels in folders, no paging).
-/// Folders come in the server order; Other chats sits where the Recent folder is, else after
-/// them; the Muted section only when the user turned it on.
-fn sections<'a>(
-    chats: &'a [ChatRecord],
-    folders: &[FolderRecord],
-    muted_section: bool,
-) -> Vec<Section<'a>> {
-    // Before the first folder read, the app shows an empty Favorites folder.
-    let fallback = [FolderRecord {
-        id: "favorites".to_owned(),
-        name: String::new(),
-        kind: "Favorites".to_owned(),
-        expanded: true,
-        conversation_ids: Vec::new(),
-    }];
-    let folders = if folders.is_empty() {
-        &fallback[..]
-    } else {
-        folders
-    };
-    let by_id: HashMap<&str, &ChatRecord> =
-        chats.iter().map(|chat| (chat.id.as_str(), chat)).collect();
-    let mut placed: HashSet<&str> = HashSet::new();
-    let mut built: Vec<Option<Section>> = folders
-        .iter()
-        .map(|folder| {
-            let title = match folder_kind(&folder.kind) {
-                FolderKind::Favorites if folder.name.trim().is_empty() => FAVORITES.to_owned(),
-                FolderKind::Favorites | FolderKind::UserCreated => folder.name.clone(),
-                FolderKind::Recent | FolderKind::Meeting | FolderKind::Muted => return None,
-            };
-            let chats = folder
-                .conversation_ids
-                .iter()
-                .filter_map(|id| by_id.get(id.as_str()).copied())
-                .filter(|chat| placed.insert(chat.id.as_str()))
-                .collect();
-            Some(Section {
-                id: folder.id.clone(),
-                title,
-                chats,
-            })
-        })
-        .collect();
-    let (muted, rest): (Vec<&ChatRecord>, Vec<&ChatRecord>) = chats
-        .iter()
-        .filter(|chat| !placed.contains(chat.id.as_str()))
-        .partition(|chat| chat.muted && muted_section);
-    let folder_id = |kind: FolderKind, fallback: &str| {
-        folders
-            .iter()
-            .find(|folder| folder_kind(&folder.kind) == kind)
-            .map_or_else(|| fallback.to_owned(), |folder| folder.id.clone())
-    };
-    let mut others = Some(Section {
-        id: folder_id(FolderKind::Recent, OTHERS_ID),
-        title: OTHER_CHATS.to_owned(),
-        chats: rest,
-    });
-    let mut muted = (!muted.is_empty()).then(|| Section {
-        id: folder_id(FolderKind::Muted, MUTED_ID),
-        title: MUTED.to_owned(),
-        chats: muted,
-    });
-    let mut sections = Vec::new();
-    for (folder, section) in folders.iter().zip(&mut built) {
-        match folder_kind(&folder.kind) {
-            FolderKind::Favorites | FolderKind::UserCreated => sections.extend(section.take()),
-            FolderKind::Recent => sections.extend(others.take()),
-            FolderKind::Meeting => {}
-            FolderKind::Muted => sections.extend(muted.take()),
-        }
-    }
-    sections.extend(others);
-    sections.extend(muted);
-    sections
-}
-
-/// The people a chat shows: everyone but me, all of them in the notes chat.
-fn others<'a>(
-    chat: &'a ChatRecord,
-    me: Option<&'a str>,
-) -> impl Iterator<Item = &'a store::MemberRecord> {
-    let notes = teams_core::is_notes_chat(&chat.id);
-    chat.members.iter().filter(move |member| {
-        notes
-            || match (member.user_id.as_deref(), me) {
-                (Some(user_id), Some(me)) => user_id != me,
-                _ => true,
-            }
-    })
-}
-
-/// The avatar key of a group's own picture.
-fn picture_key(chat: &ChatRecord) -> Option<String> {
-    let url = chat.picture_url.as_deref()?;
-    (chat.kind == "group").then(|| teams_core::chat_picture_key(url))
-}
-
-/// The avatar keys of the faces and group pictures in the chat list, and my own.
-pub fn face_ids(store: &Store) -> Result<Vec<String>, store::Error> {
-    let me = store.meta("me_user_id")?;
-    let mut ids = Vec::new();
-    for chat in store.sidebar()?.chats {
-        match picture_key(&chat) {
-            Some(key) => ids.push(key),
-            None => ids.extend(
-                others(&chat, me.as_deref())
-                    .take(FACES)
-                    .filter_map(|member| member.user_id.clone()),
-            ),
-        }
-    }
-    ids.extend(me);
-    Ok(ids)
-}
-
-/// One chat-list row, with the preview rules of `preview_for` in `sidebar_model.rs`.
-fn chat_row(chat: &ChatRecord, me: Option<&str>) -> Value {
-    let sender_id = chat
-        .last_message_sender_id
-        .as_deref()
-        .filter(|sender_id| !sender_id.is_empty());
-    let text = chat
-        .last_message_preview
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    let own = sender_id.is_some() && sender_id == me;
-    let one_on_one = chat.kind.eq_ignore_ascii_case("oneOnOne");
-    let (preview, preview_sender, own_preview) = match text {
-        _ if chat.last_message_deleted => (Some(DELETED), None, false),
-        None => (None, None, false),
-        Some(text) if sender_id.is_none() && teams_core::is_event_preview(text) => {
-            (Some(text), None, false)
-        }
-        Some(text) => {
-            let sender = chat
-                .last_message_sender_name
-                .as_deref()
-                .and_then(|name| name.split_whitespace().next())
-                .filter(|_| !own && !one_on_one);
-            (Some(text), sender, own)
-        }
-    };
-    let members: Vec<Value> = others(chat, me)
-        .take(FACES)
-        .map(|member| json!({"id": member.user_id, "name": member.display_name}))
-        .collect();
-    let picture = picture_key(chat).map(|key| format!("/api/avatars/{}", segment(&key)));
-    json!({
-        "id": chat.id,
-        "title": chat.display_title(),
-        "kind": chat.kind,
-        "at": chat.preview_at.or(chat.last_message_at).map(time),
-        "preview": preview,
-        "preview_sender": preview_sender,
-        "own_preview": own_preview,
-        "unread": chat.unread,
-        "muted": chat.muted,
-        "members": members,
-        "picture": picture,
-    })
 }
 
 /// `GET /api/chats/{id}/messages?before=<RFC 3339>&limit=<1..100>`: oldest first.
@@ -332,7 +99,7 @@ pub async fn messages(
         Some(Ok(limit)) => limit.clamp(1, MAX_LIMIT),
         Some(Err(_)) => return error(StatusCode::BAD_REQUEST, "limit"),
     };
-    let teams = state.engine.get();
+    let teams = state.core();
     let read = || stored_page(store, &chat_id, before, limit, teams.is_some());
     let mut page = match read() {
         Ok(page) => page,
@@ -340,7 +107,7 @@ pub async fn messages(
     };
     // The store ran out: ask Teams, which may answer pages that hold nothing to show.
     for _ in 0..MAX_OLDER_READS {
-        let Some(teams) = teams.filter(|_| page.ran_out) else {
+        let Some(teams) = teams.as_ref().filter(|_| page.ran_out) else {
             break;
         };
         if let Err(failure) = teams::read(&state, teams, Read::Older(chat_id.clone())).await {
@@ -355,7 +122,7 @@ pub async fn messages(
     let messages: Vec<Value> = page
         .messages
         .iter()
-        .map(|record| message_json(state.source.as_ref(), record, me.as_deref(), &chat))
+        .map(|record| message_json(&state, record, me.as_deref(), &chat.members))
         .collect();
     json(json!({"messages": messages, "more": page.more}))
 }
@@ -406,12 +173,15 @@ fn stored_page(
     })
 }
 
-fn message_json(
-    source: &dyn TeamsSource,
+/// One message for the page, with what the features add to it. `members` name the people of
+/// roster notices.
+pub(crate) fn message_json(
+    state: &Arc<WebState>,
     record: &MessageRecord,
     me: Option<&str>,
-    chat: &ChatRecord,
+    members: &[MemberRecord],
 ) -> Value {
+    let source = &state.source;
     let extras = source.message_extras(record, me);
     let sizes = teams_core::images(record);
     let images: Vec<Value> = extras
@@ -447,7 +217,7 @@ fn message_json(
     } else {
         spans::message_body(record)
     };
-    json!({
+    let mut message = json!({
         "id": record.message_id,
         "sender_id": record.sender_id,
         "sender_name": record.sender_name,
@@ -455,15 +225,19 @@ fn message_json(
         "own": me.is_some() && record.sender_id.as_deref() == me,
         "edited": record.edited_at.is_some(),
         "deleted": record.deleted,
-        "system": system_text(record, chat),
+        "system": system_text(record, members),
         "spans": body,
         "reactions": reactions,
         "images": images,
-    })
+    });
+    if let Some(fields) = message.as_object_mut() {
+        features::decorate(state, record, fields);
+    }
+    message
 }
 
 /// A call or roster notice in Teams wording; `None` for a message someone wrote.
-fn system_text(record: &MessageRecord, chat: &ChatRecord) -> Option<String> {
+fn system_text(record: &MessageRecord, members: &[MemberRecord]) -> Option<String> {
     if let Some(event) = teams_core::call_event(record) {
         return Some(event.plain_text());
     }
@@ -471,7 +245,7 @@ fn system_text(record: &MessageRecord, chat: &ChatRecord) -> Option<String> {
     Some(event.text(|user_id, name| {
         name.map(str::to_owned)
             .or_else(|| {
-                chat.members
+                members
                     .iter()
                     .find(|member| member.user_id.is_some() && member.user_id.as_deref() == user_id)
                     .map(|member| member.display_name.clone())
@@ -480,7 +254,7 @@ fn system_text(record: &MessageRecord, chat: &ChatRecord) -> Option<String> {
     }))
 }
 
-fn picture(bytes: Vec<u8>, content_type: &str) -> Response {
+pub(crate) fn picture(bytes: Vec<u8>, content_type: &str) -> Response {
     let content_type = HeaderValue::from_str(content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     (
@@ -573,18 +347,11 @@ fn cached(store: &Store, key: &str) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-struct NewMessage {
-    text: String,
-    /// Names this send, so the same request arriving twice sends once.
-    id: Option<String>,
-}
-
 /// The page's composer reads these texts: only an answer it knows means "not sent".
 const NOT_SENT: &str = "not sent";
 const MAYBE_SENT: &str = "maybe sent";
 
-fn refused(failure: Failure) -> Response {
+pub(crate) fn refused(failure: Failure) -> Response {
     match failure {
         Failure::NotSignedIn => error(StatusCode::SERVICE_UNAVAILABLE, "teams not signed in"),
         Failure::UnknownChat => not_found(),
@@ -593,53 +360,19 @@ fn refused(failure: Failure) -> Response {
 }
 
 /// A failed write: the log line carries the error class only, never message text.
-fn write_failed(what: &str, problem: &teams_core::Error) -> Response {
+pub(crate) fn write_failed(what: &str, problem: &teams_core::Error) -> Response {
     log::warn!("web {what} failed: {}", crate::loggable(problem));
     refused(Failure::from(problem))
 }
 
-/// Tells open pages. Nobody listening is normal, so the result is dropped.
-fn changed(state: &WebState, change: Change) {
-    let _ = state.changes.send(change);
-}
-
-/// `POST /api/chats/{id}/sync`: reads the messages the store lacks from Teams. `synced` is false
-/// while there is no Teams to ask (demo mode, or before sign-in); a failed read is an error.
-pub async fn sync(State(state): State<Arc<WebState>>, Path(chat_id): Path<String>) -> Response {
-    let Some(teams) = state.engine.get() else {
-        return json(json!({"synced": false}));
-    };
-    match teams::read(&state, teams, Read::Newer(chat_id)).await {
-        Ok(()) => json(json!({"synced": true})),
-        Err(failure) => refused(failure),
-    }
-}
-
-/// `POST /api/chats/{id}/messages` `{"text", "id"}`: sent as the agent's direct writes are, with no
-/// review and not through the agent hub. 201 is sent and 504 may have been sent; the page may
-/// offer a second try after any other answer of this server.
-pub async fn send_message(
-    State(state): State<Arc<WebState>>,
-    Path(chat_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    let Ok(NewMessage { text, id }) = serde_json::from_slice(&body) else {
-        return error(StatusCode::BAD_REQUEST, "text");
-    };
-    if text.trim().is_empty() || text.chars().count() > MAX_TEXT_CHARS {
-        return error(StatusCode::BAD_REQUEST, "text");
-    }
-    if id.as_ref().is_some_and(|id| id.len() > MAX_SEND_ID_BYTES) {
-        return error(StatusCode::BAD_REQUEST, "id");
-    }
-    let Some(teams) = state.engine.get() else {
-        return refused(Failure::NotSignedIn);
-    };
-    match teams::send(&state, teams, &chat_id, text.trim(), id).await {
-        Sent::Yes { message_id } => (
+/// The answer to a write that went through `send_once`: 201 is sent and 504 may have been sent;
+/// the page may offer a second try after any other answer of this server.
+pub(crate) fn sent_answer(sent: Sent) -> Response {
+    match sent {
+        Sent::Yes { id } => (
             StatusCode::CREATED,
             [(CONTENT_TYPE, "application/json")],
-            json!({"id": message_id}).to_string(),
+            json!({"id": id}).to_string(),
         )
             .into_response(),
         Sent::No(Failure::NotSignedIn) => refused(Failure::NotSignedIn),
@@ -648,12 +381,29 @@ pub async fn send_message(
     }
 }
 
+/// Tells open pages. Nobody listening is normal, so the result is dropped.
+pub(crate) fn changed(state: &WebState, change: Change) {
+    let _ = state.changes.send(change);
+}
+
+/// `POST /api/chats/{id}/sync`: reads the messages the store lacks from Teams. `synced` is false
+/// while there is no Teams to ask (demo mode, or before sign-in); a failed read is an error.
+pub async fn sync(State(state): State<Arc<WebState>>, Path(chat_id): Path<String>) -> Response {
+    let Some(teams) = state.core() else {
+        return json(json!({"synced": false}));
+    };
+    match teams::read(&state, &teams, Read::Newer(chat_id)).await {
+        Ok(()) => json(json!({"synced": true})),
+        Err(failure) => refused(failure),
+    }
+}
+
 /// `POST /api/chats/{id}/read`
 pub async fn mark_read(
     State(state): State<Arc<WebState>>,
     Path(chat_id): Path<String>,
 ) -> Response {
-    let Some(teams) = state.engine.get() else {
+    let Some(teams) = state.core() else {
         return refused(Failure::NotSignedIn);
     };
     match teams.mark_read(&chat_id).await {
@@ -665,110 +415,19 @@ pub async fn mark_read(
     }
 }
 
-/// `PUT /api/chats/{id}/messages/{mid}/reactions/{emoji}`
-pub async fn set_reaction(
-    State(state): State<Arc<WebState>>,
-    Path((chat_id, message_id, emoji)): Path<(String, String, String)>,
-) -> Response {
-    react(&state, &chat_id, &message_id, &emoji, true).await
-}
-
-/// `DELETE /api/chats/{id}/messages/{mid}/reactions/{emoji}`
-pub async fn unset_reaction(
-    State(state): State<Arc<WebState>>,
-    Path((chat_id, message_id, emoji)): Path<(String, String, String)>,
-) -> Response {
-    react(&state, &chat_id, &message_id, &emoji, false).await
-}
-
-async fn react(
-    state: &WebState,
-    chat_id: &str,
-    message_id: &str,
-    emoji: &str,
-    on: bool,
-) -> Response {
-    if !state.source.reaction_supported(emoji) {
-        return error(StatusCode::BAD_REQUEST, "reaction");
-    }
-    let Some(teams) = state.engine.get() else {
-        return refused(Failure::NotSignedIn);
-    };
-    let value = crate::deliver::reaction_value(emoji);
-    match teams.react(chat_id, message_id, &value, on).await {
-        Ok(()) => {
-            changed(state, Change::Chat(chat_id.to_owned()));
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(problem) => write_failed("reaction", &problem),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
 
-    use agent_source::AppSource;
     use chrono::Duration;
     use teams_core::SyncConfig;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::web::fake::{CHAT, Fake, chat_engine, numbered};
-    use crate::web::{routes, session};
-
-    async fn start(store: Store) -> (SocketAddr, String) {
-        serve(state_on(Arc::new(store))).await
-    }
-
-    fn state_on(store: Arc<Store>) -> Arc<WebState> {
-        Arc::new(WebState::new(
-            store.clone(),
-            Arc::new(AppSource::new(store)),
-            "secret".to_owned(),
-            Arc::new(|| Box::pin(async { false })),
-        ))
-    }
-
-    async fn serve(state: Arc<WebState>) -> (SocketAddr, String) {
-        let cookie = format!(
-            "cookie: rt_session={}\r\n",
-            session::key(&state.store).unwrap()
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, routes(state)).await });
-        (addr, cookie)
-    }
-
-    fn demo_store() -> Store {
-        let store = Store::open_in_memory().unwrap();
-        crate::demo::fill(&store).unwrap();
-        store
-    }
-
-    /// Status line, head (lowercased) and body.
-    async fn get(addr: SocketAddr, path: &str, headers: &str) -> (String, String, Vec<u8>) {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request =
-            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n");
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).await.unwrap();
-        let split = answer
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .unwrap();
-        let head = String::from_utf8_lossy(&answer[..split]).to_ascii_lowercase();
-        let status = head.lines().next().unwrap_or_default().to_owned();
-        (status, head, answer[split + 4..].to_vec())
-    }
-
-    async fn get_json(addr: SocketAddr, path: &str, cookie: &str) -> Value {
-        let (status, _, body) = get(addr, path, cookie).await;
-        assert!(status.starts_with("http/1.1 200"), "{path}: {status}");
-        serde_json::from_slice(&body).unwrap()
-    }
+    use crate::web::fake::{Fake, numbered};
+    use crate::web::spans::segment;
+    use crate::web::testing::{
+        LIVE, demo_store, get, get_json, post, serve, start, start_live, state_on, write,
+    };
 
     #[tokio::test]
     async fn status_says_not_signed_in() {
@@ -780,134 +439,6 @@ mod tests {
         );
         let (signed_out, _, _) = get(addr, "/api/status", "").await;
         assert!(signed_out.starts_with("http/1.1 401"), "{signed_out}");
-    }
-
-    #[tokio::test]
-    async fn sidebar_lists_demo_sections_in_order() {
-        let (addr, cookie) = start(demo_store()).await;
-        let sidebar = get_json(addr, "/api/sidebar", &cookie).await;
-        let sections = sidebar["sections"].as_array().unwrap();
-        let heads: Vec<(&str, &str)> = sections
-            .iter()
-            .map(|section| {
-                (
-                    section["title"].as_str().unwrap(),
-                    section["chats"][0]["title"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            heads,
-            [
-                ("Favorites", "Mara Lindqvist"),
-                ("Atlas", "Atlas core team"),
-                ("Other chats", "Lunch crew"),
-            ]
-        );
-        let lunch = &sections[2]["chats"][0];
-        assert_eq!(lunch["preview"], "Twelve thirty works for me.");
-        assert_eq!(lunch["preview_sender"], "Priya");
-        assert_eq!(lunch["own_preview"], false);
-        assert_eq!(
-            lunch["members"],
-            json!([{"id": "demo-lea", "name": "Lea Schneider"}, {"id": "demo-priya", "name": "Priya Nair"}])
-        );
-        let lea = sections[2]["chats"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|chat| chat["title"] == "Lea Schneider")
-            .unwrap();
-        assert_eq!(lea["own_preview"], true);
-        assert_eq!(lea["preview_sender"], Value::Null);
-    }
-
-    fn chat(id: &str, muted: bool) -> ChatRecord {
-        ChatRecord {
-            id: id.to_owned(),
-            kind: "group".to_owned(),
-            muted,
-            ..ChatRecord::default()
-        }
-    }
-
-    fn folder(id: &str, kind: &str, ids: &[&str]) -> FolderRecord {
-        FolderRecord {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            kind: kind.to_owned(),
-            expanded: true,
-            conversation_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
-        }
-    }
-
-    fn layout(sections: &[Section]) -> Vec<(String, Vec<String>)> {
-        sections
-            .iter()
-            .map(|section| {
-                (
-                    section.id.clone(),
-                    section.chats.iter().map(|chat| chat.id.clone()).collect(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn sections_follow_the_desktop_order() {
-        let chats = [
-            chat("a", false),
-            chat("quiet", true),
-            chat("b", false),
-            chat("c", false),
-        ];
-        let owned = |list: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
-            list.iter()
-                .map(|(id, chats)| {
-                    (
-                        (*id).to_owned(),
-                        chats.iter().map(|chat| (*chat).to_owned()).collect(),
-                    )
-                })
-                .collect()
-        };
-        // No folders yet: the empty Favorites folder, then everything in Other chats.
-        let fresh = sections(&chats, &[], false);
-        assert_eq!(
-            layout(&fresh),
-            owned(&[("favorites", &[]), ("others", &["a", "quiet", "b", "c"])])
-        );
-        assert_eq!(fresh[0].title, "Favorites");
-        let folders = [
-            folder("muted-id", "MutedChats", &[]),
-            folder("fav", "Favorites", &["c", "gone"]),
-            folder("recent-id", "RecentChats", &[]),
-            folder("work", "UserCreated", &["b", "c"]),
-            folder("meeting-id", "MeetingChats", &[]),
-        ];
-        // A chat sits in the first folder that lists it; muted stays in Other chats by default.
-        assert_eq!(
-            layout(&sections(&chats, &folders, false)),
-            owned(&[
-                ("fav", &["c"]),
-                ("recent-id", &["a", "quiet"]),
-                ("work", &["b"]),
-            ])
-        );
-        assert_eq!(
-            layout(&sections(&chats, &folders, true)),
-            owned(&[
-                ("muted-id", &["quiet"]),
-                ("fav", &["c"]),
-                ("recent-id", &["a"]),
-                ("work", &["b"]),
-            ])
-        );
-        let titles: Vec<String> = sections(&chats, &folders, true)
-            .into_iter()
-            .map(|section| section.title)
-            .collect();
-        assert_eq!(titles, ["Muted", "fav", "Other chats", "work"]);
     }
 
     const RELEASE: &str = "19%3Ademo-release%40thread.v2";
@@ -1166,7 +697,14 @@ mod tests {
             "/api/chats/{RELEASE}/messages/{}/images/{image}",
             segment(id)
         );
-        for (bytes, kind) in [(gif, "image/gif"), (too_big, "image/jpeg")] {
+        // A small file whose canvas is 4096 wide.
+        let mut wide = gif.clone();
+        wide[6..8].copy_from_slice(&4096u16.to_le_bytes());
+        for (bytes, kind) in [
+            (gif, "image/gif"),
+            (too_big, "image/jpeg"),
+            (wide, "image/png"),
+        ] {
             let stored = store::ImageRecord {
                 key: key.clone(),
                 bytes: bytes.clone(),
@@ -1257,30 +795,6 @@ mod tests {
         }
     }
 
-    /// The status line and body of a write with a JSON body.
-    async fn write(
-        addr: SocketAddr,
-        method: &str,
-        path: &str,
-        cookie: &str,
-        body: &str,
-    ) -> (String, String) {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{cookie}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).await.unwrap();
-        let answer = String::from_utf8_lossy(&answer).into_owned();
-        let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
-        (
-            head.lines().next().unwrap_or_default().to_owned(),
-            body.to_owned(),
-        )
-    }
-
     #[tokio::test]
     async fn send_before_sign_in_is_503() {
         let (addr, cookie) = start(demo_store()).await;
@@ -1301,53 +815,6 @@ mod tests {
             let (status, _) = write(addr, method, thumbs, &cookie, "").await;
             assert!(status.starts_with("HTTP/1.1 503"), "{method}: {status}");
         }
-    }
-
-    #[tokio::test]
-    async fn empty_or_huge_text_is_400() {
-        let (addr, cookie) = start(demo_store()).await;
-        let huge = format!(r#"{{"text":"{}"}}"#, "a".repeat(MAX_TEXT_CHARS + 1));
-        for body in [
-            r#"{"text":""}"#,
-            r#"{"text":"  \n"}"#,
-            "{}",
-            "nope",
-            huge.as_str(),
-        ] {
-            let (status, _) =
-                write(addr, "POST", "/api/chats/demo-1/messages", &cookie, body).await;
-            assert!(status.starts_with("HTTP/1.1 400"), "{status}");
-        }
-        // The limit itself is fine: it only fails later, for lack of Teams.
-        let limit = format!(r#"{{"text":"{}"}}"#, "é".repeat(MAX_TEXT_CHARS));
-        let (status, _) = write(addr, "POST", "/api/chats/demo-1/messages", &cookie, &limit).await;
-        assert!(status.starts_with("HTTP/1.1 503"), "{status}");
-    }
-
-    #[tokio::test]
-    async fn unsupported_reaction_is_400() {
-        let (addr, cookie) = start(demo_store()).await;
-        for method in ["PUT", "DELETE"] {
-            let path = "/api/chats/demo-1/messages/1/reactions/not%20an%20emoji";
-            let (status, _) = write(addr, method, path, &cookie, "").await;
-            assert!(status.starts_with("HTTP/1.1 400"), "{method}: {status}");
-        }
-    }
-
-    /// The web app over the real engine, with a fake Teams behind it.
-    async fn start_live(fake: &Arc<Fake>, config: SyncConfig) -> (SocketAddr, String, Arc<Store>) {
-        let engine = chat_engine(fake, config).await;
-        let store = engine.store().clone();
-        let state = state_on(store.clone());
-        assert!(state.engine.set(Arc::new(engine)).is_ok());
-        let (addr, cookie) = serve(state).await;
-        (addr, cookie, store)
-    }
-
-    const LIVE: &str = "/api/chats/19%3Achat%40thread.v2";
-
-    async fn post(addr: SocketAddr, cookie: &str, path: &str, body: &str) -> (String, String) {
-        write(addr, "POST", &format!("{LIVE}/{path}"), cookie, body).await
     }
 
     fn numbers(page: &Value) -> Vec<u32> {
@@ -1426,7 +893,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         fake.set_chat_messages(numbered(3));
         let gate = Arc::new(tokio::sync::Notify::new());
-        *fake.link_page_gate.lock().unwrap() = Some(gate.clone());
+        *fake.chat_page_gate.lock().unwrap() = Some(gate.clone());
         let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
         let held = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1443,7 +910,41 @@ mod tests {
             assert!(status.starts_with("HTTP/1.1 200"), "{status}");
             assert_eq!(body, r#"{"synced":true}"#);
         }
-        assert_eq!(*fake.chat_calls.lock().unwrap(), 1);
+        // The two that joined read once more after it, together unless one came late.
+        let calls = *fake.chat_calls.lock().unwrap();
+        assert!((2..=3).contains(&calls), "{calls}");
+    }
+
+    /// A sync that joins one under way gets an answer from a read that started after it asked:
+    /// the page marks the chat read on it.
+    #[tokio::test]
+    async fn a_joined_sync_also_has_what_arrived_before_it_asked() {
+        let fake = Arc::new(Fake::default());
+        fake.set_chat_messages(numbered(3));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.chat_page_gate.lock().unwrap() = Some(gate.clone());
+        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
+        let first = tokio::spawn({
+            let cookie = cookie.clone();
+            async move { post(addr, &cookie, "sync", "").await }
+        });
+        // The first read has the chat's page and waits.
+        while *fake.chat_calls.lock().unwrap() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        fake.set_chat_messages(numbered(4));
+        let second = tokio::spawn(async move { post(addr, &cookie, "sync", "").await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        gate.notify_one();
+        let (status, _) = second.await.unwrap();
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let stored = store.messages(crate::web::fake::CHAT, None, 10).unwrap();
+        assert_eq!(
+            stored.len(),
+            4,
+            "the second answer comes after m4 is stored"
+        );
+        assert!(first.await.unwrap().0.starts_with("HTTP/1.1 200"));
     }
 
     #[tokio::test]
@@ -1498,98 +999,5 @@ mod tests {
         *fake.chat_messages_fail.lock().unwrap() = false;
         let page = get_json(addr, &older, &cookie).await;
         assert_eq!(numbers(&page), (1..=10).collect::<Vec<u32>>());
-    }
-
-    #[tokio::test]
-    async fn a_send_is_sent_not_sent_or_maybe_sent() {
-        let fake = Arc::new(Fake::default());
-        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
-        let hi = r#"{"text":"hi"}"#;
-        for (answer, status, body) in [
-            (Some(403), "HTTP/1.1 502", r#"{"error":"not sent"}"#),
-            (Some(500), "HTTP/1.1 504", r#"{"error":"maybe sent"}"#),
-            (Some(0), "HTTP/1.1 504", r#"{"error":"maybe sent"}"#),
-            (None, "HTTP/1.1 201", r#"{"id":"1727203440000"}"#),
-        ] {
-            let before = fake.calls().len();
-            *fake.failing_post.lock().unwrap() = answer;
-            let (got, text) = post(addr, &cookie, "messages", hi).await;
-            assert!(got.starts_with(status), "{answer:?}: {got}");
-            assert_eq!(text, body);
-            let posts = fake.calls()[before..]
-                .iter()
-                .filter(|call| call.starts_with("chatsvc post"))
-                .count();
-            assert_eq!(posts, 1, "{answer:?} is never tried again");
-        }
-        let sent = store.messages(CHAT, None, 5).unwrap();
-        assert_eq!(sent.len(), 1);
-    }
-
-    /// Chrome was seen to post three times on a connection that broke before the answer.
-    #[tokio::test]
-    async fn a_repeated_request_sends_once() {
-        let fake = Arc::new(Fake::default());
-        let gate = Arc::new(tokio::sync::Notify::new());
-        *fake.post_gate.lock().unwrap() = Some(gate.clone());
-        let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
-        let body = r#"{"text":"hi","id":"one"}"#;
-        let release = async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            gate.notify_one();
-        };
-        let (first, repeated, ()) = tokio::join!(
-            post(addr, &cookie, "messages", body),
-            post(addr, &cookie, "messages", body),
-            release
-        );
-        assert!(first.0.starts_with("HTTP/1.1 201"), "{}", first.0);
-        assert_eq!(first, repeated);
-        assert_eq!(first, post(addr, &cookie, "messages", body).await);
-        assert_eq!(fake.chatsvc_posts.lock().unwrap().len(), 1);
-        // The same text again on purpose is a new message.
-        post(addr, &cookie, "messages", r#"{"text":"hi","id":"two"}"#).await;
-        assert_eq!(fake.chatsvc_posts.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_dropped_connection_does_not_cancel_a_send() {
-        let fake = Arc::new(Fake::default());
-        let gate = Arc::new(tokio::sync::Notify::new());
-        *fake.post_gate.lock().unwrap() = Some(gate.clone());
-        let (addr, cookie, store) = start_live(&fake, SyncConfig::default()).await;
-        let phone =
-            tokio::spawn(async move { post(addr, &cookie, "messages", r#"{"text":"hi"}"#).await });
-        let wait = std::time::Duration::from_millis(20);
-        while fake.post_gate.lock().unwrap().is_some() {
-            tokio::time::sleep(wait).await;
-        }
-        phone.abort();
-        assert!(phone.await.is_err());
-        tokio::time::sleep(wait * 5).await;
-        gate.notify_one();
-        for _ in 0..100 {
-            if !store.messages(CHAT, None, 5).unwrap().is_empty() {
-                return;
-            }
-            tokio::time::sleep(wait).await;
-        }
-        panic!("the message was not sent and stored");
-    }
-
-    #[test]
-    fn listed_faces_are_the_ones_the_list_draws() {
-        let store = demo_store();
-        store
-            .upsert_chats(&[ChatRecord {
-                picture_url: Some("https://demo.invalid/p".to_owned()),
-                picture_known: true,
-                ..chat("19:pictured@thread.v2", false)
-            }])
-            .unwrap();
-        let ids = face_ids(&store).unwrap();
-        assert!(ids.contains(&"demo-me".to_owned()));
-        assert!(ids.contains(&"demo-mara".to_owned()));
-        assert!(ids.contains(&teams_core::chat_picture_key("https://demo.invalid/p")));
     }
 }
