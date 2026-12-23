@@ -492,7 +492,9 @@ async fn sidebar(State(state): State<Arc<WebState>>) -> Response {
         (Err(problem), _) | (_, Err(problem)) => return failed(problem),
     };
     let me = store.meta("me_user_id").ok().flatten();
-    let muted_section = teams_core::stored_section_settings(store).enabled(ChatSection::Muted);
+    let muted_section = teams_core::stored_section_settings(store)
+        .unwrap_or_default()
+        .enabled(ChatSection::Muted);
     let more = teams(&state).is_some_and(|teams| teams.has_older_chats());
     let sections: Vec<Value> = sections(&sidebar.chats, &folders, muted_section)
         .into_iter()

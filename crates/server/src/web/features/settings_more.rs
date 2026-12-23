@@ -157,6 +157,7 @@ fn demo_orgs() -> Vec<Tenant> {
         id: id.to_owned(),
         name: name.to_owned(),
         guest,
+        home: !guest,
         user_id: None,
     };
     vec![
@@ -304,6 +305,7 @@ mod tests {
             id: "a/b?c".into(),
             name: "Odd".into(),
             guest: true,
+            home: false,
             user_id: None,
         });
         assert_eq!(odd["link"], Value::Null);

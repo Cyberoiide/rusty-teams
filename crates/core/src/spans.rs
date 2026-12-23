@@ -1132,6 +1132,7 @@ fn push_image(element: ElementRef<'_>, spans: &mut Vec<Span>) {
             spans.push(Span::CustomEmoji {
                 name: name.to_owned(),
                 url: src,
+                glyph: None,
             });
             return;
         }
@@ -1417,6 +1418,7 @@ mod tests {
                 Span::CustomEmoji {
                     name: name.into(),
                     url: src.into(),
+                    glyph: None,
                 },
             ]
         };

@@ -138,7 +138,7 @@ impl Walk<'_> {
                 // Without an id the image route cannot find it.
                 None => return,
             },
-            Span::CustomEmoji { name, url } => json!({"t": "emoji", "name": name, "src": url}),
+            Span::CustomEmoji { name, url, .. } => json!({"t": "emoji", "name": name, "src": url}),
             Span::Sized(size, children) => {
                 let size = match size {
                     FontSize::Small => json!("small"),
@@ -283,7 +283,8 @@ mod tests {
         assert_eq!(
             one(Span::CustomEmoji {
                 name: "party".to_owned(),
-                url: "https://example.com/party.png".to_owned()
+                url: "https://example.com/party.png".to_owned(),
+                glyph: None,
             }),
             json!({"t": "emoji", "name": "party", "src": "https://example.com/party.png"})
         );

@@ -349,6 +349,8 @@ pub(super) fn mention_inputs(
                 // Everyone of this chat, whatever the page says.
                 "everyone" => MentionInput::everyone(chat, name),
                 "tag" => MentionInput::tag(&mention.id, name),
+                // The engine finds the bot's app id when it sends.
+                "bot" => MentionInput::bot(&mention.id, None, name),
                 _ => return None,
             })
         })
@@ -402,6 +404,11 @@ fn mention_json(candidate: &MentionCandidate) -> Value {
         MentionCandidate::Team { team_id, .. } => ("team", team_id, ""),
         MentionCandidate::Everyone { chat_id } => ("everyone", chat_id, ""),
         MentionCandidate::Tag { tag_id, .. } => ("tag", tag_id, ""),
+        MentionCandidate::Bot {
+            bot_id,
+            description,
+            ..
+        } => ("bot", bot_id, description.as_deref().unwrap_or_default()),
     };
     json!({"kind": kind, "id": id, "name": candidate.display_name(), "detail": detail})
 }

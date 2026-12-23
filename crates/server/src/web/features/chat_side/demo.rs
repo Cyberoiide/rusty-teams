@@ -132,6 +132,7 @@ pub fn profile(user_id: &str) -> Option<PersonProfile> {
             "{}@example.com",
             name.to_lowercase().replace(' ', ".")
         )),
+        user_principal_name: None,
         work_phones: vec!["+1 555 0100".to_owned()],
         mobile_phone: None,
         manager: (!me).then(|| person(PEOPLE[0])),

@@ -88,7 +88,8 @@ for_engines!(impl Calls {
         Box::pin(self.list_call_logs())
     }
     fn join_url<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(self.meeting_join_url(chat))
+        // A meeting without a link joins from its organizer in the desktop app only.
+        Box::pin(async move { Ok(self.meeting_join(chat).await?.and_then(|meeting| meeting.url)) })
     }
 });
 

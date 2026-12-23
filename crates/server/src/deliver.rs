@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use agent_source::emoticons::base_glyph;
 use agent_source::message_html::send_html;
 use agent_source::reactions::{api_reaction, reaction_glyph};
 use chrono::{DateTime, Utc};
-use mcp::{AgentHub, Outcome, Proposal, ReactionOutcome, ReactionProposal, UiEvent};
+use mcp::{AgentHub, MessageAction, Outcome, Proposal, ReactionOutcome, ReactionProposal, UiEvent};
 use store::{MessageRecord, Store};
 use teams_core::{Draft, Error, MentionInput, MessageExtras, Remote, SyncEngine};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -54,7 +55,7 @@ pub async fn run<R: Remote>(
                 Queued::Message(proposal, delivery) => {
                     send(&engine, hub, &proposal, delivery).await
                 }
-                Queued::Reaction(reaction) => react(&engine, hub, &reaction).await,
+                Queued::Reaction(reaction) => react(&engine, store, hub, &reaction).await,
             }
         }
     };
@@ -243,33 +244,84 @@ pub fn reaction_value(emoji: &str) -> String {
     api_reaction(&reaction_glyph(emoji))
 }
 
-async fn react<R: Remote>(engine: &SyncEngine<R>, hub: &AgentHub, reaction: &ReactionProposal) {
-    let result = engine
-        .post_reaction(
+/// The own reaction to take back: the stored one that matches `emoji` regardless of skin tone,
+/// as the app's `own_reaction_glyph`. `None` when there is none, then nothing is sent.
+fn own_reaction(store: &Store, reaction: &ReactionProposal, emoji: &str) -> Option<String> {
+    let me = store.meta("me_user_id").ok().flatten()?;
+    let record = store
+        .messages_by_id(
             &reaction.conversation_id,
-            &reaction.message_id,
-            &reaction_value(&reaction.emoji),
+            std::slice::from_ref(&reaction.message_id),
         )
-        .await;
+        .ok()?
+        .remove(&reaction.message_id)?;
+    let wanted = base_glyph(&reaction_glyph(emoji));
+    teams_core::reactions(&record)
+        .into_iter()
+        .find(|own| {
+            own.user_id.as_deref() == Some(me.as_str())
+                && base_glyph(&reaction_glyph(&own.reaction_type)) == wanted
+        })
+        .map(|own| reaction_glyph(&own.reaction_type))
+}
+
+/// Carries out a change to one existing message, as the app's `agent_direct::apply_change`.
+async fn react<R: Remote>(
+    engine: &SyncEngine<R>,
+    store: &Store,
+    hub: &AgentHub,
+    reaction: &ReactionProposal,
+) {
+    let (conversation_id, message_id) = (&reaction.conversation_id, &reaction.message_id);
+    let result = match &reaction.action {
+        MessageAction::React { emoji } => {
+            engine
+                .post_reaction(conversation_id, message_id, &reaction_value(emoji))
+                .await
+        }
+        MessageAction::Unreact { emoji } => match own_reaction(store, reaction, emoji) {
+            Some(glyph) => {
+                engine
+                    .unset_reaction(conversation_id, message_id, &api_reaction(&glyph))
+                    .await
+            }
+            None => Ok(()),
+        },
+        MessageAction::Delete => {
+            engine
+                .soft_delete_confirmed(conversation_id, message_id)
+                .await
+        }
+        MessageAction::Edit { text, mentions } => {
+            let html = send_html(&Draft::from_markdown(text.trim()).to_html());
+            let mentions: Vec<MentionInput> = mentions
+                .iter()
+                .map(|mention| MentionInput::user(&mention.user_id, &mention.name))
+                .collect();
+            engine
+                .edit_post_confirmed(conversation_id, message_id, &html, &mentions, None)
+                .await
+        }
+    };
     match result {
         Ok(()) => {
             log::info!(
-                "reacted to {} in {}",
-                reaction.message_id,
-                reaction.conversation_id
+                "{} done on {message_id} in {conversation_id}",
+                reaction.action.name()
             );
+            if !matches!(reaction.action, MessageAction::React { .. }) {
+                return;
+            }
             // The reaction is set: only the cache misses it until the next sync of the message.
-            if let Err(error) = engine
-                .refresh_message(&reaction.conversation_id, &reaction.message_id)
-                .await
-            {
+            if let Err(error) = engine.refresh_message(conversation_id, message_id).await {
                 log::warn!("message not read after a reaction: {}", loggable(&error));
             }
         }
         Err(error) => {
             let (never_left, reason) = failure(&error);
             log::warn!(
-                "reaction {} to {} in {} failed after it was accepted: {reason}",
+                "{} {} to {} in {} failed after it was accepted: {reason}",
+                reaction.action.name(),
                 reaction.id,
                 reaction.message_id,
                 reaction.conversation_id
@@ -414,7 +466,9 @@ mod tests {
         let reaction = |emoji: &str| mcp::NewReactionProposal {
             conversation_id: "19:c@thread.v2".to_owned(),
             message_id: "m1".to_owned(),
-            emoji: emoji.to_owned(),
+            action: mcp::MessageAction::React {
+                emoji: emoji.to_owned(),
+            },
             direct: true,
             ..mcp::NewReactionProposal::default()
         };
@@ -444,7 +498,9 @@ mod tests {
         mcp::NewReactionProposal {
             conversation_id: "19:c@thread.v2".to_owned(),
             message_id: "m1".to_owned(),
-            emoji: emoji.to_owned(),
+            action: mcp::MessageAction::React {
+                emoji: emoji.to_owned(),
+            },
             direct: true,
             ..mcp::NewReactionProposal::default()
         }

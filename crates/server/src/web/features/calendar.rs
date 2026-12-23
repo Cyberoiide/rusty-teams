@@ -426,6 +426,8 @@ fn new_event(meeting: &NewMeeting) -> std::result::Result<NewEvent, &'static str
         repeat: Repeat::Never,
         details: meeting.note.clone(),
         show_as: ShowAs::Busy,
+        rooms: Vec::new(),
+        location: None,
     })
 }
 
