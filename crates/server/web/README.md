@@ -57,7 +57,7 @@ import { app, handlers, headerTabs, live, messageActions, rail, views } from "..
 | `accountMenu` | `accountMenu.push({ id: "status", label: "Available", icon: "status_available", run(anchor) {} })`, or `node: (close) => …` for a line of its own |
 | `settings` | `settings.push({ id: "theme", title: "Theme", create: () => el("div", …) })`, a section of `#/settings` |
 | `shortcuts` | `shortcuts.push({ id: "search", keys: "mod+k", label: "Search", run() {} })`. `mod` (Ctrl or Cmd), `alt`, `shift`, then the key, in this order. Without `mod` not while typing. |
-| `live` | `live.push({ id: "typing", type: "typing", handle: ({ data }) => {} })`. From the server: your `Change::Event`, `changed` (`chat` is an id or `null` for the list), `photos`. From the page: `resync` (live updates were away, fetch again), `status` (`data.teams_signed_in`). |
+| `live` | `live.push({ id: "typing", type: "typing", handle: ({ data }) => {} })`. From the server: your `Change::Event`, `changed` (`chat` is an id or `null` for the list), `photos`. From the page: `connected` (live updates start: what was fetched before may be old), `resync` (they were away, fetch again), `status` (`data.teams_signed_in`). |
 | `chatMenu` | `chatMenu.push({ id: "mute", label: (chat) => chat.muted ? "Unmute" : "Mute", icon: "notifications_off", danger: false, run(chat, anchor) {} })`, by right click or long press |
 | `sidebarSections` | `sidebarSections.push({ id: "quick", create: () => el("div", …) })`, above the chat list |
 | `faces` | `faces.push({ id: "presence", draw: (face, userId, size) => face })`: gives the avatar back, or a wrapper with the same `style.width` |
@@ -83,6 +83,8 @@ import { app, handlers, headerTabs, live, messageActions, rail, views } from "..
 **Channels** reuse `messageItems(messages, ctx)` of `message.js` with `keyedChildren(parent).draw(items)` of `dom.js`, and `createComposer({ send(chatId, payload) {}, placeholder, sendLabel: "Post to General", enterSends: false })` with `setChat(channelId, draftKey)`.
 
 **`api(method, path, body)`**: JSON in and out; an upload sends its bytes as base64 in the JSON. Errors have `status` and `code`.
+
+**People search** for any feature (chat-list serves it): `GET /api/people?q=<text>` (1 to 100 characters) gives `{ "people": [{ "id", "name", "mail", "title" }], "partial": false }`, at most 20: the people of stored chats first, then the directory's when Teams is signed in. `partial` is `true` when the directory took longer than 10 seconds: the same search again gets its answer, so say that instead of "nobody found". `mail` and `title` may be `null`; `id` is the user id that `POST /api/chats` and the members routes take.
 
 **`ui.js`**: `menu(anchor, [{ label, icon, run, danger, checked, disabled }, null, { node }])`, `popup(anchor, node, onClose)`, `dialog({ title, body, actions: [{ label, primary, danger, disabled, run }], small, onClose })`, `await confirm({ title, text, action, danger })` (its button does nothing for 400 ms after it opens), `toast(text, { label, run })`, `await pickChats({ title, action, max, search: async (text) => rows })` (rows or `null`), `onLongPress(node, open)`. An anchor is an element or `{ x, y }`.
 

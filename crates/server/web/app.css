@@ -1518,6 +1518,11 @@ dialog {
 
 .toast {
   position: fixed;
+  /* It is a popover: these undo the browser's own style of one. */
+  inset: auto;
+  margin: 0;
+  border: 0;
+  color: inherit;
   left: 50%;
   /* Clear of the message box and the tab bar. */
   bottom: calc(88px + env(safe-area-inset-bottom));

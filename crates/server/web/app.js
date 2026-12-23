@@ -324,6 +324,8 @@ function createShell(status) {
       if (reconnecting) {
         changed(null);
         tell({ type: "resync" });
+      } else {
+        tell({ type: "connected" });
       }
       reconnecting = false;
       retry = RETRY_MIN_MS;
