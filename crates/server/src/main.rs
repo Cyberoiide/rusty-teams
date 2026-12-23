@@ -74,6 +74,13 @@ enum Command {
         /// teams-lite's database, e.g. ~/.local/share/teams-lite/teams-lite.sqlite
         file: PathBuf,
     },
+    /// Store the notification sounds of a folder in the web app: for each of message, urgent,
+    /// mention, reaction, call and alert, the first of `<kind>.mp3`, `.wav`, `.ogg` and `.m4a`
+    /// replaces the sound of that kind.
+    ImportSounds {
+        /// The folder of the sound files.
+        folder: PathBuf,
+    },
 }
 
 // Host headers compare case-sensitively in `mcp`, while DNS names are not.
@@ -280,6 +287,9 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     if let Some(Command::ImportEmoji { file }) = &arguments.command {
         return import_emoji(&data_dir, file);
     }
+    if let Some(Command::ImportSounds { folder }) = &arguments.command {
+        return import_sounds(&data_dir, folder);
+    }
     let path = data_dir.join("teams.db");
     let store = Arc::new(
         Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
@@ -411,6 +421,25 @@ fn import_emoji(data_dir: &std::path::Path, file: &std::path::Path) -> Result<()
     );
     for (name, reason) in &done.refused {
         println!("  {name:?}: {reason}");
+    }
+    Ok(())
+}
+
+fn import_sounds(data_dir: &std::path::Path, folder: &std::path::Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err(format!("no folder at {}", folder.display()));
+    }
+    let db = web::open_db(data_dir).map_err(|error| format!("cannot open web.db: {error}"))?;
+    let done = web::features::notify_sounds::import(&db, folder)
+        .map_err(|error| format!("cannot import {}: {error}", folder.display()))?;
+    println!(
+        "imported {} ({}), refused {}",
+        done.imported.len(),
+        done.imported.join(", "),
+        done.refused.len()
+    );
+    for (file, reason) in &done.refused {
+        println!("  {file:?}: {reason}");
     }
     Ok(())
 }
@@ -606,6 +635,11 @@ mod tests {
         assert!(matches!(
             import.unwrap().command,
             Some(Command::ImportEmoji { file }) if file == std::path::Path::new("lite.sqlite")
+        ));
+        let import = Arguments::try_parse_from(["teams-server", "import-sounds", "sounds"]);
+        assert!(matches!(
+            import.unwrap().command,
+            Some(Command::ImportSounds { folder }) if folder == PathBuf::from("sounds")
         ));
     }
 
