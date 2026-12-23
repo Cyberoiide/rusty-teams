@@ -545,13 +545,29 @@ fn views(url: &str) -> Vec<String> {
     }
 }
 
+/// Whether `url` is a view Teams scales itself. Any other may be the sender's file as uploaded, so
+/// it is drawn only within the limits of a pack.
+fn is_rendition(url: &str) -> bool {
+    let Ok(url) = url.parse::<Uri>() else {
+        return false;
+    };
+    let object = url.path().strip_prefix("/v1/objects/");
+    object
+        .and_then(|object| object.split_once("/views/"))
+        .is_some_and(|(id, view)| {
+            let plain = view
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            is_object_id(id) && plain && (view == "imgo" || view.starts_with("imgt2"))
+        })
+}
+
 fn cached_art(state: &WebState, key: &str) -> Option<(Vec<u8>, Art)> {
     let image = state.store.image(key).ok().flatten()?;
-    // `imgpsh` is the sender's file as uploaded, unchecked: only within the limits of a pack.
-    let art = if key.ends_with("/content/imgpsh") {
-        check_art(&image.bytes).ok()?
-    } else {
+    let art = if is_rendition(key) {
         sniff(&image.bytes)?
+    } else {
+        check_art(&image.bytes).ok()?
     };
     Some((image.bytes, art))
 }

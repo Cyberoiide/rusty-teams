@@ -149,7 +149,7 @@ function keydown(event) {
     open.moved = true;
     draw();
   } else if (event.key === "Tab" || event.key === "Enter") {
-    // A lone `:` ends many a sentence ("Voici :"): Enter sends it, Tab does what it does.
+    // A lone `:` ends many a sentence ("Voici :"): Enter then sends it and Tab leaves the box.
     if (!open.query && !open.moved) {
       close();
       return false;

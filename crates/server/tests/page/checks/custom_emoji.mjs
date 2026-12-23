@@ -6,7 +6,6 @@ import { chat, text } from "../mock.mjs";
 
 const ASSETS = join(import.meta.dirname, "../../../../app/assets");
 const PICTURE = readFileSync(join(ASSETS, "icon/teams-fast-256.png"));
-const TABLE = readFileSync(join(ASSETS, "emoji/emoji-en.tsv"));
 const AMS = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects";
 const remote = (id) => `/api/custom-emoji/remote?u=${encodeURIComponent(`${AMS}/${id}/views/imgo`)}`;
 const emoji = (name, id) => ({ t: "emoji", name, src: `${AMS}/${id}/views/imgo`, art: remote(id) });
@@ -19,7 +18,6 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
     { name: "ok", alias_of: "check", content_type: "", width: 0, height: 0, source: "upload", added_ms: 3 },
   ];
   const picture = () => ({ headers: { "content-type": "image/png" }, body: PICTURE });
-  mock.route("GET", "/data/emoji-en.tsv", () => ({ headers: { "content-type": "text/tab-separated-values" }, body: TABLE }));
   mock.route("GET", "/api/custom-emoji", () => ({ body: { emoji: pack } }));
   mock.route("GET", /^\/api\/custom-emoji\/([^/]+)\/art$/, picture);
   mock.route("GET", "/api/custom-emoji/remote", picture);
@@ -162,6 +160,51 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   const chosen = await page.ev(() => window.picked);
   check("Enter on a result picks it", JSON.stringify(chosen) === JSON.stringify({ glyph: "😀" }), chosen);
 
+  // An IME's Enter, both ways browsers tell it: the text is taken, the search keeps the focus.
+  await page.ev(() => void pickEmoji(document.querySelector(".composer-input")));
+  await quiet();
+  const composing = await page.ev(() => {
+    const search = document.querySelector(".custom-emoji-picker .custom-emoji-search");
+    const enter = (more) => search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...more }));
+    enter({ isComposing: true });
+    enter({ keyCode: 229 });
+    const kept = document.activeElement === search;
+    document.querySelector("dialog[open]").close();
+    return kept;
+  });
+  check("Enter of an IME stays in the search", composing);
+
+  // The React button of message actions, the picker, the server's route, the pill, and back.
+  const mine = { emoji: `tlcustom-${AMS}/0-test-4/views/imgo#check`, label: "check", custom: true, art: remote("0-test-4"), count: 1, mine: true, supported: false };
+  mock.route("PUT", "/api/chats/c4/messages/m116/custom-reactions", () => {
+    messages[116].reactions = [mine];
+    return { status: 204 };
+  });
+  mock.route("DELETE", "/api/chats/c4/messages/m116/custom-reactions", () => {
+    messages[116].reactions = [];
+    return { status: 204 };
+  });
+  const row116 = `[...document.querySelectorAll(".msg-row")].find((row) => row.querySelector(".body")?.textContent.startsWith("pack 116"))`;
+  const pill116 = () => page.ev(`(() => { const pill = ${row116}.querySelector(".reaction.mine"); const art = pill?.querySelector("img.custom-emoji-reaction"); return [art?.alt, art?.getAttribute("src"), pill?.disabled]; })()`);
+  mock.take();
+  await page.ev(`${row116}.querySelector(".message-tools button[aria-label='React']").click()`);
+  await quiet();
+  await click(".custom-emoji-picker .emoji-choice[aria-label=':check:']");
+  await quiet();
+  const reacted = calls("PUT /api/chats/c4/messages/m116/custom-reactions");
+  const body = reacted[0]?.body || {};
+  check(
+    "React with my emoji asks the server once, by name and id",
+    reacted.length === 1 && Object.keys(body).sort().join() === "id,name" && body.name === "check" && /^[0-9a-f]{32}$/.test(body.id),
+    reacted,
+  );
+  const pill = await pill116();
+  check("its pill shows the picture", JSON.stringify(pill) === JSON.stringify([":check:", remote("0-test-4"), false]), pill);
+  await page.ev(`${row116}.querySelector(".reaction.mine").click()`);
+  await quiet();
+  const undone = calls("DELETE /api/chats/c4/messages/m116/custom-reactions");
+  check("a tap on it takes the reaction back", undone.length === 1 && undone[0].body.key === mine.emoji && !(await pill116())[0], undone);
+
   // Add to my emoji: the message with :party:, which the pack has not got.
   mock.take();
   await page.ev(() => {
@@ -193,6 +236,8 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   check("Settings list the pack", list.join() === ":blob:Delete,:check:Delete,:ok:alias of :check:Delete", list);
   mock.take();
   await click(".custom-emoji-item .custom-emoji-delete");
+  // The confirm takes no press right after it opens.
+  await quiet();
   const asked = [await page.ev(() => document.querySelector(".dialog.small .dialog-title")?.textContent), count(mock.take(), "DELETE /api/custom-emoji")];
   await click(".dialog.small .dialog-button.danger");
   await quiet();

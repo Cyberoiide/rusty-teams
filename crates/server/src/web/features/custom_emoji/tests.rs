@@ -6,7 +6,7 @@ use teams_core::SyncConfig;
 
 use super::pack::tests::png;
 use super::*;
-use crate::web::fake::{CHAT, Fake, chat_engine};
+use crate::web::fake::{CHAT, Fake, ME, chat_engine};
 use crate::web::testing::{LIVE, get, get_json, post, serve, start_demo, state_on, write};
 
 fn add_art(state: &WebState, name: &str, bytes: &[u8]) {
@@ -173,6 +173,41 @@ async fn an_original_too_large_gives_way_to_the_rendition() {
         pack_art(&state.db(), "big").unwrap().unwrap().bytes,
         png(20, 20, 30)
     );
+}
+
+/// Only Teams' own renditions go without the limits, however the address is written.
+#[tokio::test]
+async fn every_view_but_a_rendition_is_held_to_the_limits() {
+    let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+    let (addr, cookie) = serve(state.clone()).await;
+    let object = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d1-9";
+    for (view, bytes, answer) in [
+        ("content/imgpsh?x=1", png(20_000, 20_000, 100), "404"),
+        (
+            "views/imgpsh_fullsize_anim",
+            png(20_000, 20_000, 100),
+            "404",
+        ),
+        ("views/original", png(20_000, 20_000, 100), "404"),
+        (
+            "views/original?/views/imgo",
+            png(20_000, 20_000, 100),
+            "404",
+        ),
+        (
+            "views/imgt2%2F..%2Foriginal",
+            png(20_000, 20_000, 100),
+            "404",
+        ),
+        ("views/imgpsh_fullsize", png(512, 512, 100), "200"),
+        ("views/imgo?x=1", png(600, 600, 100), "200"),
+        ("views/imgt2_anim", png(600, 600, 100), "200"),
+    ] {
+        let url = format!("{object}/{view}");
+        cache(&state, &url, bytes);
+        let (status, ..) = get(addr, &art_path(&url), &cookie).await;
+        assert!(status.contains(answer), "{view}: {status}");
+    }
 }
 
 #[tokio::test]
@@ -492,6 +527,35 @@ async fn a_custom_reaction_goes_round_through_teams() {
         fake.calls()
             .contains(&format!("unset_reaction m0001 {key}"))
     );
+}
+
+/// `:name:` in a quote reply and in an edit goes out as the picture too.
+#[tokio::test]
+async fn replies_and_edits_carry_the_pictures() {
+    let (fake, state, addr, cookie) = live().await;
+    add_art(&state, "party_parrot", &png(8, 8, 30));
+    state.store.set_meta("me_user_id", ME).unwrap();
+    let own = json!({
+        "id": "m1",
+        "messageType": "message",
+        "createdDateTime": "2026-10-06T08:01:00Z",
+        "from": {"user": {"id": ME, "displayName": "Me"}},
+        "body": {"contentType": "html", "content": "<p>first</p>"},
+    });
+    fake.set_chat_messages(vec![serde_json::from_value(own).unwrap()]);
+    post(addr, &cookie, "sync", "").await;
+    let text = r#"{"text":"yes :party_parrot:","id":"w1"}"#;
+    let (status, _) = post(addr, &cookie, "messages/m1/reply", text).await;
+    assert!(status.starts_with("HTTP/1.1 201"), "{status}");
+    let html = fake.chatsvc_posts.lock().unwrap()[0].1.clone();
+    assert!(html.contains(&format!("yes {PARTY}")), "{html}");
+    assert_eq!(*fake.ams_sent.lock().unwrap(), [["0-ams".to_owned()]]);
+    let text = r#"{"text":"no :party_parrot:","id":"w2"}"#;
+    let path = format!("{LIVE}/messages/m1");
+    let (status, _) = write(addr, "PATCH", &path, &cookie, text).await;
+    assert!(status.starts_with("HTTP/1.1 20"), "{status}");
+    let edit = format!("edit m1 no {PARTY}");
+    assert!(fake.calls().contains(&edit), "{:?}", fake.calls());
 }
 
 #[tokio::test]

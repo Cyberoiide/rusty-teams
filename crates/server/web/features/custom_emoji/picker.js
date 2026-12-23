@@ -80,7 +80,8 @@ export function pickEmoji(anchor) {
     search.addEventListener("input", filter);
     // Enter goes to the first result, not picks it: a reaction is sent only on a press of its button.
     search.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter") return;
+      // An Enter that ends an IME composition, which Safari sends after it with key code 229.
+      if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       body.querySelector(".emoji-choice:not([hidden])")?.focus();
     });

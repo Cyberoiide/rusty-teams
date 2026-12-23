@@ -57,6 +57,11 @@ fn jpeg(bytes: &[u8]) -> Option<ImageInfo> {
             position += 1;
             continue;
         }
+        // These have no length: a decoder reads on right after them, and so must the size check.
+        if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd8) {
+            position += 2;
+            continue;
+        }
         let length = usize::from(u16::from_be_bytes([
             bytes[position + 2],
             bytes[position + 3],
@@ -149,6 +154,23 @@ mod tests {
             (info.content_type, info.width, info.height),
             ("image/jpeg", 128, 64)
         );
+    }
+
+    /// Taken for a length, the bytes after such a marker lead past the real frame to a planted one.
+    #[test]
+    fn a_jpeg_marker_without_a_length_hides_no_frame() {
+        let frame = |edge: u16| {
+            let [high, low] = edge.to_be_bytes();
+            [0xff, 0xc0, 0x00, 0x0b, 8, high, low, high, low, 3, 0]
+        };
+        for marker in [0x00, 0x01, 0xd0, 0xd7, 0xd8] {
+            let mut bytes = vec![0xff, 0xd8, 0xff, marker];
+            bytes.extend(frame(20_000));
+            bytes.resize(4 + 0xffc0, 0);
+            bytes.extend(frame(16));
+            let info = sniff(&bytes).unwrap();
+            assert_eq!((info.width, info.height), (20_000, 20_000), "{marker:#x}");
+        }
     }
 
     #[test]
