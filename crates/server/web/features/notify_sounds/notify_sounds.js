@@ -94,8 +94,9 @@ async function notify(data) {
   seen.add(id);
   if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value);
   if (onScreen(chat)) return;
-  // The server mutes these already; the list's word is a second guard.
-  const muted = Boolean(chat && app.chat?.(chat)?.muted);
+  // The server mutes these already; the list's word is a second guard. A call rings from a muted
+  // chat, as in Teams.
+  const muted = kind !== "call" && Boolean(chat && app.chat?.(chat)?.muted);
   if (visible()) {
     if (!muted) ring(kind);
     askBanner(id);
