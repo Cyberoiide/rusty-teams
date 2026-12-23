@@ -59,12 +59,7 @@ function moreButton(chat) {
   button.type = "button";
   button.title = "More options";
   button.setAttribute("aria-label", "More options");
-  button.addEventListener("click", (event) => {
-    // Not the link around it.
-    event.preventDefault();
-    event.stopPropagation();
-    openMenu(chat, button);
-  });
+  button.addEventListener("click", () => openMenu(chat, button));
   return button;
 }
 
@@ -97,7 +92,6 @@ function row(chat, selected) {
         unreadMarker(chat),
       ),
     ),
-    chatMenu.length > 0 ? moreButton(chat) : null,
   );
   node.href = chatHref(chat.id);
   node.classList.toggle("selected", selected);
@@ -111,7 +105,9 @@ function row(chat, selected) {
       openMenu(chat, { x: event.clientX, y: event.clientY });
     });
   }
-  return node;
+  // Beside the link, not in it: a button inside a link is not valid, and a tap on it may open the
+  // chat.
+  return chatMenu.length > 0 ? el("div", "chat-list-row", node, moreButton(chat)) : node;
 }
 
 function headerButton(glyph, label, run, className = "chat-list-header-button") {

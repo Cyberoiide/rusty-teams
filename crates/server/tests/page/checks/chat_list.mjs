@@ -161,6 +161,21 @@ export default async function ({ mock, page, check, quiet: settle, hold, start, 
   );
   check("the rail counts unread chats that are not muted", (await ev(() => document.querySelector(".rail .rail-badge")?.textContent)) === "4");
 
+  // "More options" is beside the link of its row, not in it: it opens the menu, not the chat.
+  const nested = await ev(() => document.querySelectorAll(".chat-list a button").length);
+  const was = await hash();
+  mock.take();
+  await ev((selector) => document.querySelector(selector).parentElement.querySelector(".chat-list-more").click(), rowOf("c1"));
+  await quiet();
+  const offered = await labels();
+  calls = mock.take();
+  check(
+    "More options opens the menu of the chat and neither opens nor reads it",
+    nested === 0 && offered.includes("Hide") && (await hash()) === was && !calls.some((call) => call.line.endsWith("/read")),
+    [nested, offered, calls.map((call) => call.line)],
+  );
+  await closeAll();
+
   await ev(() => void (window.dotRow = document.querySelector('a.chat-row[href="#/chat/c1"]')));
   mock.take();
   mock.tell({ type: "presence", data: { u1: "available" } });
