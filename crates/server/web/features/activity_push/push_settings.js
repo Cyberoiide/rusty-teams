@@ -286,9 +286,9 @@ navigator.serviceWorker?.addEventListener("message", ({ data }) => {
 window.addEventListener("hashchange", () => {
   if (kept()?.href !== location.hash) keep(null);
 });
-// The live socket gets past a login proxy only with a login: the chat is open for good. Also when
-// the page comes back or connects again.
-for (const type of ["connected", "resync"]) live.push({ id: `push-open-${type}`, type, handle: () => keep(null) });
+// The live socket gets past a login proxy only with a login: the chat is open for good. Not on
+// "resync": a page back from the background sends it before the server is reached.
+live.push({ id: "push-open", type: "connected", handle: () => keep(null) });
 
 // Before app.js reads the address. A new window of the worker names it in `?open=` as well.
 (() => {

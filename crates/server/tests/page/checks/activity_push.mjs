@@ -505,12 +505,15 @@ async function settingsChecks({ mock, page, check, quiet, start }) {
   await page.ev(() => void (location.hash = "#/chat/c2"));
   await quiet();
   is("not after going elsewhere", await reloadAt(), "");
-  // Live updates came back after the tap: the chat is open.
+  // A resync can come before the server is reached (the page back from the background, a login
+  // proxy about to send it through its login): the address is kept for that login.
   await tell({ type: "open", href: "#/chat/c1" });
   await quiet();
   mock.tell({ type: "resync" });
   await quiet();
-  is("not after live updates came back", await reloadAt(), "");
+  is("kept after a resync, for a login that follows", await reloadAt(), "#/chat/c1");
+  await page.ev(() => void (location.hash = "#/"));
+  await quiet();
   // A new window while the login is gone: the proxy's login brings it back without its address.
   await page.ev(() => sessionStorage.removeItem("rt.login-reload"));
   mock.proxy = { status: 401, body: "log in" };
