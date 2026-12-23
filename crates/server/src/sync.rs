@@ -16,6 +16,8 @@ use crate::{Engine, loggable};
 const SIDEBAR_EVERY: Duration = Duration::from_secs(120);
 /// `REFRESH_SETTLE` of the app: messages that arrive together share one read of the chat list.
 const SIDEBAR_SETTLE: Duration = Duration::from_secs(2);
+/// A failed read is tried once more after this, while what came meanwhile is still news.
+const SIDEBAR_RETRY: Duration = Duration::from_secs(10);
 /// `LIVE_REFRESH_INTERVAL` of the app.
 const FOLDERS_EVERY: Duration = Duration::from_secs(10 * 60);
 const PHOTOS_EVERY: Duration = Duration::from_secs(60);
@@ -81,13 +83,19 @@ async fn sidebar_loop(
 ) {
     let mut interval = tokio::time::interval(SIDEBAR_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut retry = false;
     loop {
-        let level = tokio::select! {
+        let level = if retry {
+            tokio::time::sleep(SIDEBAR_RETRY).await;
+            log::Level::Info
+        } else {
+            tokio::select! {
             _ = interval.tick() => log::Level::Info,
             Some(()) = nudges.recv() => {
                 tokio::time::sleep(SIDEBAR_SETTLE).await;
                 let _ = nudges.try_recv();
                 log::Level::Debug
+            }
             }
         };
         let started = Instant::now();
@@ -103,8 +111,13 @@ async fn sidebar_loop(
                 // No receiver is the normal case when no page is open.
                 let _ = changes.send(Change::List);
                 listed.read(started);
+                retry = false;
             }
-            Err(error) => log::warn!("chat list refresh failed: {}", loggable(&error)),
+            Err(error) => {
+                log::warn!("chat list refresh failed: {}", loggable(&error));
+                // Once: a retry that fails waits for the timer or the next nudge.
+                retry = !retry;
+            }
         }
     }
 }

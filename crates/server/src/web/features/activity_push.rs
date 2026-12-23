@@ -55,6 +55,8 @@ const SETTLE_NEW_CHAT: [Duration; 2] = [Duration::from_secs(7), Duration::from_s
 const STATUS_WAIT: Duration = Duration::from_secs(5);
 /// How long the chat list read after a new connection may take.
 const LIST_WAIT: Duration = Duration::from_secs(60);
+/// How long a catch-up may take, after the chat list read.
+const CATCH_UP_TIME: Duration = Duration::from_secs(60);
 /// The user's status is asked once for messages that come together.
 const STATUS_FRESH: Duration = Duration::from_secs(30);
 /// A push without a clear answer is tried again after each of these.
@@ -120,7 +122,7 @@ impl super::Feature for Feature {
             CoreEvent::ActivityChanged => tell_page(state),
             // Asked by anyone: the user changed it, say.
             CoreEvent::PresenceStatusChanged(status) => {
-                *lock(&state.ext::<Status>().kept) = Some((Instant::now(), Some(is_busy(status))));
+                state.ext::<Status>().told(is_busy(status));
             }
             _ => {}
         }
@@ -582,31 +584,50 @@ fn listed(state: &WebState, id: &str) -> bool {
 #[derive(Default)]
 struct CatchUp(Mutex<Option<Instant>>);
 
-/// One at a time. It waits for a read of the chat list that started after the new connection; one
-/// that comes meanwhile asks for a read after it.
+/// One at a time. It waits for a read of the chat list that started after the new connection, then
+/// catches up, both for a bounded time. A new connection meanwhile gets a round of its own after it.
 async fn catch_up_when_listed(state: Arc<WebState>) {
-    let pending = state.ext::<CatchUp>();
-    let since = || *lock(&pending.0);
+    let Some(asked) = *lock(&state.ext::<CatchUp>().0) else {
+        return;
+    };
+    let mut round = Round {
+        state: state.clone(),
+        covers: asked,
+    };
     let mut listed = state.ext::<crate::sync::SidebarRead>().subscribe();
-    loop {
-        let Some(asked) = since() else { return };
-        let after =
-            |read: &Option<Instant>| (*read).zip(since()).is_some_and(|(at, from)| at >= from);
-        // Not the value itself: it would hold up sync's next read.
-        let read = tokio::time::timeout_at(asked + LIST_WAIT, listed.wait_for(after))
+    let after = |read: &Option<Instant>| read.is_some_and(|at| at >= asked);
+    let read = tokio::time::timeout_at(asked + LIST_WAIT, listed.wait_for(after)).await;
+    // The start of the read that answered, and not the value itself: it would hold up sync.
+    let read = read.ok().and_then(|read| read.ok().and_then(|read| *read));
+    if let Some(at) = read {
+        round.covers = at;
+        if tokio::time::timeout(CATCH_UP_TIME, catch_up(&state))
             .await
-            .map(|read| read.is_ok());
-        let served = since();
-        match read {
-            Ok(true) => catch_up(&state).await,
-            Err(_) if served != Some(asked) => continue,
-            // No read in time: the next new connection tries again.
-            _ => {}
+            .is_err()
+        {
+            log::warn!("catch-up of notifications took too long");
         }
-        let mut waiting = lock(&pending.0);
-        if *waiting == served {
-            *waiting = None;
-            return;
+    }
+}
+
+/// A round of `catch_up_when_listed`, which hands on when it ends, also by a panic: `covers` the new
+/// connections until then.
+struct Round {
+    state: Arc<WebState>,
+    covers: Instant,
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        let catch_up = self.state.ext::<CatchUp>();
+        let mut pending = lock(&catch_up.0);
+        if pending.is_some_and(|since| since > self.covers)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            drop(pending);
+            runtime.spawn(catch_up_when_listed(self.state.clone()));
+        } else {
+            *pending = None;
         }
     }
 }
@@ -643,32 +664,67 @@ async fn catch_up(state: &Arc<WebState>) {
     }
 }
 
-/// The user's "Do not disturb" as last heard, `None` when it could not be asked, and the one ask
-/// under way.
+/// The user's "Do not disturb" as last heard, and the one ask under way.
 #[derive(Default)]
 struct Status {
-    kept: Mutex<Option<(Instant, Option<bool>)>>,
+    kept: Mutex<Heard>,
     asking: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Heard {
+    at: Option<Instant>,
+    /// `None` when it could not be asked.
+    busy: Option<bool>,
+    /// Changes the engine told of: they are newer than an answer asked for before them.
+    told: u64,
+}
+
+impl Status {
+    fn told(&self, busy: bool) {
+        let mut heard = lock(&self.kept);
+        *heard = Heard {
+            at: Some(Instant::now()),
+            busy: Some(busy),
+            told: heard.told + 1,
+        };
+    }
 }
 
 /// Whether the user is on "Do not disturb", `None` when unknown. Asked at most every
 /// `STATUS_FRESH`, also when it fails, and once for messages that come together.
 async fn do_not_disturb(state: &WebState, teams: &dyn Calls) -> Option<bool> {
     let status = state.ext::<Status>();
-    let fresh = || (*lock(&status.kept)).filter(|(at, _)| at.elapsed() < STATUS_FRESH);
-    if let Some((_, busy)) = fresh() {
+    let fresh = || {
+        let heard = *lock(&status.kept);
+        heard
+            .at
+            .filter(|at| at.elapsed() < STATUS_FRESH)
+            .map(|_| heard.busy)
+    };
+    if let Some(busy) = fresh() {
         return busy;
     }
     let _asking = status.asking.lock().await;
-    if let Some((_, busy)) = fresh() {
+    if let Some(busy) = fresh() {
         return busy;
     }
-    let busy = tokio::time::timeout(STATUS_WAIT, teams.do_not_disturb())
+    let told = lock(&status.kept).told;
+    let answer = tokio::time::timeout(STATUS_WAIT, teams.do_not_disturb())
         .await
         .ok()
         .and_then(Result::ok);
-    *lock(&status.kept) = Some((Instant::now(), busy));
-    busy
+    let mut heard = lock(&status.kept);
+    if heard.told == told {
+        // A failed ask does not undo a "Do not disturb" heard before.
+        let busy = answer.or(heard.busy.filter(|busy| *busy));
+        *heard = Heard {
+            at: Some(Instant::now()),
+            busy,
+            told,
+        };
+    }
+    heard.busy
 }
 
 /// Tells every device that wants it of a message that just arrived, once.
@@ -1195,6 +1251,48 @@ mod tests {
         live(&state, StatusKind::Connected);
         all_done().await;
         assert!(lock(&state.ext::<CatchUp>().0).is_none());
+        state.db().execute("DELETE FROM push_told", []).unwrap();
+        live(&state, StatusKind::Connected);
+        listed_at(&state, Instant::now());
+        all_done().await;
+        assert_eq!(lock(&posted).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_during_a_catch_up_gets_a_round_of_its_own() {
+        let (fake, state, _posted) = away().await;
+        let reads = || *fake.chat_calls.lock().unwrap();
+        let pending = || *lock(&state.ext::<CatchUp>().0);
+        let before = reads();
+        live(&state, StatusKind::Connected);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let between = Instant::now();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        live(&state, StatusKind::MessageLoss);
+        // A read that started before the second connection serves only the first.
+        listed_at(&state, between);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let once = reads() - before;
+        assert!(once > 0 && pending().is_some());
+        listed_at(&state, Instant::now());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(reads() - before, 2 * once);
+        assert!(pending().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_catch_up_that_is_cut_off_frees_its_place() {
+        let (_fake, state, posted) = away().await;
+        *lock(&state.ext::<CatchUp>().0) = Some(Instant::now());
+        let round = tokio::spawn(catch_up_when_listed(state.clone()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        round.abort();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(lock(&state.ext::<CatchUp>().0).is_none());
+        live(&state, StatusKind::Connected);
+        listed_at(&state, Instant::now());
+        all_done().await;
+        assert_eq!(lock(&posted).len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1284,6 +1382,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_ask_keeps_do_not_disturb_and_a_change_beats_a_late_answer() {
+        let state = state_on(Arc::new(store()));
+        let status = state.ext::<Status>();
+        let asked = Asked {
+            answer: Mutex::new(None),
+            times: Mutex::new(0),
+        };
+        let ask = || do_not_disturb(&state, &asked);
+        // Busy before, and the ask fails: still busy. Free before: unknown, so without the text.
+        for (before, after) in [(true, Some(true)), (false, None)] {
+            status.told(before);
+            tokio::time::sleep(STATUS_FRESH).await;
+            assert_eq!(ask().await, after, "{before}");
+        }
+        assert_eq!(*lock(&asked.times), 2);
+        // Turned on while an ask that says free is under way.
+        tokio::time::sleep(STATUS_FRESH).await;
+        *lock(&asked.answer) = Some(false);
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            status.told(true);
+        };
+        assert_eq!(tokio::join!(ask(), change).0, Some(true));
+        assert_eq!(ask().await, Some(true));
+        assert_eq!(*lock(&asked.times), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_unknown_status_notifies_without_the_text() {
         let fake = Arc::new(Fake::default());
         let engine = chat_engine(&fake, SyncConfig::default()).await;
@@ -1292,7 +1418,10 @@ mod tests {
         let phone = Browser::new(PHONE);
         add(&state, &phone.target, true, false);
         let posted = outbox(&state, always(Some(201)));
-        *lock(&state.ext::<Status>().kept) = Some((Instant::now(), None));
+        *lock(&state.ext::<Status>().kept) = Heard {
+            at: Some(Instant::now()),
+            ..Heard::default()
+        };
         state
             .store
             .upsert_messages(&[message(CHAT, "1", Utc::now())])
