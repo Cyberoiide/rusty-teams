@@ -4,8 +4,9 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use store::Sidebar;
-use teams_core::{ActivityHorizons, ActivityItem, ActivitySnapshot};
+use teams_core::{ActivityHorizons, ActivityItem, ActivitySnapshot, NotificationAccountSettings};
 
+use super::rules::{self, FRESH, News};
 use super::{channel_of, href};
 use crate::demo;
 use crate::web::api::time;
@@ -88,14 +89,58 @@ pub fn rows(snapshot: &ActivitySnapshot, sidebar: &Sidebar) -> Vec<Value> {
         .collect()
 }
 
-fn row(item: &ActivityItem, read: bool, sidebar: &Sidebar) -> Value {
-    let kind = Kind::of(item);
-    let conversation = match &item.meeting_thread_id {
+/// The chat, channel or meeting of an activity.
+fn conversation_of(item: &ActivityItem) -> &str {
+    match &item.meeting_thread_id {
         Some(meeting) if item.source_thread_id.is_empty() => meeting,
         _ => &item.source_thread_id,
+    }
+}
+
+fn glyph_of(item: &ActivityItem, kind: Kind) -> Option<String> {
+    (kind == Kind::Reaction && !item.activity_subtype.is_empty())
+        .then(|| reaction_text(&item.activity_subtype))
+}
+
+/// The notification of an unread activity that just came, `None` for one that says nothing of its
+/// own: mentions, replies and posts notify as messages. A reaction follows the account's setting,
+/// and nothing comes from a muted chat.
+pub fn news(
+    item: &ActivityItem,
+    sidebar: &Sidebar,
+    account: &NotificationAccountSettings,
+    now: DateTime<Utc>,
+) -> Option<News> {
+    let kind = Kind::of(item);
+    let sound = match kind {
+        Kind::Reaction if account.likes.shows_banner() => rules::Kind::Reaction,
+        Kind::MissedCall | Kind::Call | Kind::App | Kind::Team | Kind::Other => rules::Kind::Alert,
+        Kind::Reaction | Kind::Mention | Kind::Reply | Kind::Posted => return None,
     };
-    let glyph = (kind == Kind::Reaction && !item.activity_subtype.is_empty())
-        .then(|| reaction_text(&item.activity_subtype));
+    let conversation = conversation_of(item);
+    let muted = sidebar
+        .chats
+        .iter()
+        .any(|chat| chat.id == conversation && chat.muted);
+    if muted || !at(item.timestamp_ms).is_some_and(|at| now - at < FRESH) {
+        return None;
+    }
+    let headline = headline(item, kind, channel_of(sidebar, conversation));
+    let detail = detail(item, kind, glyph_of(item, kind).as_deref());
+    Some(News {
+        title: rules::cut(&headline),
+        preview: if detail.is_empty() { headline } else { detail },
+        href: address(item, kind, conversation, sidebar).unwrap_or_else(|| "#/activity".to_owned()),
+        to_me: true,
+        urgent: false,
+        kind: sound,
+    })
+}
+
+fn row(item: &ActivityItem, read: bool, sidebar: &Sidebar) -> Value {
+    let kind = Kind::of(item);
+    let conversation = conversation_of(item);
+    let glyph = glyph_of(item, kind);
     let event = item
         .event_start_ms
         .zip(item.event_end_ms)
@@ -590,6 +635,57 @@ mod tests {
         assert_eq!((&odd["link"], &odd["href"]), (&Value::Null, &Value::Null));
         let stream = shown(item("call", "missedCall", "48:calllogs"));
         assert_eq!(stream["href"], Value::Null);
+    }
+
+    #[test]
+    fn reactions_calls_and_apps_notify_and_messages_leave_it_to_the_chat() {
+        let now = DateTime::from_timestamp_millis(1791368000000).unwrap() + Duration::seconds(30);
+        let account = NotificationAccountSettings::default();
+        let told = |item: ActivityItem| news(&item, &sidebar(), &account, now);
+        let liked = told(item("reactionInChat", "heart", "group")).unwrap();
+        assert_eq!(
+            liked,
+            News {
+                title: "Ada Example reacted to your message".to_owned(),
+                preview: "\u{2764} to: Ship it".to_owned(),
+                href: "#/chat/group/17%2F2".to_owned(),
+                to_me: true,
+                urgent: false,
+                kind: rules::Kind::Reaction,
+            }
+        );
+        let missed = told(ActivityItem {
+            preview: String::new(),
+            ..item("call", "missedCall", "48:calllogs")
+        })
+        .unwrap();
+        assert_eq!(missed.kind, rules::Kind::Alert);
+        assert_eq!(missed.preview, "Missed call from Ada Example");
+        assert_eq!(missed.href, "#/activity");
+        for kind in [
+            ("call", "voicemail"),
+            ("call", "missedMeetingNudge"),
+            ("msGraph", "recapIsReady"),
+            ("teamMembershipChange", "addedToTeam"),
+            ("unknownType", ""),
+        ] {
+            let alert = told(item(kind.0, kind.1, "group")).map(|news| news.kind);
+            assert_eq!(alert, Some(rules::Kind::Alert), "{kind:?}");
+        }
+        for quiet in ["mentionInChat", "replyInChat", "follow"] {
+            assert_eq!(told(item(quiet, "", "group")), None, "{quiet}");
+        }
+        let no_likes = NotificationAccountSettings {
+            likes: teams_core::ActivityAlert::Off,
+            ..NotificationAccountSettings::default()
+        };
+        let reaction = item("reactionInChat", "like", "group");
+        assert_eq!(news(&reaction, &sidebar(), &no_likes, now), None);
+        let old = now + FRESH;
+        assert_eq!(news(&reaction, &sidebar(), &account, old), None);
+        let mut muted = sidebar();
+        muted.chats[1].muted = true;
+        assert_eq!(news(&reaction, &muted, &account, now), None);
     }
 
     #[test]
