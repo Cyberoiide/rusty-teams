@@ -236,6 +236,7 @@ async fn run_demo(arguments: Arguments) -> Result<(), String> {
     );
     state.demo = true;
     let state = Arc::new(state);
+    web::features::settings_more::set_read_only(&state, true);
     web::features::demo(&state).map_err(|error| format!("cannot fill the demo data: {error}"))?;
     let handle = mcp::start_with(
         hub,
@@ -341,6 +342,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         })
     });
     let web = Arc::new(web.with_db(web_db));
+    web::features::settings_more::set_read_only(&web, arguments.read_only);
     let runtime = Arc::new(Runtime {
         browser: browser.clone(),
         web_token,
