@@ -1,1 +1,103 @@
 /* Every rule starts with a class of this feature. */
+
+/* Off the screen, for the copy of a page without the clipboard API. */
+.message-actions-clipboard {
+  position: fixed;
+  top: 0;
+  left: -9999px;
+  opacity: 0;
+}
+
+.message-actions-glyph {
+  display: inline-flex;
+}
+
+.message-actions-receipt {
+  flex: none;
+  color: var(--own-meta);
+}
+
+.message-actions-receipt.read {
+  color: var(--own-read);
+}
+
+.message-actions-link {
+  padding: 0;
+  font: inherit;
+  font-style: normal;
+  color: var(--accent-text);
+}
+
+.message-actions-link:hover {
+  text-decoration: underline;
+}
+
+.tombstone + .message-actions-link {
+  margin-left: 8px;
+  font-size: 13px;
+}
+
+.message-actions-translation-line {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.own .message-actions-translation-line {
+  color: var(--own-meta);
+}
+
+/* conversation.rs: the typing bubble above the message box. */
+.message-actions-typing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 20px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.message-actions-typing[hidden] {
+  display: none;
+}
+
+.message-actions-dots {
+  flex: none;
+  display: inline-flex;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: var(--bubble-other);
+}
+
+.message-actions-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  animation: message-actions-pulse 1.2s ease-in-out infinite;
+}
+
+.message-actions-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.message-actions-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes message-actions-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-actions-dots span {
+    animation: none;
+  }
+}
