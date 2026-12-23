@@ -185,6 +185,13 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await click(".calls-button", "Meet now");
   await quiet();
   check("signed out, Meet now says so", (await texts(".toast")).some((said) => said.includes("Not connected to Teams")));
+  await page.ev(() => document.querySelectorAll(".toast").forEach((node) => node.remove()));
+  meet = () => ({ status: 503, body: "Service Unavailable" });
+  await click(".calls-button", "Meet now");
+  await quiet();
+  const proxy = await dialogText();
+  check("a 503 without the server's code is unclear, not signed out", proxy.includes("may have been made") && !(await texts(".toast")).some((said) => said.includes("Not connected")), proxy);
+  await close();
   check("still nothing opened by itself", (await page.ev(() => window.opened)) === 0);
 
   // A phone.

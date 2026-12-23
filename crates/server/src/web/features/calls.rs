@@ -54,6 +54,8 @@ const ONE_ON_ONE_KIND: &str = "oneOnOne";
 // shortcut: Teams rings at most 20 people from a chat; past that the page offers nothing, a
 // meeting is the way. Upgrade when Teams documents another number.
 const MAX_CALLED: usize = 20;
+/// Graph requests for addresses at once.
+const MAX_ASKS: usize = 5;
 /// A pasted invitation is a few lines; more is not one.
 const MAX_PASTED_CHARS: usize = 4000;
 const MAX_PASSCODE_CHARS: usize = 64;
@@ -80,8 +82,6 @@ pub trait Calls: Send + Sync {
     fn call_log(&self) -> BoxFuture<'_, Result<Vec<CallLogEntry>>>;
     /// The join link Teams keeps for a meeting chat.
     fn join_url<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
-    /// The address Teams calls a person by: the mail, else the sign-in name.
-    fn address<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
 }
 for_engines!(impl Calls {
     fn call_log(&self) -> BoxFuture<'_, Result<Vec<CallLogEntry>>> {
@@ -89,9 +89,6 @@ for_engines!(impl Calls {
     }
     fn join_url<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(self.meeting_join_url(chat))
-    }
-    fn address<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(async move { Ok(self.person_profile(user_id).await?.email) })
     }
 });
 
@@ -104,16 +101,20 @@ fn teams(state: &WebState) -> Option<Arc<dyn Calls>> {
     Some(state.engine.get()?.clone())
 }
 
-/// Makes meetings. A trait, so the tests have one without Teams.
-trait Meetings: Send + Sync {
-    /// Gives the join link.
+/// The services that need the session, not the engine. A trait, so the tests have one without
+/// Teams.
+trait Services: Send + Sync {
+    /// Makes a meeting and gives its join link.
     fn meet_now<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<String>>;
+    /// The address Teams calls a person by: the mail, else the sign-in name.
+    fn address<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
 }
 
-/// The calendar service the desktop app's Meet now uses too.
+/// What the desktop app uses: the calendar service for Meet now (`create_meet_now`), one Graph
+/// request per address (`user_mail`, as call/launcher.rs).
 struct Spaces(::session::Session);
 
-impl Meetings for Spaces {
+impl Services for Spaces {
     fn meet_now<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             Ok(chatsvc::Calendar::new(&self.0)
@@ -121,12 +122,16 @@ impl Meetings for Spaces {
                 .await?)
         })
     }
+
+    fn address<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move { Ok(graph::Graph::new(self.0.clone()).user_mail(user_id).await?) })
+    }
 }
 
 /// `None` before sign-in and in demo mode.
-fn meetings(state: &WebState) -> Option<Arc<dyn Meetings>> {
+fn services(state: &WebState) -> Option<Arc<dyn Services>> {
     #[cfg(test)]
-    if let Some(fake) = state.ext::<tests::InPlace>().meetings.get() {
+    if let Some(fake) = state.ext::<tests::InPlace>().services.get() {
         return Some(fake.clone());
     }
     Some(Arc::new(Spaces(state.session.get()?.clone())))
@@ -171,18 +176,23 @@ async fn history(State(state): State<Arc<WebState>>) -> Response {
         Ok(sidebar) => sidebar.chats,
         Err(problem) => return failed(problem),
     };
-    let calls: Vec<Value> = entries.iter().map(|entry| row(entry, &chats)).collect();
+    let me = me(&state);
+    let calls: Vec<Value> = entries
+        .iter()
+        .map(|entry| row(entry, &chats, me.as_deref()))
+        .collect();
     json(json!({"calls": calls}))
 }
 
 /// One line of the history, as `call_rows` of app-state/src/call/history.rs: the name, what
 /// happened, and the chat a tap opens.
-fn row(entry: &CallLogEntry, chats: &[ChatRecord]) -> Value {
+/// A log that names the user as the other side gives no person: Call back would reach someone else.
+fn row(entry: &CallLogEntry, chats: &[ChatRecord], me: Option<&str>) -> Value {
     let user_id = entry
         .peer_id
         .as_deref()
         .and_then(|mri| mri.strip_prefix(ORGID_PREFIX))
-        .filter(|_| !entry.is_meeting);
+        .filter(|id| !entry.is_meeting && Some(*id) != me);
     let meeting_chat = entry
         .thread_id
         .as_deref()
@@ -198,7 +208,7 @@ fn row(entry: &CallLogEntry, chats: &[ChatRecord]) -> Value {
             .unwrap_or_else(|| UNKNOWN.to_owned())
     };
     let chat = match user_id {
-        Some(user_id) => one_on_one(chats, user_id),
+        Some(user_id) => one_on_one(chats, user_id, me),
         None => meeting_chat,
     };
     json!({
@@ -224,14 +234,27 @@ fn known_name(chats: &[ChatRecord], user_id: &str) -> Option<String> {
         .map(|member| member.display_name.clone())
 }
 
-fn one_on_one<'a>(chats: &'a [ChatRecord], user_id: &str) -> Option<&'a ChatRecord> {
+/// The 1:1 chat with that person, never the user's own notes chat.
+fn one_on_one<'a>(
+    chats: &'a [ChatRecord],
+    user_id: &str,
+    me: Option<&str>,
+) -> Option<&'a ChatRecord> {
     chats.iter().find(|chat| {
-        chat.kind == ONE_ON_ONE_KIND
-            && chat
-                .members
+        let has = |id: &str| {
+            chat.members
                 .iter()
-                .any(|member| member.user_id.as_deref() == Some(user_id))
+                .any(|member| member.user_id.as_deref() == Some(id))
+        };
+        chat.kind == ONE_ON_ONE_KIND && Some(user_id) != me && has(user_id)
     })
+}
+
+fn me(state: &WebState) -> Option<String> {
+    if state.demo {
+        return Some(crate::demo::ME_ID.to_owned());
+    }
+    state.store.meta("me_user_id").ok().flatten()
 }
 
 /// `subline` of app-state/src/call/history.rs: "Missed call", "Incoming · 4m 12s".
@@ -294,13 +317,8 @@ async fn call_links(State(state): State<Arc<WebState>>, Path(chat_id): Path<Stri
         };
         return json(json!({"join": join.as_deref().and_then(teams_link)}));
     }
-    let me = if state.demo {
-        Some(crate::demo::ME_ID.to_owned())
-    } else {
-        state.store.meta("me_user_id").ok().flatten()
-    };
     // Without it the user would be among the people called.
-    let Some(me) = me else {
+    let Some(me) = me(&state) else {
         return refused(Failure::NotSignedIn);
     };
     let people = called(&chat, &me);
@@ -316,10 +334,10 @@ async fn call_links(State(state): State<Arc<WebState>>, Path(chat_id): Path<Stri
     let addresses = if state.demo {
         Some(ids.iter().map(|id| format!("{id}@example.com")).collect())
     } else {
-        let Some(teams) = teams(&state) else {
+        let Some(services) = services(&state) else {
             return refused(Failure::NotSignedIn);
         };
-        match addresses(&state, teams, ids).await {
+        match addresses(&state, services, ids).await {
             Ok(addresses) => addresses,
             Err(problem) => return write_failed("call link", &problem),
         }
@@ -347,7 +365,7 @@ fn called<'a>(chat: &'a ChatRecord, me: &str) -> Vec<(&'a str, &'a str)> {
 /// The address of each, in order; `None` when Teams has none for one of them.
 async fn addresses(
     state: &WebState,
-    teams: Arc<dyn Calls>,
+    services: Arc<dyn Services>,
     ids: Vec<String>,
 ) -> Result<Option<Vec<String>>> {
     let known = state.ext::<Addresses>();
@@ -355,16 +373,21 @@ async fn addresses(
         .iter()
         .map(|id| lock(&known.0).get(id).cloned())
         .collect();
+    let unknown: Vec<usize> = (0..ids.len())
+        .filter(|index| found[*index].is_none())
+        .collect();
+    let mut unknown = unknown.into_iter();
     let mut asks = tokio::task::JoinSet::new();
-    for (index, id) in ids
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| found[*index].is_none())
-    {
-        let (teams, id) = (teams.clone(), id.clone());
-        asks.spawn(async move { (index, teams.address(&id).await) });
-    }
-    while let Some(asked) = asks.join_next().await {
+    loop {
+        while asks.len() < MAX_ASKS
+            && let Some(index) = unknown.next()
+        {
+            let (services, id) = (services.clone(), ids[index].clone());
+            asks.spawn(async move { (index, services.address(&id).await) });
+        }
+        let Some(asked) = asks.join_next().await else {
+            break;
+        };
         let Ok((index, address)) = asked else {
             return Ok(None);
         };
@@ -398,10 +421,10 @@ async fn meet_now(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
     if request.id.is_empty() || request.id.len() > MAX_SEND_ID_BYTES {
         return error(StatusCode::BAD_REQUEST, "id");
     }
-    let Some(meetings) = meetings(&state) else {
+    let Some(services) = services(&state) else {
         return refused(Failure::NotSignedIn);
     };
-    let work = async move { Sent::from(meetings.meet_now(MEET_NOW_SUBJECT).await) };
+    let work = async move { Sent::from(services.meet_now(MEET_NOW_SUBJECT).await) };
     match send_once(&state, "", Some(request.id), work).await {
         Sent::Yes { id: link } => match teams_link(&link) {
             Some(url) => json(json!({"url": url})),

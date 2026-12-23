@@ -200,7 +200,8 @@ async function meetNow(trigger) {
     const { url } = await api("POST", "/api/meetings/now", { id: sendId() });
     showMeeting(url);
   } catch (error) {
-    if (error.status === 503) toast(OFFLINE);
+    // Only the server's own code: a proxy's 503 says nothing of whether the meeting was made.
+    if (error.code === "teams not signed in") toast(OFFLINE);
     else if (error.code === "link") toast("The meeting was made, but Teams gave a link this app does not open. Find it in Teams.");
     else if (neverSent(error, [])) {
       toast("Could not start the meeting");

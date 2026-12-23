@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chrono::{TimeZone, Utc};
 use teams_core::{MeetingLink, parse_meeting_link};
 
+use store::Store;
+
 use super::*;
 use crate::web::testing::{demo_store, get, get_json, serve, start_demo, state_on, write};
 
@@ -12,7 +14,7 @@ use crate::web::testing::{demo_store, get, get_json, serve, start_demo, state_on
 #[derive(Default)]
 pub(super) struct InPlace {
     pub(super) teams: OnceLock<Arc<dyn Calls>>,
-    pub(super) meetings: OnceLock<Arc<dyn Meetings>>,
+    pub(super) services: OnceLock<Arc<dyn Services>>,
 }
 
 const MARA_CHAT: &str = "19:demo-mara@unq.gbl.spaces";
@@ -145,7 +147,7 @@ fn a_call_takes_its_name_and_chat_from_the_stored_chats() {
         ..Default::default()
     };
     let entry = logged(CallDirection::Incoming, CallOutcome::Missed, None);
-    let row = row(&entry, std::slice::from_ref(&chat));
+    let row = row(&entry, std::slice::from_ref(&chat), Some("me"));
     assert_eq!(row["title"], "Ada Lovelace");
     assert_eq!(row["chat"], chat.id);
     assert_eq!(row["missed"], true);
@@ -153,11 +155,79 @@ fn a_call_takes_its_name_and_chat_from_the_stored_chats() {
         peer_id: Some("8:orgid:u2".into()),
         ..entry
     };
-    let row = super::row(&stranger, &[chat]);
+    let row = super::row(&stranger, std::slice::from_ref(&chat), Some("me"));
     assert_eq!(
         (row["title"].as_str(), row["chat"].as_str()),
         (Some(UNKNOWN), None)
     );
+    // A log naming the user as the other side: no person, and not the 1:1 chat they are in.
+    let own = CallLogEntry {
+        peer_id: Some("8:orgid:me".into()),
+        peer_name: Some("Dana Demo".into()),
+        ..stranger
+    };
+    let chat = ChatRecord {
+        members: vec![member("me", "Dana Demo"), member("u1", "Ada Lovelace")],
+        ..chat
+    };
+    let row = super::row(&own, &[chat], Some("me"));
+    assert_eq!(
+        (row["user_id"].as_str(), row["chat"].as_str()),
+        (None, None),
+        "{row}"
+    );
+}
+
+fn member(id: &str, name: &str) -> store::MemberRecord {
+    store::MemberRecord {
+        user_id: Some(id.into()),
+        display_name: name.into(),
+    }
+}
+
+/// A group of the user, a bot and `people` others.
+fn group(id: &str, people: usize) -> ChatRecord {
+    let mut members = vec![
+        member(crate::demo::ME_ID, "Dana Demo"),
+        member("28:bot-1", "Helper bot"),
+    ];
+    members.extend((1..=people).map(|n| member(&format!("p{n}"), &format!("Person {n}"))));
+    ChatRecord {
+        id: id.into(),
+        kind: "group".into(),
+        title: "Big group".into(),
+        members,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_call_link_reaches_at_most_twenty_people_and_never_a_bot() {
+    let (addr, cookie, fake, store) = start_fake(Fake::default()).await;
+    store
+        .upsert_chats(&[
+            group("19:big@thread.v2", 21),
+            group("19:twenty@thread.v2", 20),
+        ])
+        .unwrap();
+    let big = get_json(addr, &path("19:big@thread.v2"), &cookie).await;
+    assert_eq!(
+        (big["people"].as_u64(), big["too_many"].as_bool()),
+        (Some(21), Some(true))
+    );
+    assert_eq!((big.get("audio"), big.get("video")), (None, None));
+    assert!(lock(&fake.asked).is_empty());
+    let twenty = get_json(addr, &path("19:twenty@thread.v2"), &cookie).await;
+    let audio = twenty["audio"].as_str().unwrap();
+    let users = audio.strip_prefix(&format!("{CALL_LINK}?users=")).unwrap();
+    let mut called: Vec<&str> = users.split(',').collect();
+    called.sort_unstable();
+    let mut wanted: Vec<String> = (1..=20).map(|n| format!("p{n}%40example.com")).collect();
+    wanted.sort_unstable();
+    assert_eq!(called, wanted, "{audio}");
+    assert_eq!(twenty["people"], 20);
+    let most = fake.most_at_once.load(Ordering::SeqCst);
+    assert!((2..=MAX_ASKS).contains(&most), "{most} at once");
 }
 
 #[tokio::test]
@@ -247,9 +317,11 @@ struct Fake {
     link: Mutex<Option<String>>,
     /// Users Teams has no address for.
     nameless: Vec<&'static str>,
+    asking: AtomicUsize,
+    most_at_once: AtomicUsize,
 }
 
-impl Meetings for Fake {
+impl Services for Fake {
     fn meet_now<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<String>> {
         assert_eq!(subject, MEET_NOW_SUBJECT);
         self.made.fetch_add(1, Ordering::SeqCst);
@@ -258,6 +330,18 @@ impl Meetings for Fake {
             link.ok_or_else(|| {
                 teams_core::Error::from(chatsvc::Error::from(::session::Error::Cdp("gone".into())))
             })
+        })
+    }
+
+    fn address<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        lock(&self.asked).push(user_id.to_owned());
+        let address = (!self.nameless.contains(&user_id)).then(|| format!("{user_id}@example.com"));
+        Box::pin(async move {
+            let now = self.asking.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_at_once.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.asking.fetch_sub(1, Ordering::SeqCst);
+            Ok(address)
         })
     }
 }
@@ -269,30 +353,25 @@ impl Calls for Fake {
     fn join_url<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async { Ok(Some("https://evil.example/l/meetup-join/x".to_owned())) })
     }
-    fn address<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
-        lock(&self.asked).push(user_id.to_owned());
-        let address = (!self.nameless.contains(&user_id)).then(|| format!("{user_id}@example.com"));
-        Box::pin(async move { Ok(address) })
-    }
 }
 
-async fn start_fake(fake: Fake) -> (SocketAddr, String, Arc<Fake>) {
+async fn start_fake(fake: Fake) -> (SocketAddr, String, Arc<Fake>, Arc<Store>) {
     let fake = Arc::new(fake);
-    let store = demo_store();
+    let store = Arc::new(demo_store());
     store.set_meta("me_user_id", crate::demo::ME_ID).unwrap();
-    let state = state_on(Arc::new(store));
+    let state = state_on(store.clone());
     // The demo meeting chat comes from the chat list's demo.
     crate::web::features::demo(&state).unwrap();
     let place = state.ext::<InPlace>();
-    assert!(place.meetings.set(fake.clone()).is_ok());
+    assert!(place.services.set(fake.clone()).is_ok());
     assert!(place.teams.set(fake.clone()).is_ok());
     let (addr, cookie) = serve(state).await;
-    (addr, cookie, fake)
+    (addr, cookie, fake, store)
 }
 
 #[tokio::test]
 async fn meet_now_makes_one_meeting_per_id_and_gives_only_a_teams_link() {
-    let (addr, cookie, fake) = start_fake(Fake::default()).await;
+    let (addr, cookie, fake, _) = start_fake(Fake::default()).await;
     *lock(&fake.link) = Some(JOIN.to_owned());
     let now = |id: &'static str| {
         let cookie = cookie.clone();
@@ -339,7 +418,7 @@ async fn meet_now_makes_one_meeting_per_id_and_gives_only_a_teams_link() {
 
 #[tokio::test]
 async fn call_links_ask_each_address_once_and_give_none_when_one_is_missing() {
-    let (addr, cookie, fake) = start_fake(Fake::default()).await;
+    let (addr, cookie, fake, _) = start_fake(Fake::default()).await;
     let group = get_json(addr, &path(RELEASE_CHAT), &cookie).await;
     assert_eq!(group["people"], 4);
     get_json(addr, &path(RELEASE_CHAT), &cookie).await;
@@ -349,7 +428,7 @@ async fn call_links_ask_each_address_once_and_give_none_when_one_is_missing() {
     let meeting = get_json(addr, &path(WEEKLY_CHAT), &cookie).await;
     assert_eq!(meeting["join"], Value::Null);
 
-    let (addr, cookie, _) = start_fake(Fake {
+    let (addr, cookie, _, _) = start_fake(Fake {
         nameless: vec!["demo-lea"],
         ..Fake::default()
     })
