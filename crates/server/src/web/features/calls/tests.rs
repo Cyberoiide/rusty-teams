@@ -170,11 +170,38 @@ fn a_call_takes_its_name_and_chat_from_the_stored_chats() {
         members: vec![member("me", "Dana Demo"), member("u1", "Ada Lovelace")],
         ..chat
     };
-    let row = super::row(&own, &[chat], Some("me"));
+    let row = super::row(&own, std::slice::from_ref(&chat), Some("me"));
     assert_eq!(
         (row["user_id"].as_str(), row["chat"].as_str()),
         (None, None),
         "{row}"
+    );
+    // The same, with the GUIDs in another case.
+    let upper = CallLogEntry {
+        peer_id: Some("8:orgid:ME".into()),
+        ..own
+    };
+    let row = super::row(&upper, std::slice::from_ref(&chat), Some("Me"));
+    assert_eq!(row["user_id"], Value::Null, "{row}");
+    let ada = CallLogEntry {
+        peer_id: Some("8:orgid:U1".into()),
+        peer_name: None,
+        ..upper
+    };
+    let chat_id = chat.id.clone();
+    let row = super::row(&ada, &[chat], Some("ME"));
+    assert_eq!(
+        (row["title"].as_str(), row["chat"].as_str()),
+        (Some("Ada Lovelace"), Some(chat_id.as_str()))
+    );
+    let two = ChatRecord {
+        members: vec![member("me", "Dana Demo"), member("u1", "Ada")],
+        ..Default::default()
+    };
+    assert_eq!(
+        called(&two, "ME"),
+        [("u1", "Ada")],
+        "the user is never called"
     );
 }
 

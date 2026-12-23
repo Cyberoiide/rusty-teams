@@ -192,7 +192,7 @@ fn row(entry: &CallLogEntry, chats: &[ChatRecord], me: Option<&str>) -> Value {
         .peer_id
         .as_deref()
         .and_then(|mri| mri.strip_prefix(ORGID_PREFIX))
-        .filter(|id| !entry.is_meeting && Some(*id) != me);
+        .filter(|id| !entry.is_meeting && !is_me(id, me));
     let meeting_chat = entry
         .thread_id
         .as_deref()
@@ -229,7 +229,11 @@ fn known_name(chats: &[ChatRecord], user_id: &str) -> Option<String> {
         .iter()
         .flat_map(|chat| &chat.members)
         .find(|member| {
-            member.user_id.as_deref() == Some(user_id) && !member.display_name.is_empty()
+            member
+                .user_id
+                .as_deref()
+                .is_some_and(|id| same_user(id, user_id))
+                && !member.display_name.is_empty()
         })
         .map(|member| member.display_name.clone())
 }
@@ -242,12 +246,24 @@ fn one_on_one<'a>(
 ) -> Option<&'a ChatRecord> {
     chats.iter().find(|chat| {
         let has = |id: &str| {
-            chat.members
-                .iter()
-                .any(|member| member.user_id.as_deref() == Some(id))
+            chat.members.iter().any(|member| {
+                member
+                    .user_id
+                    .as_deref()
+                    .is_some_and(|one| same_user(one, id))
+            })
         };
-        chat.kind == ONE_ON_ONE_KIND && Some(user_id) != me && has(user_id)
+        chat.kind == ONE_ON_ONE_KIND && !is_me(user_id, me) && has(user_id)
     })
+}
+
+/// A user's GUID in either case, as the desktop app compares them (call/target.rs).
+fn same_user(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn is_me(user_id: &str, me: Option<&str>) -> bool {
+    me.is_some_and(|me| same_user(user_id, me))
 }
 
 fn me(state: &WebState) -> Option<String> {
@@ -357,7 +373,7 @@ fn called<'a>(chat: &'a ChatRecord, me: &str) -> Vec<(&'a str, &'a str)> {
         .filter(|member| !member.is_bot())
         .filter_map(|member| {
             let id = member.user_id.as_deref()?;
-            (id != me).then_some((id, member.display_name.as_str()))
+            (!same_user(id, me)).then_some((id, member.display_name.as_str()))
         })
         .collect()
 }
