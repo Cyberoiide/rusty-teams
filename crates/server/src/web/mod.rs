@@ -40,7 +40,7 @@ pub use teams::{Core, Teams};
 
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
-const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self'; font-src 'self'";
+const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 /// The page's own files are asked for again on each visit, so an update never mixes old and new.
 const CACHE_PAGE: &str = "no-cache";
 const CACHE_ART: &str = "public, max-age=86400";
@@ -274,6 +274,10 @@ mod tests {
         assert!(
             page.contains(&format!("content-security-policy: {CSP}")),
             "{page}"
+        );
+        assert!(
+            page.contains("frame-ancestors 'none'"),
+            "no other site frames the page"
         );
         let script = head(addr, "/app.js").await;
         assert!(script.contains("content-type: text/javascript"), "{script}");
