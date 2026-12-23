@@ -65,6 +65,19 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const mine = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("on its way")).length);
   check("once sent it shows once, as the server has it", mine === 1 && (await sending()).length === 0, mine);
 
+  const slow = hold();
+  const stopSlow = mock.route("POST", SENT, () => slow.held);
+  await type("sent while away");
+  await quiet(1);
+  await openChat("c2", 1);
+  const elsewhere = await sending();
+  slow.release(undefined);
+  stopSlow();
+  await quiet();
+  await openChat("c1");
+  const once = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("sent while away")).length);
+  check("a send goes on while another chat is open, and shows once", elsewhere.length === 0 && once === 1 && (await sending()).length === 0, [elsewhere, once]);
+
   const refuse = mock.route("POST", SENT, () => ({ status: 502, body: { error: "not sent" } }));
   await type("goes nowhere");
   await quiet();

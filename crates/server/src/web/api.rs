@@ -298,12 +298,13 @@ pub async fn avatar(State(state): State<Arc<WebState>>, Path(user_id): Path<Stri
             content_type,
             ..
         })) => picture(bytes, &content_type),
-        // Teams has no photo of them: kept like a photo, so the next visits do not ask again.
+        // Teams has no photo of them: a page opened again soon does not ask again. Shorter than
+        // the hour after which the server tries a missing picture again.
         Ok(Some(_)) => {
             let mut answer = not_found();
             answer.headers_mut().insert(
                 CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=86400"),
+                HeaderValue::from_static("private, max-age=600"),
             );
             answer
         }
@@ -827,7 +828,7 @@ mod tests {
         let (status, head, _) = get(addr, "/api/avatars/demo-priya", &cookie).await;
         assert!(status.starts_with("http/1.1 404"), "{status}");
         assert!(
-            head.contains("cache-control: private, max-age=86400"),
+            head.contains("cache-control: private, max-age=600"),
             "{head}"
         );
         let (status, head, body) = get(addr, "/api/avatars/demo-mara", &cookie).await;

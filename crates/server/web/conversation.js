@@ -499,6 +499,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     sent(id, sendId, sentId) {
       const entry = (sending.get(id) || []).find((found) => found.sendId === sendId);
       if (entry) entry.sentId = sentId;
+      // A live update may have brought it already.
+      if (id === chatId) draw();
     },
     failed(id, sendId) {
       const left = (sending.get(id) || []).filter((entry) => entry.sendId !== sendId);
