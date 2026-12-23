@@ -27,7 +27,7 @@ registry.strips.push({ id: "test", place: "top", create: () => { const element =
 registry.messageActions.push({ id: "test", order: 1, quick: true, label: (message) => "Note " + message.id, icon: "edit", run: (message, ctx) => { t.notes.set(message.id, "noted"); ctx.redraw(message.id); } });
 registry.messageParts.push({ id: "test", place: "bottom", draw: (message) => t.notes.has(message.id) && el("div", "test-part", t.notes.get(message.id)) });
 registry.reactionRenderers.push({ id: "test", matches: (reaction) => reaction.emoji === "own", draw: () => "OWN", toggle: (message) => note("toggle", message.id) });
-registry.spanRenderers.push({ id: "emoji", draw: (span) => el("b", "test-emoji", span.name) });
+registry.spanRenderers.unshift({ id: "emoji", draw: (span) => el("b", "test-emoji", span.name) });
 registry.chatMenu.push({ id: "test", label: "Mute", icon: "notifications_off", run: (chat) => note("mute", chat.id) });
 registry.composerButtons.push({ id: "test", label: "Smile", icon: "mood", run: (composer) => composer.insert(":-)") });
 registry.composerHooks.push({ id: "test", keydown: (composer, event) => event.key === "Enter" && t.hold, payload: () => ({ extra: 1 }), done: (composer, { outcome }) => note(outcome) });

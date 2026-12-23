@@ -38,7 +38,7 @@ mod forward_sync;
 mod forwarded;
 mod gifs;
 mod hidden_chats;
-mod image_size;
+pub mod image_size;
 mod images;
 mod italic;
 mod jumbo;

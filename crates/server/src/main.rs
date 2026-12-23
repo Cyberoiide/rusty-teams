@@ -65,6 +65,12 @@ enum Command {
         #[arg(long)]
         web: bool,
     },
+    /// Copy the emoji pack of teams-lite into the web app, leaving the emoji already there. The
+    /// teams-lite file is only read.
+    ImportEmoji {
+        /// teams-lite's database, e.g. ~/.local/share/teams-lite/teams-lite.sqlite
+        file: PathBuf,
+    },
 }
 
 // Host headers compare case-sensitively in `mcp`, while DNS names are not.
@@ -265,6 +271,9 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         return run_demo(arguments).await;
     }
     let data_dir = data_dir(&arguments)?;
+    if let Some(Command::ImportEmoji { file }) = &arguments.command {
+        return import_emoji(&data_dir, file);
+    }
     let path = data_dir.join("teams.db");
     let store = Arc::new(
         Store::open(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))?,
@@ -378,6 +387,22 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     watchdog.stop();
     if let Err(error) = browser.stop().await {
         log::warn!("browser did not stop: {error}");
+    }
+    Ok(())
+}
+
+fn import_emoji(data_dir: &std::path::Path, file: &std::path::Path) -> Result<(), String> {
+    let db = web::open_db(data_dir).map_err(|error| format!("cannot open web.db: {error}"))?;
+    let done = web::features::custom_emoji::import(&db, file)
+        .map_err(|error| format!("cannot import {}: {error}", file.display()))?;
+    println!(
+        "imported {}, skipped {} (already there), refused {}",
+        done.imported,
+        done.skipped,
+        done.refused.len()
+    );
+    for (name, reason) in &done.refused {
+        println!("  {name:?}: {reason}");
     }
     Ok(())
 }
@@ -564,10 +589,15 @@ mod tests {
         assert!(arguments.read_only);
         let web = |line: &[&str]| match Arguments::try_parse_from(line).unwrap().command {
             Some(Command::Token { web }) => web,
-            None => panic!("no command"),
+            _ => panic!("not the token command"),
         };
         assert!(!web(&["teams-server", "token"]));
         assert!(web(&["teams-server", "token", "--web"]));
+        let import = Arguments::try_parse_from(["teams-server", "import-emoji", "lite.sqlite"]);
+        assert!(matches!(
+            import.unwrap().command,
+            Some(Command::ImportEmoji { file }) if file == PathBuf::from("lite.sqlite")
+        ));
     }
 
     async fn request(addr: SocketAddr, head: &str, body: &str) -> String {

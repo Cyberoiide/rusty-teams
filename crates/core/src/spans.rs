@@ -818,6 +818,25 @@ fn push_image(element: ElementRef<'_>, spans: &mut Vec<Span>) {
         .attr("itemtype")
         .is_some_and(|itemtype| itemtype.contains(EMOJI_ITEMTYPE));
     if is_emoji {
+        // teams-lite's own emoji: a picture in AMS, named by its `:name:` alt. Graph (channels)
+        // rewrites `src` to a hostedContents link that carries the AMS url.
+        let src = value
+            .attr("src")
+            .map(|src| chatsvc::hosted_content_image_url(src).unwrap_or_else(|| src.to_owned()));
+        if let Some(src) = src.filter(|src| chatsvc::is_ams_object_url(src)) {
+            let alt = value.attr("alt").unwrap_or_default();
+            let name = alt
+                .strip_prefix(':')
+                .and_then(|alt| alt.strip_suffix(':'))
+                .filter(|name| !name.is_empty())
+                .or_else(|| value.attr("itemid"))
+                .unwrap_or_default();
+            spans.push(Span::CustomEmoji {
+                name: name.to_owned(),
+                url: src,
+            });
+            return;
+        }
         if let Some(alt) = value.attr("alt") {
             push_text(spans, &without_repeated_skin_tone(alt));
         }
@@ -1059,6 +1078,43 @@ mod tests {
             html_to_spans("vendredi\u{a0}? samedi\u{202f}?"),
             vec![Span::Text("vendredi\u{a0}? samedi\u{202f}?".into())]
         );
+    }
+
+    #[test]
+    fn an_emoji_picture_in_ams_is_a_custom_emoji() {
+        let src = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-ab/views/imgo";
+        let emoji = |alt: &str, src: &str| {
+            html_to_spans(&format!(
+                r#"<p>a <img itemtype="http://schema.skype.com/Emoji" itemid="party" alt="{alt}" src="{src}" width="20" height="20"></p>"#
+            ))
+        };
+        let custom = |name: &str| {
+            vec![
+                Span::Text("a ".into()),
+                Span::CustomEmoji {
+                    name: name.into(),
+                    url: src.into(),
+                },
+            ]
+        };
+        assert_eq!(emoji(":party_parrot:", src), custom("party_parrot"));
+        assert_eq!(emoji("party", src), custom("party"));
+        // In a channel, Graph gives a hostedContents link that carries the AMS url.
+        use base64::Engine as _;
+        let id = base64::engine::general_purpose::STANDARD
+            .encode(format!("id=x_0-weu-d1-ab,type=1,url={src}"));
+        let graph = format!(
+            "https://graph.microsoft.com/v1.0/teams/t/channels/c/messages/1/hostedContents/{id}/$value"
+        );
+        assert_eq!(emoji(":party:", &graph), custom("party"));
+        // Teams' own emoji come from its CDN, and a stranger's server is never drawn.
+        let teams = "https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v2/assets/emoticons/smile/default/20_f.png";
+        for other in [
+            teams,
+            "https://evil.invalid/v1/objects/0-weu-d1-ab/views/imgo",
+        ] {
+            assert_eq!(emoji("🙂", other), vec![Span::Text("a 🙂".into())]);
+        }
     }
 
     #[test]

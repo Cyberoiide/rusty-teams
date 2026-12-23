@@ -8,7 +8,7 @@ A feature lives in its own files and adds itself through the hooks below. The ot
 | Page | `web/features/<name>/<name>.js`, `<name>.css`, and any file beside them |
 | Checks | tests in your Rust module, `tests/page/checks/<name>.mjs` |
 
-Every file under `web/` is served at its path, except `.md`; a type that `content_type` in `build.rs` does not know needs a line there. All of `crates/app/assets/symbols/` is at `/symbols/`, the emoji table at `/data/emoticons.tsv`. No HTML strings (a test refuses `innerHTML` and the like), no inline scripts, nothing from another host: the CSP allows only `'self'`, plus `data:` and `blob:` pictures and `blob:` video.
+Every file under `web/` is served at its path, except `.md`; a type that `content_type` in `build.rs` does not know needs a line there. All of `crates/app/assets/symbols/` is at `/symbols/`, the emoji tables at `/data/emoticons.tsv` (Teams emoticons) and `/data/emoji-en.tsv` (Unicode emoji, shortcodes and keywords). No HTML strings (a test refuses `innerHTML` and the like), no inline scripts, nothing from another host: the CSP allows only `'self'`, plus `data:` and `blob:` pictures and `blob:` video.
 
 ## Server
 

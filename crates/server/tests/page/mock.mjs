@@ -68,6 +68,7 @@ function pageFile(path) {
   if (path === "/") return join(SERVER, "web/index.html");
   if (path === "/icon.png") return join(ART, "icon/teams-fast-256.png");
   if (path === "/data/emoticons.tsv") return join(ART, "emoticons.tsv");
+  if (path === "/data/emoji-en.tsv") return join(ART, "emoji/emoji-en.tsv");
   if (path.startsWith("/symbols/") || path.startsWith("/fonts/")) return join(ART, path);
   return join(SERVER, "web", path);
 }
