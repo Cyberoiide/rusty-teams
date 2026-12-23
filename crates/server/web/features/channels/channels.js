@@ -344,7 +344,7 @@ function createView() {
     "button",
     "channels-start",
     face(app.me && app.me.id, app.me && app.me.name, 32),
-    el("span", null, "Post in channel"),
+    el("span", "channels-start-label", "Post in channel"),
   );
   startPost.type = "button";
   startPost.addEventListener("click", () => {

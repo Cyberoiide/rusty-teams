@@ -212,7 +212,7 @@ export default async function ({ mock, page, check, quiet, hold, start, count })
   await go(`#/teams/${enc(GENERAL)}`);
 
   // The post box.
-  check("the box opens from Post in channel", (await page.ev(() => document.querySelector(".channels-start > span:not(.avatar)").textContent)) === "Post in channel");
+  check("the box opens from Post in channel", (await page.ev(() => document.querySelector(".channels-start .channels-start-label").textContent)) === "Post in channel");
   await click(".channels-start");
   const label = await page.ev(() => document.querySelector(".channels-box .composer-send").textContent);
   check("its button names the channel", label === "Post to General", label);
