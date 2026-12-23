@@ -7,7 +7,7 @@
 // started before a save is dropped: the save's answer is newer. Touch screens and channel boxes
 // keep their own way.
 import { api } from "../../api.js";
-import { composerHooks } from "../../registry.js";
+import { composerHooks, live } from "../../registry.js";
 
 const PATH = "/api/settings/chats";
 const TOUCH = matchMedia("(pointer: coarse)");
@@ -16,7 +16,8 @@ const RETRY_MAX_MS = 60000;
 
 let shown = null;
 let fresh = false;
-let saves = 0;
+// Bumped by a save and by a sign-out: a read that started before is not taken.
+let epoch = 0;
 let reading = null;
 let retryAt = 0;
 let retry = RETRY_MIN_MS;
@@ -32,10 +33,10 @@ function wait() {
 // One read at a time; it settles once its answer is applied.
 export function read() {
   if (reading) return reading;
-  const before = saves;
+  const before = epoch;
   reading = api("GET", PATH)
     .then((answer) => {
-      if (saves !== before) return;
+      if (epoch !== before) return;
       if (!answer.stale) [shown, fresh] = [answer, true];
       else if (!fresh) shown = answer;
     })
@@ -44,11 +45,25 @@ export function read() {
 }
 
 export async function save(body) {
+  const before = epoch;
   const answer = await api("PUT", PATH, body);
-  saves += 1;
+  if (epoch !== before) return answer;
+  epoch += 1;
   [shown, fresh] = [answer, true];
   return answer;
 }
+
+// Teams signed out: the next sign-in may be another account, so nothing read before is its, nor
+// the answer of a read under way. Plain Enter makes a line again until a fresh read.
+live.push({
+  id: "enter-key",
+  type: "status",
+  handle({ data }) {
+    if (data?.teams_signed_in !== false) return;
+    epoch += 1;
+    [shown, fresh, retryAt, retry] = [null, false, 0, RETRY_MIN_MS];
+  },
+});
 
 // For the chat box: read early, before anything is typed; after a stale or failed answer, again
 // only after a pause that doubles each time.

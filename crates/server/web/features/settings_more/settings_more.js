@@ -146,8 +146,10 @@ function chats() {
   problem.setAttribute("role", "alert");
   let saving = false;
 
+  // Not while a change is saved: its controls stay disabled until it settles and draws again.
   const draw = () => {
     const shown = chatSettings.current();
+    if (saving || !shown) return;
     const change = (body) =>
       guard(async () => {
         if (saving) return;

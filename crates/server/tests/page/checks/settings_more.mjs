@@ -302,8 +302,75 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await go("#/settings");
   check("Settings still show the save", (await control("When writing a message, press Enter to", "(node) => node.value")) === "new_line");
 
+  // A read that answers while a change is saved draws no control to take a click that is lost.
+  undo();
+  await start();
+  await openChat("c1");
+  const reading = hold();
+  const saving = hold();
+  const undoRead = mock.route("GET", PATH, () => reading.held);
+  const undoSave = mock.route("PUT", PATH, () => saving.held);
+  await ev(() => void (location.hash = "#/settings"));
+  await quiet(1);
+  await choose("Message density", "compact");
+  await quiet(2);
+  reading.release(account("send"));
+  await quiet(1);
+  const during = await ev(() =>
+    [...document.querySelectorAll(".settings-section:nth-child(2) select, .settings-section:nth-child(2) input")].map((node) => node.disabled),
+  );
+  check("while a change is saved, every chat control stays disabled", during.length === 3 && during.every(Boolean), during);
+  saving.release(account("send", { message_density: "compact" }));
+  await quiet();
+  const settled = await ev(() =>
+    [...document.querySelectorAll(".settings-section:nth-child(2) select, .settings-section:nth-child(2) input")].map((node) => node.disabled),
+  );
+  check("and usable again once it settled, with the saved value", settled.every((off) => !off) && (await control("Message density", "(node) => node.value")) === "compact", settled);
+  undoRead();
+  undoSave();
+
+  // Teams signs out: the old account's Enter key and a read under way no longer count.
+  const signOut = async () => {
+    const undoStatus = mock.route("GET", "/api/status", () => ({ body: { teams_signed_in: false, me: { id: "me", name: "Dana Demo" } } }));
+    await ev(async () => {
+      const { app } = await import("/registry.js");
+      app.failed(Object.assign(new Error("signed out"), { code: "teams not signed in" }));
+    });
+    await quiet(1);
+    undoStatus();
+  };
+  // Reads after the sign-out wait here, so only what was known before could make Enter send.
+  const later = hold();
+  await start();
+  await openChat("c1");
+  let undoLater = mock.route("GET", PATH, () => later.held);
+  await signOut();
+  await paste("after sign-out");
+  await press(0, 1);
+  check("after a sign-out, the old Send the message no longer sends", sends() === 0 && (await box()) === "after sign-out\n", await box());
+  later.release(account("send"));
+  await quiet();
+  undoLater();
+  const pending = hold();
+  const undoPending = mock.route("GET", PATH, () => pending.held);
+  await start();
+  await openChat("c1", 1);
+  await signOut();
+  pending.release(account("send"));
+  await quiet();
+  undoPending();
+  const again = hold();
+  undoLater = mock.route("GET", PATH, () => again.held);
+  await paste("next account");
+  await press(0, 1);
+  check("nor does a read that began before it", sends() === 0 && (await box()) === "next account\n", await box());
+  again.release(account("send"));
+  await quiet();
+  undoLater();
+
   // The first day of the week reaches the calendar's month.
   mock.route("GET", "/api/calendar", () => ({ body: { events: [] } }));
+  await go("#/settings");
   await choose("First day of week", "0");
   await go("#/calendar");
   await ev(() => document.querySelector(".calendar-button[aria-haspopup]").click());
