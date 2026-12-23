@@ -649,12 +649,31 @@ mod tests {
         )
         .await;
         assert_eq!(other, json!({"recaps": []}));
+        for path in [
+            "/api/chats/nope/recaps",
+            "/api/chats/nope/recaps/demo-recap-0",
+        ] {
+            assert!(
+                status(addr, path, &cookie)
+                    .await
+                    .starts_with("http/1.1 404")
+            );
+        }
         // Signed in without a session for the recap services.
         let fake = Arc::new(Fake::default());
         let (addr, cookie, _) = start_live(&fake, SyncConfig::default()).await;
         let (refused, head, _) = get(addr, &format!("{LIVE}/recaps"), &cookie).await;
         assert!(refused.starts_with("http/1.1 503"), "{refused}");
         assert!(head.contains("cache-control: no-store"), "{head}");
+        // A chat it does not know is refused before any service is asked.
+        for rest in ["recaps", "recaps/r1"] {
+            let path = format!("/api/chats/19%3Anope%40thread.v2/{rest}");
+            assert!(
+                status(addr, &path, &cookie)
+                    .await
+                    .starts_with("http/1.1 404")
+            );
+        }
     }
 
     #[tokio::test]
