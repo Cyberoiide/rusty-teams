@@ -738,7 +738,8 @@ mod tests {
 
     #[test]
     fn web_theme_matches_the_palette() {
-        let css = include_str!("../../../../server/web/theme.css");
+        // A Windows checkout with core.autocrlf has CRLF line ends.
+        let css = include_str!("../../../../server/web/theme.css").replace("\r\n", "\n");
         let (dark, light) = css
             .split_once("@media (prefers-color-scheme: light)")
             .expect("theme.css has a light media block");
