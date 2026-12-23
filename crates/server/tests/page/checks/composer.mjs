@@ -119,4 +119,21 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   }
   await page.ev(() => document.querySelector(".composer-problem button").click());
   check("and its text can be put back there", (await box()) === "lost", await box());
+  await type("");
+
+  // The answer comes before the event, and the chat Teams moves to has a draft of its own: both
+  // texts stay, the failed one first, as a failed send comes back.
+  for (const id of ["c7", "c8"]) mock.chats[id] = chat(id, `Chat ${id}`);
+  await openChat("c8");
+  await type("notes");
+  await openChat("c7");
+  undo = mock.route("POST", "/api/chats/c7/messages", () => ({ status: 502, body: { error: "not sent" } }));
+  await type("hi");
+  await enter();
+  await quiet();
+  undo();
+  await rekeyed("c7", "c8");
+  const joined = [await box(), await problem()];
+  check("a failed send moved onto a chat with a draft keeps both texts", joined.join("|") === "hi\nnotes|Not sent. Try again.", joined);
+  await type("");
 }

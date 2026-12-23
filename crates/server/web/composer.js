@@ -65,14 +65,28 @@ const current = (id) => {
 };
 
 // A new 1:1 chat that Teams made under another id (CoreEvent::ChatRekeyed): its draft, the text
-// of an unclear send, the mentions, the mode and the last problem go along, unless the new id
-// already has its own. A send still under way finds its chat through `current`.
+// of an unclear send, the mentions, the mode and the last problem go along. Two drafts are joined
+// as `putBack` does, the moved one first. The moved unclear send and problem are the newer ones,
+// so they win; the new id keeps its own mode. A send still under way finds its chat through
+// `current`.
 export function rekey(from, to) {
   if (from === to) return;
+  aliases.delete(to);
   aliases.set(from, to);
-  for (const map of [drafts, unsure, picks, unsurePicks, modes, problems]) {
+  const moved = drafts.get(from);
+  const typed = drafts.get(to);
+  if (moved && typed) {
+    const joined = `${moved}\n${typed}`;
+    const shift = moved.length + 1;
+    const list = [...(picks.get(from)?.list || []), ...(picks.get(to)?.list || []).map((pick) => ({ ...pick, start: pick.start + shift }))];
+    drafts.set(to, joined);
+    if (list.length > 0) picks.set(to, { text: joined, list });
+    drafts.delete(from);
+    picks.delete(from);
+  }
+  for (const [map, newer] of [[drafts, false], [picks, false], [unsure, true], [unsurePicks, true], [modes, false], [problems, true]]) {
     if (!map.has(from)) continue;
-    if (!map.has(to)) map.set(to, map.get(from));
+    if (newer || !map.has(to)) map.set(to, map.get(from));
     map.delete(from);
   }
   keep();
