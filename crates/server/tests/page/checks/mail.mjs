@@ -12,6 +12,7 @@ const FOLDERS = [
   { id: "f-drafts", name: "Drafts", wellKnown: "drafts", unread: 0, total: 1 },
   { id: "f-sent", name: "Sent Items", wellKnown: "sentitems", unread: 0, total: 4 },
   { id: "f-projects", name: "Projects", wellKnown: null, unread: 0, total: 0 },
+  { id: "f-projects/q1", name: "Q1", wellKnown: null, unread: 0, total: 2, parent: "f-projects" },
 ];
 const HOSTILE_BODY = [
   "<!doctype html><html><head>",
@@ -47,7 +48,8 @@ function mail(i) {
 const INBOX_MAIL = Array.from({ length: 30 }, (_, i) => mail(i));
 
 function routes(mock) {
-  mock.route("GET", /^\/api\/mail\/([^/]+)$/, ({ params: [id] }) => {
+  mock.route("GET", "/api/mail/message", ({ url }) => {
+    const id = url.searchParams.get("id");
     const found = INBOX_MAIL.find((entry) => entry.id === id);
     if (!found) return { status: 404, body: { error: "not found" } };
     const attachments =
@@ -75,9 +77,9 @@ function routes(mock) {
     const older = before ? all.filter((entry) => entry.received < before) : all;
     return { body: { messages: older.slice(0, 25), more: older.length > 25 } };
   });
-  mock.route("GET", /^\/api\/mail\/([^/]+)\/body$/, ({ params: [id] }) => ({
+  mock.route("GET", "/api/mail/body", ({ url }) => ({
     headers: BODY_HEADERS,
-    body: id === HOSTILE ? HOSTILE_BODY : "<!doctype html><p>Plain mail</p>",
+    body: url.searchParams.get("id") === HOSTILE ? HOSTILE_BODY : "<!doctype html><p>Plain mail</p>",
   }));
 }
 
@@ -105,7 +107,8 @@ export default async function ({ mock, page, check, quiet, start }) {
   const folders = await ev(() =>
     [...document.querySelectorAll(".mail-folder")].map((node) => [node.querySelector(".mail-folder-name").textContent, node.querySelector(".mail-folder-count")?.textContent || ""]),
   );
-  check("the folders show, the inbox with its unread count", JSON.stringify(folders) === JSON.stringify([["Inbox", "3"], ["Drafts", ""], ["Sent Items", ""], ["Projects", ""]]), folders);
+  check("the folders show, the inbox with its unread count", JSON.stringify(folders) === JSON.stringify([["Inbox", "3"], ["Drafts", ""], ["Sent Items", ""], ["Projects", ""], ["Q1", ""]]), folders);
+  check("a subfolder is drawn as one", (await ev(() => document.querySelector('.mail-folder[data-id="f-projects/q1"]')?.classList.contains("mail-subfolder"))) === true);
   check("the rail counts the inbox's unread mail", (await ev(() => [...document.querySelectorAll(".rail .rail-item")].at(-1).querySelector(".rail-badge")?.textContent)) === "3");
   check("the inbox opens by itself", (await ev(() => document.querySelectorAll(".mail-row").length)) === 25 && (await seen(".mail-empty")));
 
@@ -136,7 +139,7 @@ export default async function ({ mock, page, check, quiet, start }) {
     const node = document.querySelector(".mail-frame");
     return node && [node.getAttribute("sandbox"), node.getAttribute("referrerpolicy"), node.getAttribute("src"), node.title, node.hasAttribute("srcdoc")];
   });
-  check("the hostile mail is in a sandboxed frame", JSON.stringify(frame) === JSON.stringify(["allow-popups allow-popups-to-escape-sandbox", "no-referrer", `/api/mail/${encodeURIComponent(HOSTILE)}/body`, "Message body", false]), frame);
+  check("the hostile mail is in a sandboxed frame", JSON.stringify(frame) === JSON.stringify(["allow-popups allow-popups-to-escape-sandbox", "no-referrer", `/api/mail/body?${new URLSearchParams({ id: HOSTILE })}`, "Message body", false]), frame);
   await page.until(() => document.querySelector(".mail-frame").contentWindow !== null);
   await sleep(1000);
   await quiet();
@@ -151,7 +154,7 @@ export default async function ({ mock, page, check, quiet, start }) {
   const files = await ev(() =>
     [...document.querySelectorAll(".mail-attachment")].map((node) => [node.tagName, node.getAttribute("href"), node.hasAttribute("download"), node.querySelector(".mail-attachment-name").textContent]),
   );
-  const link = `/api/mail/${encodeURIComponent(HOSTILE)}/attachments/${encodeURIComponent("a/1")}`;
+  const link = `/api/mail/attachment?${new URLSearchParams({ id: HOSTILE, aid: "a/1" })}`;
   check(
     "a file is a download link, an attached item is only its name, inline pictures are not listed",
     JSON.stringify(files) === JSON.stringify([["A", link, true, "report<script>.pdf"], ["SPAN", null, false, "Forwarded item"]]),

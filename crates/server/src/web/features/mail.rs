@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, State};
-use axum::http::header::CONTENT_DISPOSITION;
+use axum::extract::State;
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION};
 use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
@@ -53,12 +54,19 @@ pub struct Feature;
 
 impl super::Feature for Feature {
     fn routes(&self) -> Router<Arc<WebState>> {
+        // Ids go in the query: they hold `/`, which a proxy may refuse or rewrite as `%2F`.
         Router::new()
             .route("/api/mail", get(list))
             .route("/api/mail/folders", get(folders))
-            .route("/api/mail/{id}", get(message))
-            .route("/api/mail/{id}/body", get(body))
-            .route("/api/mail/{id}/attachments/{aid}", get(attachment))
+            .route("/api/mail/message", get(message))
+            .route("/api/mail/body", get(body))
+            .route("/api/mail/attachment", get(attachment))
+            .layer(map_response(|mut answer: Response| async move {
+                answer
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                answer
+            }))
     }
 }
 
@@ -103,10 +111,11 @@ fn graph_failed(problem: graph::Error) -> Response {
     error(StatusCode::BAD_GATEWAY, "mail")
 }
 
-fn too_long(ids: &[&str]) -> Option<Response> {
-    ids.iter()
-        .any(|id| id.len() > MAX_ID_BYTES)
-        .then(|| error(StatusCode::BAD_REQUEST, "id"))
+/// The id of `key` in the query: 400 when it is missing or longer than `MAX_ID_BYTES`.
+fn id_of(uri: &Uri, key: &str) -> Result<String, Response> {
+    query(uri, key)
+        .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "id"))
 }
 
 /// `GET /api/mail/folders` → `{"folders": [{"id", "name", "wellKnown", "unread", "total"}]}`
@@ -132,6 +141,7 @@ async fn folders(State(state): State<Arc<WebState>>) -> Response {
                 "wellKnown": folder.well_known,
                 "unread": folder.unread,
                 "total": folder.total,
+                "parent": folder.parent,
             })
         })
         .collect();
@@ -190,10 +200,9 @@ fn summary_json(summary: &MailSummary) -> Value {
     })
 }
 
-async fn read_message(state: &WebState, id: &str) -> Result<MailMessage, Response> {
-    if let Some(answer) = too_long(&[id]) {
-        return Err(answer);
-    }
+async fn read_message(state: &WebState, uri: &Uri) -> Result<MailMessage, Response> {
+    let id = id_of(uri, "id")?;
+    let id = id.as_str();
     if state.demo {
         return demo_mails()
             .into_iter()
@@ -203,9 +212,9 @@ async fn read_message(state: &WebState, id: &str) -> Result<MailMessage, Respons
     graph(state)?.mail_message(id).await.map_err(graph_failed)
 }
 
-/// `GET /api/mail/{id}`: the mail without its body, which `body` serves.
-async fn message(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
-    let mail = match read_message(&state, &id).await {
+/// `GET /api/mail/message?id=`: the mail without its body, which `body` serves.
+async fn message(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
+    let mail = match read_message(&state, &uri).await {
         Ok(mail) => mail,
         Err(answer) => return answer,
     };
@@ -237,18 +246,17 @@ async fn message(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> 
     }))
 }
 
-/// `GET /api/mail/{id}/body`: the body as its own document, under `BODY_HEADERS`.
-async fn body(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
-    match read_message(&state, &id).await {
+/// `GET /api/mail/body?id=`: the body as its own document, under `BODY_HEADERS`.
+async fn body(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
+    match read_message(&state, &uri).await {
         Ok(mail) => (BODY_HEADERS, body_document(&mail)).into_response(),
         Err(answer) => answer,
     }
 }
 
-/// HTML goes as it is: the sandbox, not a rewrite, keeps it inert.
 fn body_document(mail: &MailMessage) -> String {
     if mail.html {
-        return format!("{BASE}{}", mail.body);
+        return format!("{BASE}{}", inert(&mail.body));
     }
     let text: String = mail
         .body
@@ -267,14 +275,12 @@ fn body_document(mail: &MailMessage) -> String {
     )
 }
 
-/// `GET /api/mail/{id}/attachments/{aid}`: the bytes of a file attachment, to save.
-async fn attachment(
-    State(state): State<Arc<WebState>>,
-    Path((id, aid)): Path<(String, String)>,
-) -> Response {
-    if let Some(answer) = too_long(&[&id, &aid]) {
-        return answer;
-    }
+/// `GET /api/mail/attachment?id=&aid=`: the bytes of a file attachment, to save.
+async fn attachment(State(state): State<Arc<WebState>>, uri: Uri) -> Response {
+    let (id, aid) = match (id_of(&uri, "id"), id_of(&uri, "aid")) {
+        (Ok(id), Ok(aid)) => (id, aid),
+        (Err(answer), _) | (_, Err(answer)) => return answer,
+    };
     let (attachment, bytes) = if state.demo {
         let Some(found) = demo_mails()
             .into_iter()
@@ -305,6 +311,37 @@ async fn attachment(
         .into_response()
 }
 
+/// Elements that fetch, navigate, submit or set the base of links even in the sandbox, as some
+/// browser may: they go, whatever the CSP would do.
+const STRIPPED: [&str; 11] = [
+    "meta", "link", "base", "iframe", "frame", "frameset", "object", "embed", "form", "script",
+    "portal",
+];
+const STRIPPED_ATTRIBUTES: [&str; 3] = ["srcset", "imagesrcset", "ping"];
+
+/// The mail's HTML without [`STRIPPED`] elements and attributes, parsed as a browser would.
+fn inert(html: &str) -> String {
+    let mut document = scraper::Html::parse_document(html);
+    let ids: Vec<_> = document.tree.nodes().map(|node| node.id()).collect();
+    for id in ids {
+        let Some(mut node) = document.tree.get_mut(id) else {
+            continue;
+        };
+        let scraper::Node::Element(element) = node.value() else {
+            continue;
+        };
+        if STRIPPED.contains(&element.name()) {
+            node.detach();
+            continue;
+        }
+        element.attrs = std::mem::take(&mut element.attrs)
+            .into_iter()
+            .filter(|(name, _)| !STRIPPED_ATTRIBUTES.contains(&&*name.local))
+            .collect();
+    }
+    document.html()
+}
+
 /// `attachment` with an ASCII `filename` for old clients and the real name in `filename*`.
 fn disposition(name: &str) -> String {
     let name = if name.is_empty() { "attachment" } else { name };
@@ -326,6 +363,10 @@ const DEMO_PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQV
 const DEMO_HOSTILE: &str = r#"<html><head>
 <meta http-equiv="refresh" content="0;url=/api/mail-hostile/refresh">
 <link rel="stylesheet" href="/api/mail-hostile/css">
+<link rel="dns-prefetch" href="//tracker.example">
+<link rel="preconnect" href="https://tracker.example">
+<link rel="prefetch" href="/api/mail-hostile/prefetch">
+<base href="https://tracker.example/">
 <script>fetch("/api/mail-hostile/script"); parent.document.title = "pwned";</script>
 </head><body>
 <p>Your account will be closed today. Verify your password below.</p>
@@ -336,7 +377,11 @@ const DEMO_HOSTILE: &str = r#"<html><head>
 <input type="password" name="password"><button type="submit">Verify</button>
 </form>
 <script>document.getElementById("verify").submit();</script>
-<p><a href="https://example.com/">Read our help page</a></p>
+<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" srcset="/api/mail-hostile/srcset 2x">
+<iframe src="/api/mail-hostile/iframe"></iframe>
+<object data="/api/mail-hostile/object"></object>
+<embed src="/api/mail-hostile/embed">
+<p><a href="https://example.com/" ping="/api/mail-hostile/ping">Read our help page</a></p>
 </body></html>"#;
 
 fn demo_folders() -> Vec<MailFolder> {
@@ -346,6 +391,8 @@ fn demo_folders() -> Vec<MailFolder> {
         well_known,
         unread,
         total,
+        parent: None,
+        has_children: false,
     };
     vec![
         folder("demo-folder-inbox", "Inbox", Some("inbox"), 2, 4),
@@ -552,18 +599,20 @@ mod tests {
         for path in [
             "/api/mail?before=yesterday".to_owned(),
             format!("/api/mail?folder={long}"),
-            format!("/api/mail/{long}"),
-            format!("/api/mail/{long}/body"),
-            format!("/api/mail/demo-mail-2/attachments/{long}"),
+            format!("/api/mail/message?id={long}"),
+            format!("/api/mail/body?id={long}"),
+            format!("/api/mail/attachment?id=demo-mail-2&aid={long}"),
+            "/api/mail/message".to_owned(),
+            "/api/mail/attachment?id=demo-mail-2".to_owned(),
         ] {
             let (status, _, _) = get(addr, &path, &cookie).await;
             assert!(status.starts_with("http/1.1 400"), "{path}: {status}");
         }
         for path in [
-            "/api/mail/nope",
-            "/api/mail/nope/body",
-            "/api/mail/nope/attachments/demo-attachment-agenda",
-            "/api/mail/demo-mail-2/attachments/nope",
+            "/api/mail/message?id=nope",
+            "/api/mail/body?id=nope",
+            "/api/mail/attachment?id=nope&aid=demo-attachment-agenda",
+            "/api/mail/attachment?id=demo-mail-2&aid=nope",
         ] {
             let (status, _, _) = get(addr, path, &cookie).await;
             assert!(status.starts_with("http/1.1 404"), "{path}: {status}");
@@ -573,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn a_mail_lists_its_people_and_attachments_without_the_body() {
         let (addr, cookie) = start_demo().await;
-        let mail = get_json(addr, "/api/mail/demo-mail-2", &cookie).await;
+        let mail = get_json(addr, "/api/mail/message?id=demo-mail-2", &cookie).await;
         assert_eq!(mail["subject"], "Agenda for the planning day");
         assert_eq!(mail["to"][0]["address"], "you@example.com");
         assert_eq!(mail["cc"][0]["name"], "Cleo Example");
@@ -602,13 +651,13 @@ mod tests {
     #[tokio::test]
     async fn the_body_is_its_own_sandboxed_document() {
         let (addr, cookie) = start_demo().await;
-        let (status, head, body) = get(addr, "/api/mail/demo-mail-1/body", &cookie).await;
+        let (status, head, body) = get(addr, "/api/mail/body?id=demo-mail-1", &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
         has_body_headers(&head);
         let body = String::from_utf8(body).unwrap();
         assert!(body.starts_with(BASE) && body.contains("<table"));
 
-        let (_, head, body) = get(addr, "/api/mail/demo-mail-2/body", &cookie).await;
+        let (_, head, body) = get(addr, "/api/mail/body?id=demo-mail-2", &cookie).await;
         has_body_headers(&head);
         let body = String::from_utf8(body).unwrap();
         let text = body.strip_prefix(BASE).unwrap();
@@ -617,7 +666,7 @@ mod tests {
         assert!(!inner.contains(['<', '>', '"']), "{inner}");
         assert!(inner.contains("&lt;draft&gt; &amp; ideas welcome, &quot;any&quot;"));
 
-        let (status, _, _) = get(addr, "/api/mail/demo-mail-1/body", "").await;
+        let (status, _, _) = get(addr, "/api/mail/body?id=demo-mail-1", "").await;
         assert!(status.starts_with("http/1.1 401"), "{status}");
     }
 
@@ -626,7 +675,7 @@ mod tests {
         let csp = BODY_HEADERS[1].1;
         assert!(csp.starts_with("sandbox ") && csp.contains("default-src 'none'"));
         let (addr, cookie) = start_demo().await;
-        let (status, head, body) = get(addr, "/api/mail/demo-mail-3/body", &cookie).await;
+        let (status, head, body) = get(addr, "/api/mail/body?id=demo-mail-3", &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
         has_body_headers(&head);
         assert_eq!(head.matches("content-security-policy:").count(), 1);
@@ -638,15 +687,73 @@ mod tests {
         ] {
             assert!(!head.contains(word), "{word}");
         }
-        // Served as it is: the sandbox, not a filter, keeps it inert.
         let body = String::from_utf8(body).unwrap();
-        assert_eq!(body, format!("{BASE}{DEMO_HOSTILE}"));
+        let mail = body.strip_prefix(BASE).unwrap().to_ascii_lowercase();
+        for gone in [
+            "<meta",
+            "<link",
+            "<base",
+            "<iframe",
+            "<object",
+            "<embed",
+            "<form",
+            "<script",
+            "srcset",
+            "ping=",
+            "mail-hostile/refresh",
+            "dns-prefetch",
+            "tracker.example/\"",
+        ] {
+            assert!(!mail.contains(gone), "{gone}: {mail}");
+        }
+        // What only draws stays, and the sandbox keeps it inert.
+        assert!(
+            mail.contains("verify your password")
+                && mail.contains("<a href=\"https://example.com/\">")
+        );
+        assert!(
+            mail.contains("onerror="),
+            "the sandbox, not the filter, stops handlers"
+        );
+    }
+
+    #[test]
+    fn inert_keeps_a_plain_mail_whole() {
+        let html = inert("<p>Hi <b>there</b></p><table><tr><td>1</td></tr></table>");
+        assert!(
+            html.contains("<p>Hi <b>there</b></p>") && html.contains("<td>1</td>"),
+            "{html}"
+        );
+        let html =
+            inert(r#"<p><img src="data:x" srcset="a 2x" alt="pic"></p><form><input></form>"#);
+        assert!(
+            html.contains(r#"src="data:x""#)
+                && html.contains(r#"alt="pic""#)
+                && !html.contains("srcset")
+                && !html.contains("input"),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_mail_answer_is_not_stored() {
+        let (addr, cookie) = start_demo().await;
+        for path in [
+            "/api/mail/folders",
+            "/api/mail",
+            "/api/mail/message?id=demo-mail-1",
+            "/api/mail/message?id=nope",
+        ] {
+            let (_, head, _) = get(addr, path, &cookie).await;
+            assert!(head.contains("cache-control: no-store"), "{path}: {head}");
+            assert_eq!(head.matches("cache-control:").count(), 1, "{path}");
+        }
     }
 
     #[tokio::test]
     async fn an_attachment_is_saved_never_shown() {
         let (addr, cookie) = start_demo().await;
-        let path = "/api/mail/demo-mail-2/attachments/demo-attachment-agenda";
+        let path = "/api/mail/attachment?id=demo-mail-2&aid=demo-attachment-agenda";
         let (status, head, body) = get(addr, path, &cookie).await;
         assert!(status.starts_with("http/1.1 200"), "{status}");
         for (name, value) in ATTACHMENT_HEADERS {
@@ -657,7 +764,7 @@ mod tests {
             "content-disposition: attachment; filename=\"agenda.txt\"; filename*=utf-8''agenda%2etxt"
         ));
         assert_eq!(body, DEMO_AGENDA);
-        let path = "/api/mail/demo-mail-2/attachments/demo-attachment-forwarded";
+        let path = "/api/mail/attachment?id=demo-mail-2&aid=demo-attachment-forwarded";
         let (status, _, body) = get(addr, path, &cookie).await;
         assert!(status.starts_with("http/1.1 404"), "{status}");
         assert!(!body.starts_with(DEMO_AGENDA));

@@ -22,6 +22,10 @@
   color: var(--text-muted);
 }
 
+.mail-folder.mail-subfolder {
+  padding-left: 32px;
+}
+
 .mail-folder {
   height: 36px;
   align-items: center;

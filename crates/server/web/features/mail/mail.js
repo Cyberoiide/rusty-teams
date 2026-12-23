@@ -1,6 +1,6 @@
 // The Mail tab: the folders beside the rail, then a folder's mail and the one that is open
 // (`#/mail/<folder>/<id>`). Read-only: it never writes, so nothing is marked read. Mail is hostile:
-// its HTML is only ever in the sandboxed frame of `/api/mail/<id>/body`; everything else from it
+// its HTML is only ever in the sandboxed frame of `/api/mail/body?id=`; everything else from it
 // goes in as text.
 import { api } from "../../api.js";
 import { el, icon } from "../../dom.js";
@@ -21,7 +21,8 @@ views.push({
 });
 
 const mailHref = (...parts) => ["#/mail", ...parts.map(encodeURIComponent)].join("/");
-const mailPath = (id) => `/api/mail/${encodeURIComponent(id)}`;
+// Ids go in the query: they hold `/`, which a proxy may refuse or rewrite as `%2F`.
+const mailPath = (route, params) => `/api/mail/${route}?${new URLSearchParams(params)}`;
 const status = (text) => el("p", "mail-status", text);
 
 function size(bytes) {
@@ -105,7 +106,7 @@ function createMail() {
   function folderRow(entry) {
     const node = el(
       "a",
-      entry.unread > 0 ? "mail-folder mail-unread" : "mail-folder",
+      ["mail-folder", entry.unread > 0 ? "mail-unread" : "", entry.parent ? "mail-subfolder" : ""].filter(Boolean).join(" "),
       icon(FOLDER_ICONS[entry.wellKnown] || "folder", 20),
       el("span", "mail-folder-name", entry.name || ""),
       entry.unread > 0 ? el("span", "mail-folder-count", String(entry.unread)) : null,
@@ -183,7 +184,7 @@ function createMail() {
     // A mail or an event attached to the mail is no file to download.
     if (!file.file) return el("span", "mail-attachment", ...parts);
     const link = el("a", "mail-attachment", ...parts);
-    link.href = `${mailPath(mailId)}/attachments/${encodeURIComponent(file.id)}`;
+    link.href = mailPath("attachment", { id: mailId, aid: file.id });
     link.setAttribute("download", "");
     return link;
   }
@@ -202,7 +203,7 @@ function createMail() {
     frame.setAttribute("sandbox", SANDBOX);
     frame.referrerPolicy = "no-referrer";
     frame.title = "Message body";
-    frame.src = `${mailPath(id)}/body`;
+    frame.src = mailPath("body", { id });
     const from = mail.from || {};
     const files = (mail.attachments || []).filter((file) => !file.inline);
     return [
@@ -228,7 +229,7 @@ function createMail() {
     if (id === null) return void reader.replaceChildren(el("p", "mail-empty", "Select an item to read"));
     reader.replaceChildren(header(""), status("Loading"));
     try {
-      const mail = await api("GET", mailPath(id));
+      const mail = await api("GET", mailPath("message", { id }));
       if (ticket === readTicket) reader.replaceChildren(...readerParts(id, mail).filter(Boolean));
     } catch (error) {
       if (ticket === readTicket) reader.replaceChildren(header(""), problem(error, "this mail"));
