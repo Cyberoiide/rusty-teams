@@ -80,6 +80,7 @@ pub async fn start_with(
         port: addr.port(),
         token,
         extra_hosts: options.allowed_hosts,
+        hub: hub.clone(),
     };
     let shutdown = CancellationToken::new();
     let mut config = StreamableHttpServerConfig::default()

@@ -102,6 +102,7 @@ pub(crate) fn public_client<R: Resolve + 'static>(
 ) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout(crate::native::CONNECT_TIMEOUT.min(timeout))
         .dns_resolver(Arc::new(resolver))
         .connector_layer(TimedConnectLayer)
         .redirect(Policy::custom(redirect))

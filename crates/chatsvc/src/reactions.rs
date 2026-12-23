@@ -66,6 +66,12 @@ fn is_teams_lite_key(key: &str) -> bool {
 }
 
 /// Teams sends a toned reaction as `{diverse id}-tone{n}`, so 👍🏼 is `yes-tone2`, not `like`.
+/// Whether Teams offers skin tones for the emoji `key`: a person, drawn as that glyph, never a
+/// picture that only borrows it.
+pub fn is_diverse_emoji(key: &str) -> bool {
+    diverse_ids().contains(key)
+}
+
 pub fn reaction_key(glyph: &str) -> Option<String> {
     if custom_emoji(glyph).is_some() || is_teams_lite_key(glyph) {
         return Some(glyph.to_owned());
