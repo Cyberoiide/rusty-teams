@@ -11,6 +11,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   mock.chats.c5 = { ...mock.chats.c2, id: "c5", title: "Eve Fifth" };
   mock.chats.c6 = { ...mock.chats.c2, id: "c6", title: "Fay Sixth" };
   mock.chats.c7 = { ...mock.chats.c2, id: "c7", title: "Gus Seventh" };
+  mock.chats.c8 = { ...mock.chats.c2, id: "c8", title: "Hal Eighth", messages: [...mock.chats.c2.messages] };
   await start();
   const warmed = mock.take();
   check(
@@ -147,6 +148,28 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
     scrolledUp && stillSending.length === 1 && stillSending[0].includes("while scrolling up"),
     [scrolledUp, stillSending],
   );
+
+  // A send made before the chat's first page came: that page's own messages are not this one.
+  const firstPage = hold();
+  const stopFirstPage = mock.route("GET", /^\/api\/chats\/c8\/messages$/, () => firstPage.held);
+  const answerC8 = hold();
+  const stopAnswerC8 = mock.route("POST", "/api/chats/c8/messages", () => answerC8.held);
+  await openChat("c8", 1);
+  await type("before the first page");
+  await quiet(2);
+  stopFirstPage();
+  firstPage.release(undefined);
+  await quiet(1);
+  const beforeFirst = await sending();
+  stopAnswerC8();
+  answerC8.release(undefined);
+  await quiet();
+  check(
+    "a send made before the first page keeps its bubble when the page comes",
+    beforeFirst.length === 1 && beforeFirst[0].includes("before the first page"),
+    beforeFirst,
+  );
+  await openChat("c1");
 
   // A send starts while the one before is answered and not shown yet: that one coming in does not
   // hide the new one, still on its way.
