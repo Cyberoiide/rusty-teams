@@ -16,6 +16,9 @@ const FONTS: [&str; 4] = [
     "GoogleSansFlex-Italic.ttf",
 ];
 
+const INDEX: &str = "/index.html";
+const ENTRY: &str = "/app.js";
+
 fn main() {
     let art = Path::new(ART);
     let mut files = Vec::new();
@@ -29,29 +32,126 @@ fn main() {
     files.push(("/data/emoji-en.tsv".into(), art.join("emoji/emoji-en.tsv")));
     let here = env::current_dir().unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut table = String::from("static ASSETS: &[Asset] = &[\n");
-    for (number, (url, path)) in files.into_iter().enumerate() {
-        if let Some(kind) = content_type(&path) {
+    let files: Vec<_> = files
+        .into_iter()
+        .filter_map(|(url, path)| {
+            let kind = content_type(&path)?;
             println!("cargo::rerun-if-changed={}", path.display());
             let path = here.join(path);
             let bytes = fs::read(&path).unwrap();
-            let gzip = match gzip(&bytes, kind) {
-                Some(packed) => {
-                    let file = out.join(format!("{number}.gz"));
-                    fs::write(&file, packed).unwrap();
-                    format!("Some(include_bytes!({file:?}))")
-                }
-                None => "None".to_owned(),
-            };
-            // Weak: the gzip and the plain bytes share it.
-            let etag = format!("W/\"{:016x}\"", fnv(&bytes));
-            table += &format!(
-                "    Asset {{ url: {url:?}, body: include_bytes!({path:?}), gzip: {gzip}, kind: {kind:?}, etag: {etag:?} }},\n"
-            );
-        }
+            Some((url, path, kind, bytes))
+        })
+        .collect();
+    // One version for every file of a build: what index.html names under it is never mixed with
+    // another build's.
+    let version = files
+        .iter()
+        .filter(|(url, ..)| url != INDEX)
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, (url, _, _, bytes)| {
+            hash.rotate_left(5) ^ fnv(url.as_bytes()) ^ fnv(bytes)
+        });
+    let version = format!("{version:016x}");
+    let mut table = format!("const PAGE_VERSION: &str = {version:?};\n");
+    table += "static ASSETS: &[Asset] = &[\n";
+    for (number, (url, path, kind, bytes)) in files.iter().enumerate() {
+        let (url, kind) = (url.as_str(), *kind);
+        let (path, bytes) = if url == INDEX {
+            let html = String::from_utf8(bytes.clone()).unwrap();
+            let html = versioned_index(&html, &version, &page_modules(&files));
+            let path = out.join("index.html");
+            fs::write(&path, &html).unwrap();
+            (path, html.into_bytes())
+        } else {
+            (path.clone(), bytes.clone())
+        };
+        let gzip = match gzip(&bytes, kind) {
+            Some(packed) => {
+                let file = out.join(format!("{number}.gz"));
+                fs::write(&file, packed).unwrap();
+                format!("Some(include_bytes!({file:?}))")
+            }
+            None => "None".to_owned(),
+        };
+        // Weak: the gzip and the plain bytes share it.
+        let etag = format!("W/\"{:016x}\"", fnv(&bytes));
+        table += &format!(
+            "    Asset {{ url: {url:?}, body: include_bytes!({path:?}), gzip: {gzip}, kind: {kind:?}, etag: {etag:?} }},\n"
+        );
     }
     table += "];\n";
     fs::write(out.join("assets.rs"), table).unwrap();
+}
+
+/// Every module app.js loads, nearest first, from the `import` lines of the page's scripts.
+fn page_modules(files: &[(String, PathBuf, &str, Vec<u8>)]) -> Vec<String> {
+    let text = |url: &str| {
+        let file = files.iter().find(|(found, ..)| found == url);
+        let (.., bytes) =
+            file.unwrap_or_else(|| panic!("a page script imports {url}, not a page file"));
+        String::from_utf8(bytes.clone()).unwrap()
+    };
+    let mut modules = vec![ENTRY.to_owned()];
+    let mut next = 0;
+    while next < modules.len() {
+        let url = modules[next].clone();
+        next += 1;
+        let text = text(&url);
+        let folder = url.rsplit_once('/').unwrap().0;
+        for marker in ["from \"", "import \""] {
+            for name in text
+                .split(marker)
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+            {
+                let mut path: Vec<&str> = folder.split('/').collect();
+                for step in name.split('/') {
+                    match step {
+                        "." => {}
+                        ".." => drop(path.pop()),
+                        step => path.push(step),
+                    }
+                }
+                let path = path.join("/");
+                if !modules.contains(&path) {
+                    modules.push(path);
+                }
+            }
+        }
+    }
+    modules.remove(0);
+    modules
+}
+
+/// index.html with its scripts and styles under `/v/<version>/`, and every module app.js loads
+/// asked for at once: without that each `import` waits for the file that names it.
+fn versioned_index(html: &str, version: &str, modules: &[String]) -> String {
+    let base = format!("/v/{version}/");
+    let mut out = String::with_capacity(html.len() * 2);
+    let mut rest = html;
+    while let Some(start) = rest.find("=\"") {
+        let (head, tail) = rest.split_at(start + 2);
+        out.push_str(head);
+        let value = tail.split('"').next().unwrap_or_default();
+        let named = head.ends_with(" href=\"") || head.ends_with(" src=\"");
+        let code = value.ends_with(".js") || value.ends_with(".css");
+        if named && code && !value.starts_with('/') && !value.contains(':') {
+            out.push_str(&base);
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    let preload: String = modules
+        .iter()
+        .map(|module| {
+            format!(
+                "<link rel=\"modulepreload\" href=\"{}{}\">\n",
+                base,
+                &module[1..]
+            )
+        })
+        .collect();
+    assert!(out.contains("</head>"), "index.html has no </head>");
+    out.replacen("</head>", &format!("{preload}</head>"), 1)
 }
 
 /// The bytes packed with gzip, for text, pictures drawn as text and fonts, when that saves a tenth.

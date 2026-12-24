@@ -57,6 +57,8 @@ const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'se
 /// The page's own files are asked for again on each visit, so an update never mixes old and new.
 const CACHE_PAGE: &str = "no-cache";
 const CACHE_ART: &str = "public, max-age=86400";
+/// Under `/v/<PAGE_VERSION>/` a file never changes: a new build has another address.
+const CACHE_VERSIONED: &str = "private, max-age=31536000, immutable";
 /// Smaller JSON answers gain less than the work costs.
 const GZIP_MIN_BYTES: usize = 1024;
 
@@ -284,9 +286,16 @@ async fn files(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let Some(asset) = asset(uri.path()) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+    let versioned = uri
+        .path()
+        .strip_prefix("/v/")
+        .and_then(|rest| rest.split_once('/'));
     let cache = if asset.kind.starts_with("image/") || asset.kind.starts_with("font/") {
         CACHE_ART
+    } else if versioned.is_some_and(|(version, _)| version == PAGE_VERSION) {
+        CACHE_VERSIONED
     } else {
+        // Also an older build's address, from a page open across an update: today's file.
         CACHE_PAGE
     };
     let tag = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
@@ -314,9 +323,16 @@ async fn files(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     }
 }
 
-/// A file of the page, from the table build.rs writes.
+/// A file of the page, from the table build.rs writes, also under `/v/<version>/`.
 fn asset(path: &str) -> Option<&'static Asset> {
     let path = if path == "/" { "/index.html" } else { path };
+    let path = match path
+        .strip_prefix("/v/")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        Some((_, rest)) => &path[path.len() - rest.len() - 1..],
+        None => path,
+    };
     ASSETS.iter().find(|asset| asset.url == path)
 }
 
@@ -451,6 +467,55 @@ mod tests {
         }
     }
 
+    /// index.html names the page's code under this build's version, kept for good, and asks for
+    /// every module at once; an older build's address gets today's file, asked again each visit.
+    #[tokio::test]
+    async fn page_code_comes_versioned() {
+        let addr = start().await;
+        let (status, head, body) = testing::get(addr, "/", "").await;
+        assert!(status.starts_with("http/1.1 200") && head.contains("cache-control: no-cache"));
+        let html = String::from_utf8(body).unwrap();
+        let base = format!("/v/{PAGE_VERSION}/");
+        for linked in ["app.js", "app.css", "theme.css", "theme-boot.js"] {
+            assert!(
+                html.contains(&format!("\"{base}{linked}\"")),
+                "{linked}: {html}"
+            );
+        }
+        // The manifest and the icons keep their addresses: a home screen app knows them.
+        assert!(
+            html.contains("href=\"manifest.webmanifest\"") && html.contains("href=\"icon.png\"")
+        );
+        for module in ["features.js", "message.js", "features/chat_side/profile.js"] {
+            let preload = format!("<link rel=\"modulepreload\" href=\"{base}{module}\">");
+            assert!(html.contains(&preload), "{module}");
+        }
+        assert!(!html.contains(&format!("modulepreload\" href=\"{base}app.js")));
+        let (status, head, body) = testing::get(addr, &format!("{base}message.js"), "").await;
+        assert!(status.starts_with("http/1.1 200"), "{status}");
+        assert!(
+            head.contains(&format!("cache-control: {CACHE_VERSIONED}")),
+            "{head}"
+        );
+        assert_eq!(body, asset("/message.js").unwrap().body);
+        let (_, head, _) = testing::get(addr, "/v/0000000000000000/message.js", "").await;
+        assert!(head.contains("cache-control: no-cache"), "{head}");
+        let (status, ..) = testing::get(addr, &format!("{base}nothing.js"), "").await;
+        assert!(status.starts_with("http/1.1 404"), "{status}");
+        // Fonts stay where they are across builds.
+        let (_, head, _) =
+            testing::get(addr, &format!("{base}fonts/GoogleSansFlex-Bold.ttf"), "").await;
+        assert!(
+            head.contains(&format!("cache-control: {CACHE_ART}")),
+            "{head}"
+        );
+        let css = std::str::from_utf8(asset("/app.css").unwrap().body).unwrap();
+        assert!(
+            !css.contains("url(\"fonts/"),
+            "a relative font is fetched again for each build"
+        );
+    }
+
     /// The chat list and message pages go packed; small answers do not.
     #[tokio::test]
     async fn json_answers_come_packed() {
@@ -551,8 +616,9 @@ mod tests {
             named.extend(quoted(text, " src=\""));
             let folder = url.rsplit_once('/').unwrap().0;
             for name in named {
-                let mut path: Vec<&str> = folder.split('/').collect();
-                for step in name.split('/') {
+                let from = if name.starts_with('/') { "" } else { folder };
+                let mut path: Vec<&str> = from.split('/').collect();
+                for step in name.split('/').skip(usize::from(name.starts_with('/'))) {
                     match step {
                         "." => {}
                         ".." => assert!(path.pop().is_some(), "{url}: {name}"),
