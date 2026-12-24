@@ -62,8 +62,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   const kept = new Map();
   // Pages asked for before a click, by chat.
   const ahead = new Map();
-  // Messages on their way to the server, by chat: `{ sendId, sentId, message }`, drawn after
-  // the others until the server's page has `sentId`.
+  // Messages on their way to the server, by chat: `{ sendId, sentId, after, earlier, message }`,
+  // drawn after the others until the server's page has `sentId`.
   const sending = new Map();
 
   function tryAgain(onClick) {
@@ -500,7 +500,8 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       // What the chat held then, by the server's clock: older pages loaded later are not this one,
       // nor are the messages earlier sends were answered with.
       const there = id === chatId ? messages : kept.get(id)?.messages || [];
-      const after = there.length > 0 ? Date.parse(there[there.length - 1].at) : -Infinity;
+      // Nothing loaded yet: the first page is not this one, so only the answer ends the bubble.
+      const after = there.length > 0 ? Date.parse(there[there.length - 1].at) : Infinity;
       const queued = sending.get(id) || [];
       const earlier = new Set(queued.map((entry) => entry.sentId).filter(Boolean));
       sending.set(id, [...queued, { sendId, sentId: null, after, earlier, message }]);
