@@ -93,7 +93,8 @@ async function notify(data) {
   if (typeof id !== "string" || seen.has(id)) return;
   seen.add(id);
   if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value);
-  if (onScreen(chat)) return;
+  // What arrives in the chat on the screen is seen there; a call rings all the same, as in Teams.
+  if (kind !== "call" && onScreen(chat)) return;
   if (visible()) {
     ring(kind);
     askBanner(id);

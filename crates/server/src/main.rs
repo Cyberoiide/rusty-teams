@@ -76,7 +76,7 @@ enum Command {
     },
     /// Store the notification sounds of a folder in the web app: for each of message, urgent,
     /// mention, reaction, call and alert, the first of `<kind>.mp3`, `.wav`, `.ogg` and `.m4a`
-    /// replaces the sound of that kind.
+    /// replaces the sound of that kind. Pages that are open get the new sounds after a reload.
     ImportSounds {
         /// The folder of the sound files.
         folder: PathBuf,

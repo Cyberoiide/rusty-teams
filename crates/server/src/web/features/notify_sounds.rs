@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS notify_sound_settings (
     muted INTEGER NOT NULL
 );";
 const MAX_SOUND_BYTES: usize = 512 * 1024;
+/// Less is a header with no sound after it: the page could never play it, and would try on every
+/// notification.
+const MIN_SOUND_BYTES: usize = 64;
 /// The sound as base64 in JSON, with room to spare.
 const MAX_BODY_BYTES: usize = MAX_SOUND_BYTES / 3 * 4 + 4096;
 /// What `recent` keeps: a page that was away a moment still finds the text of what it heard of.
@@ -182,7 +185,9 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 
 /// Why `bytes` cannot be a sound, or its type.
 fn check(bytes: &[u8]) -> Result<&'static str, &'static str> {
-    let content_type = sniff(bytes).ok_or(BAD_TYPE)?;
+    let content_type = sniff(bytes)
+        .filter(|_| bytes.len() >= MIN_SOUND_BYTES)
+        .ok_or(BAD_TYPE)?;
     if bytes.len() > MAX_SOUND_BYTES {
         return Err(TOO_HEAVY);
     }
