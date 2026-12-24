@@ -6,6 +6,7 @@ import "./features/chat_list/chat_list.js";
 import "./features/channels/channels.js";
 import "./features/custom_emoji/custom_emoji.js";
 import "./features/activity_push/activity_push.js";
+import "./features/notify_sounds/notify_sounds.js";
 import "./features/calendar/calendar.js";
 import "./features/signin_embed/signin_embed.js";
 import "./features/mail/mail.js";

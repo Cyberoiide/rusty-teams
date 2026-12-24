@@ -13,16 +13,29 @@ function read(data) {
   }
 }
 
+// The app on the screen plays its own sound (features/notify_sounds).
+async function appOnScreen() {
+  try {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    return all.some((client) => new URL(client.url).pathname === "/" && client.visibilityState === "visible");
+  } catch {
+    return false;
+  }
+}
+
 self.addEventListener("push", (event) => {
   const payload = read(event.data);
   const work = [
-    self.registration.showNotification(text(payload.title, "Rusty Teams"), {
-      body: text(payload.body, "New message"),
-      icon: ICON,
-      // The same tag again replaces the notification without a sound.
-      tag: text(payload.tag, undefined),
-      data: { href: payload.href },
-    }),
+    appOnScreen().then((silent) =>
+      self.registration.showNotification(text(payload.title, "Rusty Teams"), {
+        body: text(payload.body, "New message"),
+        icon: ICON,
+        // The same tag again replaces the notification without a sound.
+        tag: text(payload.tag, undefined),
+        data: { href: payload.href },
+        silent,
+      }),
+    ),
   ];
   if (typeof payload.badge === "number" && self.navigator.setAppBadge) {
     work.push(self.navigator.setAppBadge(payload.badge).catch(() => {}));
