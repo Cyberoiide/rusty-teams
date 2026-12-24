@@ -222,10 +222,12 @@ fn api(state: Arc<WebState>) -> Router<Arc<WebState>> {
 }
 
 /// Whether the client takes gzip: `Accept-Encoding` names it, or `*`, without `q=0`.
+/// gzip named with `q=0` is refused even when `*` is taken.
 fn accepts_gzip(headers: &HeaderMap) -> bool {
     let codings = headers.get_all(ACCEPT_ENCODING).iter();
     let codings = codings.filter_map(|value| value.to_str().ok());
-    codings.flat_map(|value| value.split(',')).any(|coding| {
+    let mut any = false;
+    for coding in codings.flat_map(|value| value.split(',')) {
         let mut parts = coding.split(';').map(str::trim);
         let name = parts.next().unwrap_or_default();
         let refused = parts.any(|part| {
@@ -233,8 +235,12 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                 .and_then(|q| q.parse::<f32>().ok())
                 .is_some_and(|q| q == 0.0)
         });
-        (name.eq_ignore_ascii_case("gzip") || name == "*") && !refused
-    })
+        if name.eq_ignore_ascii_case("gzip") {
+            return !refused;
+        }
+        any |= name == "*" && !refused;
+    }
+    any
 }
 
 /// The chat list and message pages are tens of KB of JSON: 4 to 7 times less over a phone's link.
@@ -245,10 +251,17 @@ async fn gzip_json(request: Request, next: Next) -> Response {
     let json = headers
         .get(CONTENT_TYPE)
         .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
-    if !gzip || !json || headers.contains_key(CONTENT_ENCODING) {
+    if !json || headers.contains_key(CONTENT_ENCODING) {
         return response;
     }
     let (mut parts, body) = response.into_parts();
+    // Packed or not, the answer depends on the header: right for any cache added later.
+    parts
+        .headers
+        .insert(VARY, HeaderValue::from_static("accept-encoding"));
+    if !gzip {
+        return Response::from_parts(parts, body);
+    }
     // Every JSON answer is built in memory, so reading it again cannot fail.
     let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -264,9 +277,6 @@ async fn gzip_json(request: Request, next: Next) -> Response {
     parts
         .headers
         .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    parts
-        .headers
-        .insert(VARY, HeaderValue::from_static("accept-encoding"));
     parts.headers.remove(CONTENT_LENGTH);
     Response::from_parts(parts, packed.into())
 }
@@ -434,9 +444,18 @@ mod tests {
         )));
         let (other, ..) = testing::get(addr, "/app.css", &seen).await;
         assert!(other.starts_with("http/1.1 200"), "{other}");
+        // A list of tags, or `*`, also matches.
+        for list in [format!("W/\"0\", {etag}"), "*".to_string()] {
+            let (again, ..) =
+                testing::get(addr, "/app.js", &format!("if-none-match: {list}\r\n")).await;
+            assert!(again.starts_with("http/1.1 304"), "{list}: {again}");
+        }
+        let (_, any, _) = testing::get(addr, "/app.js", "accept-encoding: *\r\n").await;
+        assert!(any.contains("content-encoding: gzip"), "{any}");
         for refused in [
             "",
             "accept-encoding: gzip;q=0\r\n",
+            "accept-encoding: gzip;q=0, *\r\n",
             "accept-encoding: br\r\n",
         ] {
             let (_, head, body) = testing::get(addr, "/app.js", refused).await;
@@ -546,6 +565,7 @@ mod tests {
         let small = format!("{cookie}accept-encoding: gzip\r\n");
         let (_, head, body) = testing::get(addr, "/api/status", &small).await;
         assert!(!head.contains("content-encoding"), "{head}");
+        assert!(head.contains("vary: accept-encoding"), "{head}");
         serde_json::from_slice::<Value>(&body).unwrap();
         let (status, head, _) =
             testing::get(addr, "/api/status", "accept-encoding: gzip\r\n").await;
