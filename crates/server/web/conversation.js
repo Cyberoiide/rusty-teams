@@ -226,17 +226,13 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     );
     if (own.length > 0) sending.set(chatId, own);
     else sending.delete(chatId);
-    // A live update can bring a message before its send is answered: each own message that came
-    // after a send and that no answered send claims stands for one unanswered send, oldest first.
-    const claimed = new Set(own.map((entry) => entry.sentId));
-    let stoodFor = 0;
-    const shown = own.filter((entry) => {
-      if (entry.sentId) return true;
-      const came = messages.filter((message) => message.own && !claimed.has(message.id) && !entry.seen.has(message.id));
-      if (came.length <= stoodFor) return true;
-      stoodFor += 1;
-      return false;
-    });
+    // A live update can bring the message before its send is answered (one send goes at a time): an
+    // own message newer than the chat was at the send, and not an earlier send's, is that one.
+    const shown = own.filter(
+      (entry) =>
+        entry.sentId ||
+        !messages.some((message) => message.own && Date.parse(message.at) > entry.after && !entry.earlier.has(message.id)),
+    );
     rows.draw(messageItems([...messages, ...shown.map((entry) => entry.message)], ctx));
   }
 
@@ -501,15 +497,13 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
         images: [],
         sending: true,
       };
-      // Own messages already there are not this one, even with the same text, nor are the ones
-      // earlier sends were answered with.
+      // What the chat held then, by the server's clock: older pages loaded later are not this one,
+      // nor are the messages earlier sends were answered with.
       const there = id === chatId ? messages : kept.get(id)?.messages || [];
-      const earlier = sending.get(id) || [];
-      const seen = new Set([
-        ...there.filter((found) => found.own).map((found) => found.id),
-        ...earlier.map((entry) => entry.sentId).filter(Boolean),
-      ]);
-      sending.set(id, [...earlier, { sendId, sentId: null, seen, message }]);
+      const after = there.length > 0 ? Date.parse(there[there.length - 1].at) : -Infinity;
+      const queued = sending.get(id) || [];
+      const earlier = new Set(queued.map((entry) => entry.sentId).filter(Boolean));
+      sending.set(id, [...queued, { sendId, sentId: null, after, earlier, message }]);
       if (id === chatId) {
         draw();
         toBottom();
