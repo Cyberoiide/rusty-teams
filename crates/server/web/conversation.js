@@ -208,12 +208,15 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     if (kept.size > KEEP_CHATS) kept.delete(kept.keys().next().value);
   }
 
-  // The newest page of `id`: the one asked for ahead, if it is still on its way.
+  // The newest page of `id`: the one asked for ahead, if it is still on its way and does not fail.
   function newest(id) {
     const early = ahead.get(id);
     ahead.delete(id);
-    return early || api("GET", messagesPath(id, null));
+    const asked = () => api("GET", messagesPath(id, null));
+    return early ? early.catch(asked) : asked();
   }
+
+  const textOf = (message) => message.spans.map((span) => span.v ?? "").join("");
 
   // A row whose message did not change keeps its node.
   function draw() {
@@ -225,7 +228,15 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     );
     if (own.length > 0) sending.set(chatId, own);
     else sending.delete(chatId);
-    rows.draw(messageItems([...messages, ...own.map((entry) => entry.message)], ctx));
+    // A live update can bring the message before the send is answered: then it shows once.
+    const claimed = new Set(own.map((entry) => entry.sentId));
+    const arrived = messages.filter((message) => message.own && !claimed.has(message.id));
+    const shown = own.filter(
+      (entry) =>
+        entry.sentId ||
+        !arrived.some((message) => !entry.seen.has(message.id) && textOf(message) === textOf(entry.message)),
+    );
+    rows.draw(messageItems([...messages, ...shown.map((entry) => entry.message)], ctx));
   }
 
   async function markRead() {
@@ -489,7 +500,10 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
         images: [],
         sending: true,
       };
-      sending.set(id, [...(sending.get(id) || []), { sendId, sentId: null, message }]);
+      // Own messages already there are not this one, even with the same text.
+      const there = id === chatId ? messages : kept.get(id)?.messages || [];
+      const seen = new Set(there.filter((found) => found.own).map((found) => found.id));
+      sending.set(id, [...(sending.get(id) || []), { sendId, sentId: null, seen, message }]);
       if (id === chatId) {
         draw();
         toBottom();

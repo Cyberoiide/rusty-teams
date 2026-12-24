@@ -3,10 +3,13 @@
 
 const NEWEST = (id) => `GET /api/chats/${id}/messages?limit=50`;
 const SENT = "/api/chats/c1/messages";
+const text = (v) => [{ t: "text", v }];
 
 export default async function ({ mock, page, check, quiet, hold, start, openChat, closeChat, bubbles, lastText, count }) {
   mock.chats.c3 = { ...mock.chats.c2, id: "c3", title: "Cleo Third" };
   mock.chats.c4 = { ...mock.chats.c2, id: "c4", title: "Dov Fourth" };
+  mock.chats.c5 = { ...mock.chats.c2, id: "c5", title: "Eve Fifth" };
+  mock.chats.c6 = { ...mock.chats.c2, id: "c6", title: "Fay Sixth" };
   await start();
   const warmed = mock.take();
   check(
@@ -42,6 +45,34 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   undo();
   await quiet();
 
+  // A pointer passing over rows asks for nothing; one that rests on a row does.
+  mock.take();
+  const over = (id) =>
+    page.ev((id) => document.querySelector(`.chat-row[href="#/chat/${id}"]`).dispatchEvent(new PointerEvent("pointerover", { bubbles: true })), id);
+  await over("c5");
+  await over("c1");
+  await quiet();
+  const passed = mock.take();
+  check("a pointer passing over a row does not fetch it", count(passed, NEWEST("c5")) === 0, passed);
+  await over("c5");
+  await page.ev(() => new Promise((resolve) => setTimeout(resolve, 200)));
+  await quiet();
+  const rested = mock.take();
+  check("a pointer resting on a row fetches it once", count(rested, NEWEST("c5")) === 1, rested);
+
+  // A fetch ahead that fails does not make the open fail: the open asks again.
+  const failing = hold();
+  const stopFailing = mock.route("GET", /^\/api\/chats\/c6\/messages$/, () => failing.held);
+  await page.ev(() =>
+    document.querySelector('.chat-row[href="#/chat/c6"]').dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })),
+  );
+  await openChat("c6", 1);
+  stopFailing();
+  failing.release({ status: 502, body: { error: "no" } });
+  await quiet();
+  const problem = await page.ev(() => !!document.querySelector(".timeline-problem"));
+  check("a failed fetch ahead still opens the chat", !problem && (await bubbles()) > 0, problem);
+
   await openChat("c1");
   const type = (text) =>
     page.ev((value) => {
@@ -64,6 +95,20 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   const mine = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("on its way")).length);
   check("once sent it shows once, as the server has it", mine === 1 && (await sending()).length === 0, mine);
+
+  // A live update brings the message before the send is answered: it shows once all along.
+  const late = hold();
+  const stopLate = mock.route("POST", SENT, () => late.held);
+  await type("here before its answer");
+  await quiet(1);
+  mock.arrive("c1", 1, { own: true, sender_id: "me", sender_name: "Dana Demo", spans: text("here before its answer") });
+  await quiet(1);
+  const early = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("here before its answer")).length);
+  stopLate();
+  late.release({ status: 201, body: { id: mock.chats.c1.messages.at(-1).id } });
+  await quiet();
+  const after = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("here before its answer")).length);
+  check("a message a live update brings before the send's answer shows once", early === 1 && after === 1, [early, after]);
 
   const slow = hold();
   const stopSlow = mock.route("POST", SENT, () => slow.held);

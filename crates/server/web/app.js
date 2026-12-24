@@ -256,7 +256,7 @@ function createShell(status) {
       if (stopped) return;
       sidebar.render(data.sections, conversation.current());
       conversation.listed();
-      if (!warmed) {
+      if (!warmed && sidebar.chats().length > 0) {
         warmed = true;
         for (const { id } of sidebar.chats().slice(0, WARM_CHATS)) conversation.prefetch(id);
       }
@@ -475,18 +475,32 @@ function createShell(status) {
     next.open(parts);
   }
 
-  // A pointer on a row, or a finger on it: its messages are on their way before the click.
-  for (const type of ["pointerover", "pointerdown"]) {
-    sidebar.element.addEventListener(
-      type,
-      (event) => {
-        const href = event.target.closest?.(".chat-row")?.getAttribute("href") || "";
-        const [, id] = /^#\/chat\/([^/]+)$/.exec(href) || [];
-        if (id) conversation.prefetch(decodeURIComponent(id));
-      },
-      { passive: true },
-    );
-  }
+  // A finger on a row, or a pointer resting on it: its messages are on their way before the
+  // click. A pointer only passing over rows asks for nothing.
+  const HOVER_MS = 100;
+  let hovered = null;
+  const rowId = (event) => {
+    const href = event.target.closest?.(".chat-row")?.getAttribute("href") || "";
+    const [, id] = /^#\/chat\/([^/]+)$/.exec(href) || [];
+    return id ? decodeURIComponent(id) : null;
+  };
+  sidebar.element.addEventListener(
+    "pointerdown",
+    (event) => {
+      const id = rowId(event);
+      if (id) conversation.prefetch(id);
+    },
+    { passive: true },
+  );
+  sidebar.element.addEventListener(
+    "pointerover",
+    (event) => {
+      clearTimeout(hovered);
+      const id = rowId(event);
+      if (id) hovered = setTimeout(() => conversation.prefetch(id), HOVER_MS);
+    },
+    { passive: true },
+  );
 
   const showChat = (id, messageId) => {
     sidebar.select(id);
