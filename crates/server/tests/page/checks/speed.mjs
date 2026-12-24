@@ -10,6 +10,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   mock.chats.c4 = { ...mock.chats.c2, id: "c4", title: "Dov Fourth" };
   mock.chats.c5 = { ...mock.chats.c2, id: "c5", title: "Eve Fifth" };
   mock.chats.c6 = { ...mock.chats.c2, id: "c6", title: "Fay Sixth" };
+  mock.chats.c7 = { ...mock.chats.c2, id: "c7", title: "Gus Seventh" };
   await start();
   const warmed = mock.take();
   check(
@@ -31,8 +32,8 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   mock.take();
   await page.ev(() => {
     const row = document.querySelector('.chat-row[href="#/chat/c4"]');
-    row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
-    row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+    row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }));
   });
   await quiet();
   const hovered = mock.take();
@@ -60,11 +61,23 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const rested = mock.take();
   check("a pointer resting on a row fetches it once", count(rested, NEWEST("c5")) === 1, rested);
 
+  // A finger starting a scroll, or a pointer leaving the list before it rests, asks for nothing.
+  await page.ev(() => {
+    const row = document.querySelector('.chat-row[href="#/chat/c7"]');
+    row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+    row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+    document.querySelector(".sidebar").dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+  });
+  await page.ev(() => new Promise((resolve) => setTimeout(resolve, 200)));
+  await quiet();
+  const left = mock.take();
+  check("a finger on a row or a pointer that leaves fetches nothing", count(left, NEWEST("c7")) === 0, left);
+
   // A fetch ahead that fails does not make the open fail: the open asks again.
   const failing = hold();
   const stopFailing = mock.route("GET", /^\/api\/chats\/c6\/messages$/, () => failing.held);
   await page.ev(() =>
-    document.querySelector('.chat-row[href="#/chat/c6"]').dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })),
+    document.querySelector('.chat-row[href="#/chat/c6"]').dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" })),
   );
   await openChat("c6", 1);
   stopFailing();
@@ -96,19 +109,45 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const mine = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("on its way")).length);
   check("once sent it shows once, as the server has it", mine === 1 && (await sending()).length === 0, mine);
 
-  // A live update brings the message before the send is answered: it shows once all along.
+  // A live update brings the message before the send is answered: it shows once all along, also
+  // when the server's spans differ from the typed text (lines, mentions, bold).
   const late = hold();
   const stopLate = mock.route("POST", SENT, () => late.held);
-  await type("here before its answer");
+  await type("here before\nits answer");
   await quiet(1);
-  mock.arrive("c1", 1, { own: true, sender_id: "me", sender_name: "Dana Demo", spans: text("here before its answer") });
+  const lines = [{ t: "text", v: "here before" }, { t: "br" }, { t: "text", v: "its answer" }];
+  mock.arrive("c1", 1, { own: true, sender_id: "me", sender_name: "Dana Demo", spans: lines });
   await quiet(1);
-  const early = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("here before its answer")).length);
+  const early = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("its answer")).length);
   stopLate();
   late.release({ status: 201, body: { id: mock.chats.c1.messages.at(-1).id } });
   await quiet();
-  const after = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("here before its answer")).length);
+  const after = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("its answer")).length);
   check("a message a live update brings before the send's answer shows once", early === 1 && after === 1, [early, after]);
+
+  // A send starts while the one before is answered and not shown yet: that one coming in does not
+  // hide the new one, still on its way.
+  const nextId = `m${mock.chats.c1.messages.length}`;
+  const stopFirst = mock.route("POST", SENT, () => ({ status: 201, body: { id: nextId } }));
+  await type("first of two");
+  await quiet();
+  stopFirst();
+  const secondAnswer = hold();
+  const stopSecond = mock.route("POST", SENT, () => secondAnswer.held);
+  await type("second of two");
+  await quiet(1);
+  mock.arrive("c1", 1, { own: true, sender_id: "me", sender_name: "Dana Demo", spans: text("first of two") });
+  await quiet(1);
+  const pending = await sending();
+  stopSecond();
+  secondAnswer.release(undefined);
+  await quiet();
+  const second = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("second of two")).length);
+  check(
+    "the message before coming in leaves the next send showing, then each shows once",
+    pending.length === 1 && pending[0].includes("second of two") && second === 1 && (await sending()).length === 0,
+    [pending, second],
+  );
 
   const slow = hold();
   const stopSlow = mock.route("POST", SENT, () => slow.held);

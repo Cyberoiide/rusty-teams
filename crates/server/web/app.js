@@ -475,8 +475,8 @@ function createShell(status) {
     next.open(parts);
   }
 
-  // A finger on a row, or a pointer resting on it: its messages are on their way before the
-  // click. A pointer only passing over rows asks for nothing.
+  // A mouse pressed on a row, or a pointer resting on it: its messages are on their way before the
+  // click. A pointer only passing over rows, or a finger starting a scroll, asks for nothing.
   const HOVER_MS = 100;
   let hovered = null;
   const rowId = (event) => {
@@ -487,7 +487,7 @@ function createShell(status) {
   sidebar.element.addEventListener(
     "pointerdown",
     (event) => {
-      const id = rowId(event);
+      const id = event.pointerType === "mouse" && rowId(event);
       if (id) conversation.prefetch(id);
     },
     { passive: true },
@@ -501,6 +501,9 @@ function createShell(status) {
     },
     { passive: true },
   );
+  for (const type of ["pointerleave", "pointercancel"]) {
+    sidebar.element.addEventListener(type, () => clearTimeout(hovered), { passive: true });
+  }
 
   const showChat = (id, messageId) => {
     sidebar.select(id);
