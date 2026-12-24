@@ -459,11 +459,24 @@ mod tests {
         assert!(status.starts_with("http/1.1 200") && head.contains("cache-control: no-cache"));
         let html = String::from_utf8(body).unwrap();
         let base = format!("/v/{PAGE_VERSION}/");
-        for linked in ["app.js", "app.css", "theme.css", "theme-boot.js"] {
+        for linked in ["app.js", "page.css", "theme-boot.js"] {
             assert!(
                 html.contains(&format!("\"{base}{linked}\"")),
                 "{linked}: {html}"
             );
+        }
+        // The stylesheets come as one, in the order index.html names them.
+        assert_eq!(html.matches("rel=\"stylesheet\"").count(), 1, "{html}");
+        let source = include_str!("../../web/index.html");
+        let styles = std::str::from_utf8(asset("/page.css").unwrap().body).unwrap();
+        let named: Vec<_> = source.split("rel=\"stylesheet\" href=\"").skip(1).collect();
+        assert!(named.len() > 10 && named[0].starts_with("theme.css"));
+        let mut from = 0;
+        for name in named {
+            let url = format!("/{}", name.split('"').next().unwrap());
+            let text = std::str::from_utf8(asset(&url).unwrap().body).unwrap();
+            let at = styles[from..].find(text).map(|at| at + from);
+            from = at.unwrap_or_else(|| panic!("{url} is not in page.css after the one before"));
         }
         // The manifest and the icons keep their addresses: a home screen app knows them.
         assert!(
