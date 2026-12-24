@@ -196,7 +196,8 @@ function onShortcut(event) {
   found.run();
 }
 
-function createShell(status) {
+// `firstList`: the chat list asked for together with the status, for the first draw.
+function createShell(status, firstList = null) {
   let stopped = false;
   let socket = null;
   let heardAt = 0;
@@ -252,7 +253,9 @@ function createShell(status) {
     }
     listLoading = true;
     try {
-      const data = await api("GET", "/api/sidebar");
+      const early = firstList;
+      firstList = null;
+      const data = await (early || api("GET", "/api/sidebar"));
       if (stopped) return;
       sidebar.render(data.sections, conversation.current());
       conversation.listed();
@@ -544,10 +547,13 @@ function createShell(status) {
 }
 
 async function load() {
+  // Not one after the other: on a phone each is a round trip. Signed out, both fail alike.
+  const list = api("GET", "/api/sidebar");
+  list.catch(() => {});
   try {
     const status = await api("GET", "/api/status");
     if (shell) shell.stop();
-    shell = createShell(status);
+    shell = createShell(status, list);
   } catch (error) {
     if (error instanceof AuthError) signedOut();
     else show(el("div", "token-page", el("p", "load-problem", "Could not load Rusty Teams. ", reloadButton())));
