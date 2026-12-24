@@ -19,6 +19,9 @@ const HEADER_AVATAR_SIZE = 36;
 // Older messages load once the top is this close.
 const OLDER_THRESHOLD = 300;
 const BOTTOM_SLACK = 8;
+// Chats whose newest page the page keeps, to show at once when one opens again.
+const KEEP_CHATS = 20;
+const SENT_KEPT_MS = 60000;
 
 const encode = encodeURIComponent;
 
@@ -54,6 +57,14 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
   let keptUnread = false;
   // Where the messages are, for message.js and the features.
   let ctx = null;
+  // The newest page of chats shown or asked for ahead lately, by chat, oldest first: what opens
+  // at once until the server's answer replaces it.
+  const kept = new Map();
+  // Pages asked for before a click, by chat.
+  const ahead = new Map();
+  // Messages on their way to the server, by chat: `{ sendId, sentId, after, earlier, message }`,
+  // drawn after the others until the server's page has `sentId`.
+  const sending = new Map();
 
   function tryAgain(onClick) {
     const button = el("button", "notice-action", "Try again");
@@ -191,9 +202,38 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
     for (const line of lines) line.setChat(chatId === null ? null : chatRow(chatId));
   }
 
+  function keep(id, page) {
+    kept.delete(id);
+    kept.set(id, page);
+    if (kept.size > KEEP_CHATS) kept.delete(kept.keys().next().value);
+  }
+
+  // The newest page of `id`: the one asked for ahead, if it is still on its way and does not fail.
+  function newest(id) {
+    const early = ahead.get(id);
+    ahead.delete(id);
+    const asked = () => api("GET", messagesPath(id, null));
+    return early ? early.catch(asked) : asked();
+  }
+
   // A row whose message did not change keeps its node.
   function draw() {
-    rows.draw(messageItems(messages, ctx));
+    keep(chatId, { messages: messages.slice(-PAGE), more: more || messages.length > PAGE });
+    const known = new Set(messages.map((message) => message.id));
+    // One the server took and never shows is not kept for ever.
+    const own = (sending.get(chatId) || []).filter(
+      (entry) => !known.has(entry.sentId) && (!entry.sentId || Date.now() - Date.parse(entry.message.at) < SENT_KEPT_MS),
+    );
+    if (own.length > 0) sending.set(chatId, own);
+    else sending.delete(chatId);
+    // A live update can bring the message before its send is answered (one send goes at a time): an
+    // own message newer than the chat was at the send, and not an earlier send's, is that one.
+    const shown = own.filter(
+      (entry) =>
+        entry.sentId ||
+        !messages.some((message) => message.own && Date.parse(message.at) > entry.after && !entry.earlier.has(message.id)),
+    );
+    rows.draw(messageItems([...messages, ...shown.map((entry) => entry.message)], ctx));
   }
 
   async function markRead() {
@@ -396,13 +436,20 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       tellLines();
       runway.replaceChildren();
       if (id === null) return;
-      try {
-        const page = await api("GET", messagesPath(id, null));
-        if (current !== generation) return;
-        messages = page.messages;
-        more = page.more;
+      const shownBefore = kept.get(id);
+      if (shownBefore) {
+        messages = shownBefore.messages;
+        more = shownBefore.more;
         draw();
         toBottom();
+      }
+      try {
+        const page = await newest(id);
+        if (current !== generation) return;
+        const bottom = pinned || atBottom();
+        merge(page);
+        draw();
+        if (bottom) toBottom();
         if (messageId !== null) await reveal(messageId);
         await sync();
         // A first page that does not fill the view cannot scroll, so no scroll event asks for
@@ -424,6 +471,58 @@ export function createConversation({ chatRow, composer, onRead, onError }) {
       }
     },
     current: () => chatId,
+    // A pointer or a finger is on the row of `id`: its newest page is on its way before the click.
+    prefetch(id) {
+      if (id === chatId || kept.has(id) || ahead.has(id)) return;
+      const asked = api("GET", messagesPath(id, null));
+      ahead.set(id, asked);
+      asked
+        .then((page) => id !== chatId && keep(id, page))
+        .catch(() => {})
+        .finally(() => ahead.get(id) === asked && ahead.delete(id));
+    },
+    // Shows `text` at the end of `id` at once, as `me` sent it, until `sent` or `failed`.
+    sending(id, sendId, text, me) {
+      const message = {
+        id: `sending-${sendId}`,
+        sender_id: me?.id ?? null,
+        sender_name: me?.name ?? "",
+        at: new Date().toISOString(),
+        own: true,
+        edited: false,
+        deleted: false,
+        system: null,
+        spans: [{ t: "text", v: text }],
+        reactions: [],
+        images: [],
+        sending: true,
+      };
+      // What the chat held then, by the server's clock: older pages loaded later are not this one,
+      // nor are the messages earlier sends were answered with.
+      const there = id === chatId ? messages : kept.get(id)?.messages || [];
+      // Nothing loaded yet: the first page is not this one, so only the answer ends the bubble.
+      const after = there.length > 0 ? Date.parse(there[there.length - 1].at) : Infinity;
+      const queued = sending.get(id) || [];
+      const earlier = new Set(queued.map((entry) => entry.sentId).filter(Boolean));
+      sending.set(id, [...queued, { sendId, sentId: null, after, earlier, message }]);
+      if (id === chatId) {
+        draw();
+        toBottom();
+      }
+    },
+    // The server has it as `sentId`: it stays until a page of the chat has that message.
+    sent(id, sendId, sentId) {
+      const entry = (sending.get(id) || []).find((found) => found.sendId === sendId);
+      if (entry) entry.sentId = sentId;
+      // A live update may have brought it already.
+      if (id === chatId) draw();
+    },
+    failed(id, sendId) {
+      const left = (sending.get(id) || []).filter((entry) => entry.sendId !== sendId);
+      if (left.length > 0) sending.set(id, left);
+      else sending.delete(id);
+      if (id === chatId) draw();
+    },
     message: (id) => messages.find((message) => message.id === id),
     refresh,
     catchUp,

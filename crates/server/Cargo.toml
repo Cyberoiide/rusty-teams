@@ -18,6 +18,8 @@ chatsvc.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 directories.workspace = true
+# gzip for the page files and JSON answers: already in the tree for crates/calling.
+flate2 = "1"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 graph.workspace = true
 log = "0.4"
@@ -38,6 +40,9 @@ subtle = "2"
 teams-core.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+
+[build-dependencies]
+flate2 = "1"
 
 [dev-dependencies]
 chrono.workspace = true

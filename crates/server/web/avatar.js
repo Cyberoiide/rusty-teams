@@ -14,9 +14,15 @@ const ICON_RATIO = 0.5;
 const missing = new Set();
 // One question per photo, however many rows show it.
 const asking = new Set();
+// The browser keeps the 404 of a person Teams has no photo of: an address that was missing when
+// new photos came gets a new query, so it is asked again past that.
+const retried = new Map();
+let round = 0;
 
 // The server has new photos: ask again.
 export function forgetMissing() {
+  round += 1;
+  for (const src of missing) retried.set(src, round);
   missing.clear();
 }
 
@@ -48,6 +54,8 @@ function disc(size) {
 
 function photo(node, src) {
   if (missing.has(src)) return;
+  const again = retried.get(src);
+  const address = again ? `${src}${src.includes("?") ? "&" : "?"}v=${again}` : src;
   const image = el("img", "photo");
   image.alt = "";
   image.decoding = "async";
@@ -56,13 +64,14 @@ function photo(node, src) {
     image.remove();
     if (asking.has(src)) return;
     asking.add(src);
-    // A dropped connection on a phone is not a missing photo: only a 404 is remembered.
-    fetch(src, { method: "HEAD", credentials: "same-origin" })
+    // A dropped connection on a phone is not a missing photo: only a 404 is remembered. A GET,
+    // which the browser answers from the 404 it kept.
+    fetch(address, { credentials: "same-origin" })
       .then((response) => response.status === 404 && missing.add(src))
       .catch(() => {})
       .finally(() => asking.delete(src));
   });
-  image.src = src;
+  image.src = address;
   node.append(image);
 }
 
