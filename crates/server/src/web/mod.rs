@@ -56,7 +56,9 @@ include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 /// The page's own files are asked for again on each visit, so an update never mixes old and new.
 const CACHE_PAGE: &str = "no-cache";
-const CACHE_ART: &str = "public, max-age=86400";
+/// Past the day the kept copy is still drawn at once while the browser asks again: a font that
+/// waits for its 304 hides the text, an icon pops in.
+const CACHE_ART: &str = "public, max-age=86400, stale-while-revalidate=2592000";
 /// Under `/v/<PAGE_VERSION>/` a file never changes: a new build has another address.
 const CACHE_VERSIONED: &str = "private, max-age=31536000, immutable";
 /// Smaller JSON answers gain less than the work costs.
@@ -399,7 +401,7 @@ mod tests {
             "/fonts/GoogleSansFlex-Bold.ttf",
         ] {
             let answer = head(addr, path).await;
-            assert!(answer.contains("max-age=86400"), "{path}: {answer}");
+            assert!(answer.contains(CACHE_ART), "{path}: {answer}");
         }
     }
 
