@@ -250,12 +250,19 @@ export function createComposer({
   }
 
   function fit() {
+    button.classList.toggle("ready", canSend());
+    // Empty, it is one line, as app.css sizes it: measuring would lay the whole page out at each
+    // chat that opens, before its messages are there, and once more after.
+    if (input.value === "") {
+      input.style.height = "";
+      input.style.overflowY = "";
+      return;
+    }
     input.style.height = "auto";
     // The padding is 6 on a desktop and 10 in the phone layout (app.css).
     const max = LINE_HEIGHT * MAX_ROWS + 2 * parseFloat(getComputedStyle(input).paddingTop || "0");
     input.style.height = `${Math.min(input.scrollHeight, max)}px`;
     input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
-    button.classList.toggle("ready", canSend());
   }
 
   function drawMode(mode) {

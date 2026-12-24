@@ -282,10 +282,27 @@
     display: none;
   }
 
+  /* A finger's 44: the buttons of the header and of each row. */
+  .calls-button {
+    height: 44px;
+  }
+
   .calls-button:has(.calls-wide) {
-    width: 32px;
+    width: 44px;
     padding: 0;
     justify-content: center;
+  }
+
+  .calls-row-action {
+    width: 44px;
+    height: 44px;
+  }
+
+  .calls-filter {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 16px;
+    font-size: 13px;
   }
 
   .calls-history-head {

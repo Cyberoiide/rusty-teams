@@ -295,4 +295,15 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
     return box.left >= 0 && box.right <= innerWidth && grid.right <= innerWidth;
   });
   check("the picker fits a phone", phonePicker);
+  // A finger opens it to pick: no keyboard over the emoji.
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  await page.ev(() => void pickEmoji(document.body));
+  await quiet();
+  const typing = await page.ev(() => {
+    const focused = document.activeElement?.matches("input") ?? false;
+    document.querySelector("dialog[open]").close();
+    return focused;
+  });
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  check("on a touch screen the picker opens without the keyboard", !typing);
 }

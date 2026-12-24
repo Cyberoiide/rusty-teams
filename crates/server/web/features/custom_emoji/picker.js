@@ -6,6 +6,8 @@ import { popup } from "../../ui.js";
 import { ONLY_HERE, aliasesOf, art, artUrl, load, pack, unicode } from "./pack.js";
 
 const encode = encodeURIComponent;
+// A finger came to pick, not to type: the keyboard would cover half the emoji.
+const TOUCH = window.matchMedia("(pointer: coarse)");
 
 // Reacts to a message with `name` of the user's pack: the server uploads its art to the chat.
 export function reactWithCustom(chatId, messageId, name) {
@@ -87,7 +89,9 @@ export function pickEmoji(anchor) {
     });
     drawCustom();
     const close = popup(anchor, body, () => resolve(picked));
-    search.focus();
+    // The dialog gives its first field the focus by itself.
+    if (TOUCH.matches) search.blur();
+    else search.focus();
     load().then(drawCustom, () => {});
     unicode().then((table) => {
       unicodeButtons = table.map((entry) => ({

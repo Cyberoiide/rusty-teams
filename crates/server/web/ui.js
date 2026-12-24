@@ -10,6 +10,8 @@ const EDGE = 8;
 const ANCHOR_GAP = 4;
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_SLOP = 10;
+const LIFT_CLICK_MS = 400;
+const LIFT_EVENTS = ["pointerup", "pointercancel"];
 const TOAST_MS = 5000;
 const SEARCH_DEBOUNCE_MS = 250;
 const PICKER_AVATAR_SIZE = 32;
@@ -268,37 +270,36 @@ export function pickChats({ title, action, max = Infinity, search }) {
   });
 }
 
-// `open(point)` after a long press on a touch screen. The click that ends the press does nothing.
+// `open(point)` after a long press on a touch screen. The click that ends the press does nothing:
+// the menu opens under the finger, and lifting it there is no choice of what is under it.
 export function onLongPress(node, open) {
   let timer = null;
   let start = null;
-  let fired = false;
   const stop = () => clearTimeout(timer);
+  const swallow = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  // The click comes right after the finger lifts, if at all.
+  const lifted = () => {
+    for (const end of LIFT_EVENTS) window.removeEventListener(end, lifted, true);
+    setTimeout(() => window.removeEventListener("click", swallow, true), LIFT_CLICK_MS);
+  };
   node.classList.add("pressable");
   node.addEventListener("pointerdown", (event) => {
     stop();
-    fired = false;
     if (event.pointerType !== "touch") return;
     start = { x: event.clientX, y: event.clientY };
     timer = setTimeout(() => {
-      fired = true;
+      window.addEventListener("click", swallow, true);
+      for (const end of LIFT_EVENTS) window.addEventListener(end, lifted, true);
       open(start);
     }, LONG_PRESS_MS);
   });
   node.addEventListener("pointermove", (event) => {
     if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > LONG_PRESS_SLOP) stop();
   });
-  for (const end of ["pointerup", "pointercancel"]) node.addEventListener(end, stop);
-  node.addEventListener(
-    "click",
-    (event) => {
-      if (!fired) return;
-      fired = false;
-      event.preventDefault();
-      event.stopPropagation();
-    },
-    true,
-  );
+  for (const end of LIFT_EVENTS) node.addEventListener(end, stop);
   // Android's own menu for a long press.
   node.addEventListener("contextmenu", (event) => {
     if (event.pointerType === "touch") event.preventDefault();

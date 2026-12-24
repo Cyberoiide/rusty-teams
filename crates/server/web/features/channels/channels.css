@@ -458,6 +458,12 @@
     height: 44px;
   }
 
+  .channels-row-more {
+    width: 44px;
+    height: 44px;
+    margin-right: 0;
+  }
+
   .channels-row-link {
     padding-left: 48px;
   }
