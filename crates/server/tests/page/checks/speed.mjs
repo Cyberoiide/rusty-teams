@@ -125,6 +125,29 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const after = await page.ev(() => [...document.querySelectorAll(".bubble")].filter((node) => node.textContent.includes("its answer")).length);
   check("a message a live update brings before the send's answer shows once", early === 1 && after === 1, [early, after]);
 
+  // An older page loaded during a send has own messages too: the bubble stays.
+  const slowSend = hold();
+  const stopSlowSend = mock.route("POST", SENT, () => slowSend.held);
+  await type("while scrolling up");
+  await quiet(1);
+  mock.take();
+  await page.ev(() => {
+    const timeline = document.querySelector(".timeline");
+    timeline.scrollTop = 0;
+    timeline.dispatchEvent(new Event("scroll"));
+  });
+  await quiet(1);
+  const scrolledUp = mock.take().some(({ line }) => line.includes("/api/chats/c1/messages?limit=50&before="));
+  const stillSending = await sending();
+  stopSlowSend();
+  slowSend.release(undefined);
+  await quiet();
+  check(
+    "an older page loaded during a send leaves its bubble showing",
+    scrolledUp && stillSending.length === 1 && stillSending[0].includes("while scrolling up"),
+    [scrolledUp, stillSending],
+  );
+
   // A send starts while the one before is answered and not shown yet: that one coming in does not
   // hide the new one, still on its way.
   const nextId = `m${mock.chats.c1.messages.length}`;
