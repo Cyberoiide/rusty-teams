@@ -294,7 +294,12 @@ async fn files(method: Method, uri: Uri, headers: HeaderMap) -> Response {
         .and_then(|rest| rest.split_once('/'));
     let cache = if asset.kind.starts_with("image/") || asset.kind.starts_with("font/") {
         CACHE_ART
-    } else if versioned.is_some_and(|(version, _)| version == PAGE_VERSION) {
+    } else if versioned.is_some_and(|(version, file)| {
+        // Only what index.html links there: a page or worker kept for a year would never update.
+        version == PAGE_VERSION
+            && (file.ends_with(".js") || file.ends_with(".css"))
+            && file != "sw.js"
+    }) {
         CACHE_VERSIONED
     } else {
         // Also an older build's address, from a page open across an update: today's file.
@@ -515,6 +520,13 @@ mod tests {
         assert_eq!(body, asset("/message.js").unwrap().body);
         let (_, head, _) = testing::get(addr, "/v/0000000000000000/message.js", "").await;
         assert!(head.contains("cache-control: no-cache"), "{head}");
+        for kept_fresh in ["index.html", "sw.js", "manifest.webmanifest"] {
+            let (_, head, _) = testing::get(addr, &format!("{base}{kept_fresh}"), "").await;
+            assert!(
+                head.contains("cache-control: no-cache"),
+                "{kept_fresh}: {head}"
+            );
+        }
         let (status, ..) = testing::get(addr, &format!("{base}nothing.js"), "").await;
         assert!(status.starts_with("http/1.1 404"), "{status}");
         // Fonts stay where they are across builds.
