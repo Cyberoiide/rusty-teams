@@ -18,6 +18,9 @@ const FONTS: [&str; 4] = [
 
 const INDEX: &str = "/index.html";
 const ENTRY: &str = "/app.js";
+/// Every stylesheet index.html names, in its order, as one file.
+const STYLES: &str = "/page.css";
+const STYLESHEET: &str = "<link rel=\"stylesheet\" href=\"";
 
 fn main() {
     let art = Path::new(ART);
@@ -42,6 +45,16 @@ fn main() {
             Some((url, path, kind, bytes))
         })
         .collect();
+    let mut files = files;
+    let index = files.iter().find(|(url, ..)| url == INDEX).unwrap();
+    let styles = page_styles(&String::from_utf8(index.3.clone()).unwrap(), &files);
+    let path = out.join("page.css");
+    fs::write(&path, &styles).unwrap();
+    assert!(
+        !files.iter().any(|(url, ..)| url == STYLES),
+        "web{STYLES} is made by build.rs"
+    );
+    files.push((STYLES.to_owned(), path, "text/css; charset=utf-8", styles));
     // One version for every file of a build: what index.html names under it is never mixed with
     // another build's.
     let version = files
@@ -122,12 +135,56 @@ fn page_modules(files: &[(String, PathBuf, &str, Vec<u8>)]) -> Vec<String> {
     modules
 }
 
+/// The stylesheets index.html names, one after the other: the same rules in the same order, in
+/// one request instead of one each. Their addresses must not depend on the file they are in.
+fn page_styles(html: &str, files: &[(String, PathBuf, &str, Vec<u8>)]) -> Vec<u8> {
+    let mut styles = Vec::new();
+    for name in html
+        .split(STYLESHEET)
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+    {
+        let url = format!("/{name}");
+        let file = files.iter().find(|(found, ..)| *found == url);
+        let (.., bytes) = file.unwrap_or_else(|| panic!("index.html names {url}, not a page file"));
+        let text = std::str::from_utf8(bytes).unwrap();
+        for after in text.split("url(").skip(1) {
+            let address = after.trim_start_matches(['"', '\'']);
+            let fixed = address.starts_with('/') || address.starts_with("data:");
+            assert!(
+                fixed,
+                "{url}: url({after:.20}…) is relative, name it from the root"
+            );
+        }
+        assert!(
+            !text.contains("@import"),
+            "{url}: @import does not work inside {STYLES}"
+        );
+        styles.extend_from_slice(format!("/* {url} */\n").as_bytes());
+        styles.extend_from_slice(bytes);
+        styles.push(b'\n');
+    }
+    styles
+}
+
 /// index.html with its scripts and styles under `/v/<version>/`, and every module app.js loads
 /// asked for at once: without that each `import` waits for the file that names it.
 fn versioned_index(html: &str, version: &str, modules: &[String]) -> String {
     let base = format!("/v/{version}/");
+    // The first stylesheet's line names them all.
+    let mut first = true;
+    let html: String = html
+        .split_inclusive('\n')
+        .filter_map(|line| match line.starts_with(STYLESHEET) {
+            false => Some(line.to_owned()),
+            true if std::mem::take(&mut first) => {
+                Some(format!("{STYLESHEET}{}\">\n", &STYLES[1..]))
+            }
+            true => None,
+        })
+        .collect();
     let mut out = String::with_capacity(html.len() * 2);
-    let mut rest = html;
+    let mut rest = html.as_str();
     while let Some(start) = rest.find("=\"") {
         let (head, tail) = rest.split_at(start + 2);
         out.push_str(head);
