@@ -140,6 +140,11 @@ export default async function ({ mock, page, check, quiet, start, openChat, clos
   await quiet();
   is("twenty at once are one sound", await played(), [300]);
   is("and one banner, the newest", (await banners()).map(([, title]) => title), [`Title n${count}`]);
+  notify("message");
+  notify("call");
+  await quiet();
+  is("but a call rings over a sound that plays", await played(), [LENGTHS.message, LENGTHS.call]);
+  await banners();
 
   server.meme = false;
   await resync("notify-sounds");
@@ -185,6 +190,10 @@ export default async function ({ mock, page, check, quiet, start, openChat, clos
   notify("mention", "c1");
   await quiet();
   is("nor at one of its messages", [await played(), await banners()], [[], []]);
+  notify("call", "c1");
+  await quiet();
+  is("a call from the chat on the screen rings all the same", await played(), [LENGTHS.call]);
+  await banners();
   notify("mention", "c2");
   await quiet();
   is("another chat meanwhile: both", [await played(), (await banners()).length], [[200], 1]);

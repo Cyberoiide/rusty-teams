@@ -49,6 +49,10 @@ fn a_sound_is_known_by_its_bytes() {
     assert_eq!(check(&heavy), Ok("audio/wav"));
     heavy.push(0);
     assert_eq!(check(&heavy), Err(TOO_HEAVY));
+    // A header alone is refused: the smallest WAV with sound in it passes.
+    assert_eq!(check(&wav(10)), Ok("audio/wav"));
+    assert_eq!(check(&wav(10)[..MIN_SOUND_BYTES - 1]), Err(BAD_TYPE));
+    assert_eq!(check(b"ID3\x04\0\0\0\0\0\0"), Err(BAD_TYPE));
 }
 
 #[tokio::test]
@@ -82,7 +86,8 @@ async fn a_sound_is_uploaded_played_replaced_and_removed() {
     ] {
         assert!(head.contains(header), "{header}: {head}");
     }
-    let mp3 = b"ID3\x04\0\0\0\0\0\0more".to_vec();
+    let mut mp3 = b"ID3\x04\0\0\0\0\0\0more".to_vec();
+    mp3.resize(MIN_SOUND_BYTES, 0);
     put("call", &mp3).await;
     let (_, head, played) = get(addr, "/api/notify-sounds/call/audio", &cookie).await;
     assert_eq!(played, mp3);
@@ -193,7 +198,10 @@ fn an_import_takes_the_first_good_file_of_each_kind() {
     let folder = tempfile::tempdir().unwrap();
     let file = |name: &str, bytes: &[u8]| std::fs::write(folder.path().join(name), bytes).unwrap();
     file("message.wav", &wav(50));
-    file("mention.mp3", b"ID3\x04\0\0\0\0\0\0");
+    file(
+        "mention.mp3",
+        &[b"ID3\x04".as_slice(), &[0; MIN_SOUND_BYTES]].concat(),
+    );
     file("mention.wav", &wav(50));
     file("urgent.txt", b"not a sound");
     file("alert.ogg", b"not a sound");
