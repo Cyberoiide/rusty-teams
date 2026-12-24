@@ -250,6 +250,20 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   const phone = await items();
   check("a long press on a phone opens the menu", phone.includes("Copy text") && phone.includes("Reply"), phone);
+  // The menu opens under the finger: the click of lifting it there is no choice in the menu.
+  mock.take();
+  const reply = () => [...document.querySelectorAll(".menu .menu-item")].find((line) => line.textContent === "Reply");
+  await page.ev(`(() => {
+    window.dispatchEvent(new PointerEvent("pointerup", { pointerType: "touch" }));
+    (${reply})().click();
+  })()`);
+  await quiet();
+  const stays = await page.ev(() => document.querySelector("dialog[open] .menu") !== null);
+  check("lifting the finger after a long press picks nothing in the menu", stays && mock.take().length === 0);
+  await page.ev(() => new Promise((resolve) => setTimeout(resolve, 500)));
+  await page.ev(`(${reply})().click()`);
+  await quiet();
+  check("a tap on the menu after that picks", await page.ev(() => document.querySelector("dialog[open] .menu") === null));
   await page.ev(() => document.querySelector("dialog[open]")?.close());
   await page.size(1440, 900);
 }
