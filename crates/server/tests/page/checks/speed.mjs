@@ -67,6 +67,8 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await page.ev(() => {
     const row = document.querySelector('.chat-row[href="#/chat/c7"]');
     row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+    // A finger that starts a scroll: the browser takes the pointer back.
+    row.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerType: "touch" }));
     row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
     document.querySelector(".sidebar").dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
   });
