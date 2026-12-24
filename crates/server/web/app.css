@@ -1764,6 +1764,21 @@ dialog {
     font-size: 15px;
   }
 
+  .dialog-close {
+    width: 44px;
+    height: 44px;
+    margin-right: -12px;
+  }
+
+  .token-form input,
+  .token-form button {
+    height: 44px;
+  }
+
+  .token-form button {
+    font-size: 15px;
+  }
+
   .page-header {
     height: 56px;
     gap: 10px;
