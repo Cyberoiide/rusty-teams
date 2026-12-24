@@ -1823,23 +1823,43 @@ dialog {
     display: none;
   }
 
-  /* Several tabs: a line of their own. */
-  .conv-header.tabbed {
+  /* Several tabs, or header buttons: a line of their own under the title, which keeps the
+     first line (back 44, avatar 36, two gaps of 8). Five buttons beside it left the title a
+     letter or two. */
+  .conv-header.tabbed,
+  .conv-header:has(> .header-actions) {
     height: auto;
     flex-wrap: wrap;
     padding-top: 6px;
   }
 
-  .tabbed .title-column {
-    flex-basis: 0;
+  .tabbed .title-column,
+  .conv-header:has(> .header-actions) .title-column {
+    flex: 1 0 calc(100% - 96px);
   }
 
   .tabbed .tabs {
     order: 1;
-    flex: 1 0 100%;
+    flex: 0 1 auto;
+    min-width: 0;
     height: 40px;
     display: flex;
     overflow-x: auto;
+  }
+
+  .conv-header > .header-actions {
+    order: 1;
+    /* The rest of the tabs' line; at 360 the buttons give up a few px, not a tab. */
+    flex: 1 1 0;
+    min-width: min-content;
+    justify-content: flex-end;
+    gap: 0;
+  }
+
+  .conv-header > .header-actions > .header-action {
+    flex: 0 1 44px;
+    width: auto;
+    min-width: 36px;
   }
 
   .header-action {
