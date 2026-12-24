@@ -139,6 +139,20 @@ fn page_modules(files: &[(String, PathBuf, &str, Vec<u8>)]) -> Vec<String> {
 /// one request instead of one each. Their addresses must not depend on the file they are in.
 fn page_styles(html: &str, files: &[(String, PathBuf, &str, Vec<u8>)]) -> Vec<u8> {
     let mut styles = Vec::new();
+    // versioned_index drops whole lines: a link elsewhere would load twice, its attributes lost.
+    for line in html
+        .lines()
+        .filter(|line| line.contains("rel=\"stylesheet\""))
+    {
+        let whole = line.starts_with(STYLESHEET)
+            && line[STYLESHEET.len()..]
+                .split_once('"')
+                .is_some_and(|(_, end)| end == ">");
+        assert!(
+            whole,
+            "index.html: `{line}` must be a line of its own, `{STYLESHEET}<file>\">`"
+        );
+    }
     for name in html
         .split(STYLESHEET)
         .skip(1)
