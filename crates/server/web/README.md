@@ -8,7 +8,7 @@ A feature lives in its own files and adds itself through the hooks below. The ot
 | Page | `web/features/<name>/<name>.js`, `<name>.css`, and any file beside them |
 | Checks | tests in your Rust module, `tests/page/checks/<name>.mjs` |
 
-Every file under `web/` is served at its path, except `.md`; a type that `content_type` in `build.rs` does not know needs a line there. All of `crates/app/assets/symbols/` is at `/symbols/`, the emoji tables at `/data/emoticons.tsv` (Teams emoticons) and `/data/emoji-en.tsv` (Unicode emoji, shortcodes and keywords). No HTML strings (a test refuses `innerHTML` and the like), no inline scripts, nothing from another host: the CSP allows only `'self'`, plus `data:` and `blob:` pictures and `blob:` video.
+Every file under `web/` is served at its path, except `.md`; a type that `content_type` in `build.rs` does not know needs a line there. All of `crates/app/assets/symbols/` is at `/symbols/`, the emoji tables at `/data/emoticons.tsv` (Teams emoticons) and `/data/emoji-en.tsv` (Unicode emoji, shortcodes and keywords). The page itself gets them differently: `index.html` loads its scripts from `/v/<build hash>/<path>`, kept a year, so a new build is fetched whole and an old page keeps getting today's file uncached. Its stylesheets are joined at build time, in their order, into one `/page.css`: list a new one in `index.html` as a line of its own starting `<link rel="stylesheet" href="`, name every `url()` from the root (`url(/fonts/…)`), and use no `@import`; the build refuses both. No HTML strings (a test refuses `innerHTML` and the like), no inline scripts, nothing from another host: the CSP allows only `'self'`, plus `data:` and `blob:` pictures and `blob:` video.
 
 ## Server
 
