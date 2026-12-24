@@ -12,6 +12,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   mock.chats.c6 = { ...mock.chats.c2, id: "c6", title: "Fay Sixth" };
   mock.chats.c7 = { ...mock.chats.c2, id: "c7", title: "Gus Seventh" };
   mock.chats.c8 = { ...mock.chats.c2, id: "c8", title: "Hal Eighth", messages: [...mock.chats.c2.messages] };
+  mock.chats.c9 = { ...mock.chats.c2, id: "c9", title: "Ivy Ninth" };
   await start();
   const warmed = mock.take();
   check(
@@ -169,6 +170,27 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
     beforeFirst.length === 1 && beforeFirst[0].includes("before the first page"),
     beforeFirst,
   );
+  await openChat("c1");
+
+  // Scrolled up in one chat, a chat never fetched still opens at its newest message.
+  await openChat("c1");
+  await page.ev(() => {
+    const timeline = document.querySelector(".timeline");
+    timeline.scrollTop = 0;
+    timeline.dispatchEvent(new Event("scroll"));
+  });
+  await quiet();
+  const slowOpen = hold();
+  const stopSlowOpen = mock.route("GET", /^\/api\/chats\/c9\/messages$/, () => slowOpen.held);
+  await openChat("c9", 1);
+  stopSlowOpen();
+  slowOpen.release(undefined);
+  await quiet();
+  const atEnd = await page.ev(() => {
+    const timeline = document.querySelector(".timeline");
+    return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 40;
+  });
+  check("after scrolling up in one chat, a chat never fetched opens at its newest message", atEnd);
   await openChat("c1");
 
   // A send starts while the one before is answered and not shown yet: that one coming in does not
