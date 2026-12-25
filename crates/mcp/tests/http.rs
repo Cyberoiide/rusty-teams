@@ -1290,7 +1290,7 @@ async fn read_only_lists_no_tool_that_writes_and_still_refuses_one() {
         "schedule_wakeup",
         "write_message",
     ];
-    // Write off in both: only the read-only flag hides them.
+    // Write is off in both: only the read-only flag hides them, the policy does not.
     for read_only in [false, true] {
         let harness = if read_only {
             Harness::start_read_only().await
@@ -1307,26 +1307,54 @@ async fn read_only_lists_no_tool_that_writes_and_still_refuses_one() {
                 "{tool}, read only {read_only}"
             );
         }
-        assert_eq!(names.len(), if read_only { 12 } else { 19 }, "{names:?}");
+        if read_only {
+            for tool in &tools {
+                let hints = tool.annotations.as_ref();
+                assert_eq!(
+                    hints.and_then(|hints| hints.read_only_hint),
+                    Some(true),
+                    "{}",
+                    tool.name
+                );
+            }
+        }
         let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
         assert_eq!(
             instructions.contains("This server is read-only"),
             read_only,
             "{instructions}"
         );
+        assert_eq!(
+            instructions.contains("write_message"),
+            !read_only,
+            "{instructions}"
+        );
     }
 
+    // Still refused when called by name, before the tool's own refusal is even reached.
     let harness = Harness::start_read_only().await;
     let client = harness.client().await;
-    let (is_error, text) = call(
-        &client,
-        "write_message",
-        json!({"conversation_id": ALLOWED_CHAT, "text": "hi"}),
-    )
-    .await;
-    assert!(is_error);
-    assert!(text.contains("turned off"), "{text}");
+    for (tool, arguments) in [
+        (
+            "write_message",
+            json!({"conversation_id": ALLOWED_CHAT, "text": "hi"}),
+        ),
+        (
+            "delete_message",
+            json!({"conversation_id": ALLOWED_CHAT, "message_id": "1"}),
+        ),
+        (
+            "schedule_wakeup",
+            json!({"session_id": "s", "delay_seconds": 60, "prompt": "p", "reason": "r"}),
+        ),
+    ] {
+        let (is_error, text) = call(&client, tool, arguments).await;
+        assert!(is_error, "{tool}");
+        assert!(text.contains("this server is read-only"), "{tool}: {text}");
+    }
     assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    let (is_error, _) = call(&client, "list_chats", json!({})).await;
+    assert!(!is_error);
 }
 
 #[tokio::test]

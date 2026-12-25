@@ -119,20 +119,30 @@ static SKILLS: LazyLock<Vec<Skill>> = LazyLock::new(|| {
             CATCH_UP,
         ),
         Skill::new(
-            "teams-writing-with-review",
+            WRITING_SKILL,
             "Draft Teams messages and reactions through write_message (including its ask_free_writing option) and add_reaction while keeping the user in review.",
             WRITING_WITH_REVIEW,
         ),
     ]
 });
 
-fn skill_by_uri(uri: &str) -> Option<&'static Skill> {
-    SKILLS.iter().find(|skill| skill.uri() == uri)
+const WRITING_SKILL: &str = "teams-writing-with-review";
+
+/// The skills offered: a read-only server has no writing skill, its tools are not listed.
+fn offered(read_only: bool) -> impl Iterator<Item = &'static Skill> {
+    SKILLS
+        .iter()
+        .filter(move |skill| !(read_only && skill.name == WRITING_SKILL))
+}
+
+fn skill_by_uri(uri: &str, read_only: bool) -> Option<&'static Skill> {
+    offered(read_only).find(|skill| skill.uri() == uri)
 }
 
 /// The answer to `skills/list`, with cache hints for a peer on 2026-07-28 or later.
-pub fn list_result(include_cache_hints: bool) -> ListSkillsResult {
-    let result = ListSkillsResult::with_all_items(SKILLS.iter().map(Skill::manifest).collect());
+pub fn list_result(include_cache_hints: bool, read_only: bool) -> ListSkillsResult {
+    let result =
+        ListSkillsResult::with_all_items(offered(read_only).map(Skill::manifest).collect());
     if include_cache_hints {
         result
             .with_ttl_ms(TTL_MS)
@@ -143,9 +153,13 @@ pub fn list_result(include_cache_hints: bool) -> ListSkillsResult {
 }
 
 /// The answer to `skills/get`; an unknown skill is an invalid parameter.
-pub fn get_result(uri: &str, include_cache_hints: bool) -> Result<GetSkillResult, ErrorData> {
-    let skill =
-        skill_by_uri(uri).ok_or_else(|| ErrorData::invalid_params("unknown skill", None))?;
+pub fn get_result(
+    uri: &str,
+    include_cache_hints: bool,
+    read_only: bool,
+) -> Result<GetSkillResult, ErrorData> {
+    let skill = skill_by_uri(uri, read_only)
+        .ok_or_else(|| ErrorData::invalid_params("unknown skill", None))?;
     let result = GetSkillResult::new(skill.manifest());
     Ok(if include_cache_hints {
         result
@@ -166,9 +180,8 @@ pub fn unknown_request(method: &str) -> ErrorData {
     }
 }
 
-pub fn list_resources_result(include_cache_hints: bool) -> ListResourcesResult {
-    let resources: Vec<Resource> = SKILLS
-        .iter()
+pub fn list_resources_result(include_cache_hints: bool, read_only: bool) -> ListResourcesResult {
+    let resources: Vec<Resource> = offered(read_only)
         .map(|skill| {
             Resource::new(skill.uri(), skill.name)
                 .with_description(skill.description)
@@ -189,8 +202,9 @@ pub fn list_resources_result(include_cache_hints: bool) -> ListResourcesResult {
 pub fn read_resource(
     uri: &str,
     include_cache_hints: bool,
+    read_only: bool,
 ) -> Result<ReadResourceResponse, ErrorData> {
-    let skill = skill_by_uri(uri)
+    let skill = skill_by_uri(uri, read_only)
         .ok_or_else(|| ErrorData::invalid_params("unknown skill resource", None))?;
     let contents =
         ResourceContents::text(skill.content.clone(), uri).with_mime_type("text/markdown");
@@ -256,21 +270,21 @@ mod tests {
 
     #[test]
     fn list_and_get_follow_the_skill_extension_shape() {
-        let list = list_result(true);
+        let list = list_result(true, false);
         assert_eq!(list.ttl_ms, Some(TTL_MS));
         assert_eq!(list.cache_scope, Some(CacheScope::Public));
         assert_eq!(list.skills.len(), 2);
         let uri = list.skills[0].uri.as_str();
-        let got = get_result(uri, true).unwrap();
+        let got = get_result(uri, true, false).unwrap();
         assert_eq!(got.ttl_ms, Some(TTL_MS));
         assert_eq!(got.cache_scope, Some(CacheScope::Public));
         assert_eq!(got.skill.uri, uri);
-        let legacy = list_result(false);
+        let legacy = list_result(false, false);
         assert_eq!((legacy.ttl_ms, legacy.cache_scope), (None, None));
-        let legacy_got = get_result(uri, false).unwrap();
+        let legacy_got = get_result(uri, false, false).unwrap();
         assert_eq!((legacy_got.ttl_ms, legacy_got.cache_scope), (None, None));
         assert!(matches!(
-            get_result("skill://missing/SKILL.md", true),
+            get_result("skill://missing/SKILL.md", true, false),
             Err(ErrorData {
                 code: ErrorCode::INVALID_PARAMS,
                 ..
@@ -292,11 +306,11 @@ mod tests {
 
     #[test]
     fn resources_read_serves_the_skill_file() {
-        let list = list_resources_result(true);
+        let list = list_resources_result(true, false);
         assert_eq!(list.resources.len(), 2);
         assert_eq!(list.resources[0].name, "teams-catch-up");
         let uri = list.resources[0].uri.clone();
-        let response = read_resource(&uri, true).unwrap();
+        let response = read_resource(&uri, true, false).unwrap();
         let ReadResourceResponse::Complete(result) = response else {
             panic!("unexpected response");
         };
@@ -316,7 +330,7 @@ mod tests {
         assert_eq!(mime_type.as_deref(), Some("text/markdown"));
         assert!(text.starts_with("---\nname: teams-catch-up\n"));
         assert!(matches!(
-            read_resource("skill://missing/SKILL.md", true),
+            read_resource("skill://missing/SKILL.md", true, false),
             Err(ErrorData {
                 code: ErrorCode::INVALID_PARAMS,
                 ..
@@ -326,15 +340,33 @@ mod tests {
 
     #[test]
     fn resource_cache_hints_are_optional() {
-        let list = list_resources_result(false);
+        let list = list_resources_result(false, false);
         assert_eq!(list.ttl_ms, None);
         assert_eq!(list.cache_scope, None);
-        let response = read_resource("skill://teams-catch-up/SKILL.md", false).unwrap();
+        let response = read_resource("skill://teams-catch-up/SKILL.md", false, false).unwrap();
         let ReadResourceResponse::Complete(result) = response else {
             panic!("unexpected response");
         };
         assert_eq!(result.ttl_ms, None);
         assert_eq!(result.cache_scope, None);
+    }
+
+    #[test]
+    fn a_read_only_server_offers_no_writing_skill() {
+        let writing = format!("skill://{WRITING_SKILL}/SKILL.md");
+        let names = |read_only| {
+            list_result(true, read_only)
+                .skills
+                .into_iter()
+                .map(|skill| skill.frontmatter.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), ["teams-catch-up", WRITING_SKILL]);
+        assert_eq!(names(true), ["teams-catch-up"]);
+        assert_eq!(list_resources_result(true, true).resources.len(), 1);
+        assert!(get_result(&writing, true, true).is_err());
+        assert!(read_resource(&writing, true, true).is_err());
+        assert!(get_result(&writing, true, false).is_ok());
     }
 
     #[test]
