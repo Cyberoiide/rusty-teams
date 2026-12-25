@@ -99,7 +99,11 @@ pub struct TeamsTools {
     refreshed: Arc<Mutex<RefreshTimes>>,
     connection_id: String,
     writers: Arc<Mutex<Vec<String>>>,
+    /// Every tool, for calls: a write on a read-only server still reaches its own refusal.
     tool_router: ToolRouter<Self>,
+    /// What tools/list and get_tool show: on a read-only server, only the read-only tools.
+    listed: ToolRouter<Self>,
+    read_only: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -438,14 +442,25 @@ fn with_proven_session(
 
 #[tool_router]
 impl TeamsTools {
-    pub fn new(hub: Arc<AgentHub>, source: Arc<dyn TeamsSource>) -> Self {
+    pub fn new(hub: Arc<AgentHub>, source: Arc<dyn TeamsSource>, read_only: bool) -> Self {
+        let tool_router = Self::tool_router();
+        let mut listed = tool_router.clone();
+        if read_only {
+            for tool in tool_router.list_all() {
+                if tool.annotations.and_then(|hints| hints.read_only_hint) != Some(true) {
+                    listed.remove_route(&tool.name);
+                }
+            }
+        }
         TeamsTools {
             hub,
             source,
             refreshed: Arc::default(),
             connection_id: uuid::Uuid::new_v4().to_string(),
             writers: Arc::default(),
-            tool_router: Self::tool_router(),
+            tool_router,
+            listed,
+            read_only,
         }
     }
 
@@ -1710,7 +1725,9 @@ Use wait_for_event to follow new messages, reactions to the user's own messages 
 After a pending write, call wait_for_event until its result arrives. Unseen results from your writes also arrive with later tool calls, as your_outcomes in an extra text block. \
 In a session rusty-teams started, use schedule_wakeup to come back later instead of waiting.";
 
-#[tool_handler(router = self.tool_router)]
+const READ_ONLY_INSTRUCTIONS: &str = "This server is read-only: it lists no tool that writes, reacts, edits, deletes, creates meetings or schedules wake-ups, and refuses them.";
+
+#[tool_handler(router = self.listed)]
 impl ServerHandler for TeamsTools {
     fn get_info(&self) -> ServerConfig {
         let mut extensions = BTreeMap::new();
@@ -1728,7 +1745,11 @@ impl ServerHandler for TeamsTools {
                 "rusty-teams",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(if self.read_only {
+                format!("{INSTRUCTIONS} {READ_ONLY_INSTRUCTIONS}")
+            } else {
+                INSTRUCTIONS.to_owned()
+            })
     }
 
     async fn on_custom_request(
