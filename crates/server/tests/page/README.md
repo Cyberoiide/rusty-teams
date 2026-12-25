@@ -6,6 +6,7 @@ To add a check, write `checks/<feature>.mjs`: `export default async function ({ 
 `mock.route("GET", "/api/x", () => ({ body: {} }))` answers a call in that file. An `export function routes(mock) { … }` adds routes for every file, for a call the page always makes.
 `mock.chats.c3 = chat("c3", "My chat", (i) => text(`line ${i}`), { muted: true })` adds a chat of your own (`chat`, `text` and `message` come from `../mock.mjs`), and `page.size(390, 844, true)` makes the page a phone.
 Use invented data only, and `await quiet()` rather than a fixed sleep: it waits until the page has nothing more to ask.
+`run.mjs` sets `TZ` so that it is about noon local time, at any hour: a check that needs another zone sets it with `Emulation.setTimezoneOverride`.
 
 Demo screenshots, 390x844 (list and chat) and 1440x900: start `cargo run -p teams-server -- --demo --listen 127.0.0.1:40699`, then run
 `node crates/server/tests/page/shot.mjs http://127.0.0.1:40699 <folder>`.
