@@ -1329,6 +1329,14 @@ async fn read_only_lists_no_tool_that_writes_and_still_refuses_one() {
             !read_only,
             "{instructions}"
         );
+        let skills = client.list_skills(None).await.unwrap();
+        let skills: Vec<&str> = skills.skills.iter().map(|skill| skill.name()).collect();
+        let expected: &[&str] = if read_only {
+            &["teams-catch-up"]
+        } else {
+            &["teams-catch-up", "teams-writing-with-review"]
+        };
+        assert_eq!(skills, expected);
     }
 
     // Still refused when called by name, before the tool's own refusal is even reached.

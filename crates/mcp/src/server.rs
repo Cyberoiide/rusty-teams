@@ -43,7 +43,8 @@ pub struct ServerOptions {
     /// Merged behind the host check only; these routes do their own authentication.
     /// The paths `/mcp` and `/healthz` are reserved: a route on either panics at start.
     pub routes: Router,
-    /// tools/list shows no tool that changes anything. Those tools still refuse on their own.
+    /// Only the read-only tools: tools/list, calls, instructions and skills leave out every tool
+    /// that changes anything. Those tools also refuse on their own, by the policy.
     pub read_only: bool,
 }
 
