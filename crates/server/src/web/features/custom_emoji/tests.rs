@@ -157,6 +157,55 @@ async fn art_another_request_is_fetching_is_waited_for() {
     assert_eq!(*teams.asked.lock().unwrap(), [file, file]);
 }
 
+/// Teams answers every view with `status`.
+struct Answers(u16);
+
+impl Calls for Answers {
+    fn upload_emoji<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        unreachable!()
+    }
+    fn react_custom<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        unreachable!()
+    }
+    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let problem = session::Error::api(self.0, url, json!({}));
+        Box::pin(async move { Err(teams_core::Error::Graph(graph::Error::Session(problem))) })
+    }
+}
+
+/// An emoji whose AMS object is gone: 404, so the page draws its name, and the page does not ask
+/// again soon. A failing Teams stays a 502, to be asked again.
+#[tokio::test]
+async fn art_teams_no_longer_has_is_not_found() {
+    use axum::http::header::CACHE_CONTROL;
+    let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+    let url = "https://fr-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d4-9/views/imgo";
+    for status in [403, 404, 410] {
+        let answer = fetched_art(&state, &Answers(status), &views(url))
+            .await
+            .unwrap_err();
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{status}");
+        assert_eq!(answer.headers()[CACHE_CONTROL], "private, max-age=600");
+    }
+    for status in [401, 500, 503] {
+        let answer = fetched_art(&state, &Answers(status), &views(url))
+            .await
+            .unwrap_err();
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY, "{status}");
+    }
+}
+
 /// The sender's file is drawn only within the limits of a pack; Teams' rendition otherwise.
 #[tokio::test]
 async fn an_original_too_large_gives_way_to_the_rendition() {

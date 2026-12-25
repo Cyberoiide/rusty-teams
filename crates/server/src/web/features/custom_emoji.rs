@@ -22,7 +22,8 @@ use teams_core::{BoxFuture, ImageRef, Remote, Result};
 
 use super::for_engines;
 use crate::web::api::{
-    changed, error, failed, json, not_found, picture, query, refused, sent_answer, write_failed,
+    changed, error, failed, json, no_picture, not_found, picture, query, refused, sent_answer,
+    write_failed,
 };
 use crate::web::teams::{Failure, MAX_SEND_ID_BYTES, Sent, send_once};
 use crate::web::{Change, WebState};
@@ -614,6 +615,7 @@ async fn fetched_art(
     views: &[String],
 ) -> std::result::Result<(Vec<u8>, Art), Response> {
     let mut answer = error(StatusCode::BAD_GATEWAY, "image");
+    let mut gone = true;
     for view in views {
         let mut waits = 0;
         let fetched = loop {
@@ -630,17 +632,32 @@ async fn fetched_art(
                 if let Some(found) = cached_art(state, view) {
                     return Ok(found);
                 }
+                gone = false;
             }
             Err(problem) => {
                 log::debug!(
                     "web custom emoji art not fetched: {}",
                     crate::loggable(&problem)
                 );
+                gone &= is_gone(&problem);
                 answer = refused(Failure::from(&problem));
             }
         }
     }
-    Err(answer)
+    // No view of the object is left: the page draws the emoji's name instead.
+    Err(if gone { no_picture() } else { answer })
+}
+
+/// Teams refuses the object for good: it was deleted, or this account may not read it.
+fn is_gone(problem: &teams_core::Error) -> bool {
+    use teams_core::Error;
+    match problem {
+        Error::Graph(graph::Error::NotAMember) => true,
+        Error::Graph(graph::Error::Session(session::Error::Api { status, .. })) => {
+            matches!(status, 403 | 404 | 410)
+        }
+        _ => false,
+    }
 }
 
 /// The picture and name of a `tlcustom-` reaction key; `None` for any other key.
