@@ -4,6 +4,11 @@ import { join } from "node:path";
 import { launch, sleep } from "./browser.mjs";
 import { startMock } from "./mock.mjs";
 
+// The mock dates messages from 200 to 81 minutes back, and checks want them on today's date: start
+// Node and Chromium at about noon, local time, whatever the hour. Etc/GMT-2 is UTC+2.
+const toNoon = 12 - new Date().getUTCHours();
+process.env.TZ = `Etc/GMT${toNoon > 0 ? "-" : "+"}${Math.abs(toNoon)}`;
+
 // Longer than the 300 ms the page collects changes for.
 const QUIET_MS = 500;
 const folder = join(import.meta.dirname, "checks");
