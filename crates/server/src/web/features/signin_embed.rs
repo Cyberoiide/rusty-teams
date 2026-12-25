@@ -245,6 +245,7 @@ mod tests {
                 addr: "127.0.0.1:0".parse().unwrap(),
                 allowed_hosts: allowed.iter().map(|host| (*host).to_owned()).collect(),
                 routes: crate::signin::routes(runtime),
+                read_only: true,
             },
             "agent".to_owned(),
         )

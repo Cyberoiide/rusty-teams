@@ -257,6 +257,7 @@ async fn run_demo(arguments: Arguments) -> Result<(), String> {
             addr: arguments.listen,
             allowed_hosts: arguments.allowed_hosts,
             routes: web::routes(state),
+            read_only: true,
         },
         DEMO_TOKEN.to_owned(),
     )
@@ -375,6 +376,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
             addr: arguments.listen,
             allowed_hosts: arguments.allowed_hosts,
             routes: routes(runtime, web.clone()),
+            read_only: arguments.read_only,
         },
         token,
     )
@@ -681,6 +683,7 @@ mod tests {
                 addr: "127.0.0.1:0".parse().unwrap(),
                 allowed_hosts: Vec::new(),
                 routes: routes(runtime, web),
+                read_only: true,
             },
             "agent".to_owned(),
         )

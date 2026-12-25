@@ -43,6 +43,9 @@ pub struct ServerOptions {
     /// Merged behind the host check only; these routes do their own authentication.
     /// The paths `/mcp` and `/healthz` are reserved: a route on either panics at start.
     pub routes: Router,
+    /// Only the read-only tools: tools/list, calls, instructions and skills leave out every tool
+    /// that changes anything. Those tools also keep their own checks.
+    pub read_only: bool,
 }
 
 pub async fn start(
@@ -55,6 +58,7 @@ pub async fn start(
         addr: SocketAddr::from(([127, 0, 0, 1], port)),
         allowed_hosts: Vec::new(),
         routes: Router::new(),
+        read_only: false,
     };
     start_with(hub, source, options, token).await
 }
@@ -88,9 +92,10 @@ pub async fn start_with(
         .with_allowed_origins(auth.allowed_origins());
     config.cancellation_token = shutdown.child_token();
     config.max_request_body_bytes = MAX_BODY_BYTES;
+    let read_only = options.read_only;
     let service: StreamableHttpService<TeamsTools, LocalSessionManager> =
         StreamableHttpService::new(
-            move || Ok(TeamsTools::new(hub.clone(), source.clone())),
+            move || Ok(TeamsTools::new(hub.clone(), source.clone(), read_only)),
             Default::default(),
             config,
         );

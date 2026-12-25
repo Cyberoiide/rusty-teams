@@ -353,6 +353,15 @@ impl Harness {
     }
 
     async fn start_with(write: bool, calendar: bool, transcripts: bool) -> Harness {
+        Harness::serve(write, calendar, transcripts, false).await
+    }
+
+    /// As `teams-server --read-only` runs it.
+    async fn start_read_only() -> Harness {
+        Harness::serve(false, false, false, true).await
+    }
+
+    async fn serve(write: bool, calendar: bool, transcripts: bool, read_only: bool) -> Harness {
         let store = Arc::new(Store::open_in_memory().unwrap());
         seed(&store);
         let policy = AgentPolicy {
@@ -371,13 +380,18 @@ impl Harness {
         let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let hub = AgentHub::new(store.clone(), policy, ui);
         let teams: Arc<Mutex<FakeTeams>> = Arc::default();
-        let server = mcp::start(
+        let server = mcp::start_with(
             hub.clone(),
             Arc::new(FakeSource {
                 store: store.clone(),
                 teams: teams.clone(),
             }),
-            0,
+            mcp::ServerOptions {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                allowed_hosts: Vec::new(),
+                routes: axum::Router::new(),
+                read_only,
+            },
             TOKEN.to_owned(),
         )
         .await
@@ -844,6 +858,7 @@ async fn binds_given_address_and_still_needs_token() {
             addr: "127.0.0.1:0".parse().unwrap(),
             allowed_hosts: vec!["teams.example.test".to_owned()],
             routes: axum::Router::new().route("/extra", axum::routing::get(|| async { "extra" })),
+            read_only: false,
         },
         TOKEN.to_owned(),
     )
@@ -1262,6 +1277,92 @@ async fn write_is_refused_when_turned_off_or_out_of_scope() {
         assert!(text.contains("turned off"), "{tool}: {text}");
     }
     assert!(harness.hub.pending_reactions(ALLOWED_CHAT).is_empty());
+}
+
+#[tokio::test]
+async fn read_only_lists_no_tool_that_writes_and_still_refuses_one() {
+    let writes = [
+        "add_reaction",
+        "create_meeting",
+        "delete_message",
+        "edit_message",
+        "remove_reaction",
+        "schedule_wakeup",
+        "write_message",
+    ];
+    // Write is off in both: only the read-only flag hides them, the policy does not.
+    for read_only in [false, true] {
+        let harness = if read_only {
+            Harness::start_read_only().await
+        } else {
+            Harness::start(false).await
+        };
+        let client = harness.client().await;
+        let tools = client.list_all_tools().await.unwrap();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        for tool in writes {
+            assert_eq!(
+                names.contains(&tool),
+                !read_only,
+                "{tool}, read only {read_only}"
+            );
+        }
+        if read_only {
+            for tool in &tools {
+                let hints = tool.annotations.as_ref();
+                assert_eq!(
+                    hints.and_then(|hints| hints.read_only_hint),
+                    Some(true),
+                    "{}",
+                    tool.name
+                );
+            }
+        }
+        let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
+        assert_eq!(
+            instructions.contains("This server is read-only"),
+            read_only,
+            "{instructions}"
+        );
+        assert_eq!(
+            instructions.contains("write_message"),
+            !read_only,
+            "{instructions}"
+        );
+        let skills = client.list_skills(None).await.unwrap();
+        let skills: Vec<&str> = skills.skills.iter().map(|skill| skill.name()).collect();
+        let expected: &[&str] = if read_only {
+            &["teams-catch-up"]
+        } else {
+            &["teams-catch-up", "teams-writing-with-review"]
+        };
+        assert_eq!(skills, expected);
+    }
+
+    // Still refused when called by name, before the tool's own refusal is even reached.
+    let harness = Harness::start_read_only().await;
+    let client = harness.client().await;
+    for (tool, arguments) in [
+        (
+            "write_message",
+            json!({"conversation_id": ALLOWED_CHAT, "text": "hi"}),
+        ),
+        (
+            "delete_message",
+            json!({"conversation_id": ALLOWED_CHAT, "message_id": "1"}),
+        ),
+        (
+            "schedule_wakeup",
+            json!({"session_id": "s", "delay_seconds": 60, "prompt": "p", "reason": "r"}),
+        ),
+    ] {
+        let (is_error, text) = call(&client, tool, arguments).await;
+        assert!(is_error, "{tool}");
+        assert!(text.contains("this server is read-only"), "{tool}: {text}");
+    }
+    assert!(harness.hub.pending_proposal(ALLOWED_CHAT).is_none());
+    let (is_error, _) = call(&client, "list_chats", json!({})).await;
+    assert!(!is_error);
 }
 
 #[tokio::test]
