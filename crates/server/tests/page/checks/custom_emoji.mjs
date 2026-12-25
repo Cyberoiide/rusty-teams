@@ -21,6 +21,11 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   mock.route("GET", "/api/custom-emoji", () => ({ body: { emoji: pack } }));
   mock.route("GET", /^\/api\/custom-emoji\/([^/]+)\/art$/, picture);
   mock.route("GET", "/api/custom-emoji/remote", picture);
+  // The server's answer for art whose AMS object is gone. The page draws any failed picture as its
+  // text; the Rust test `art_teams_no_longer_has_is_not_found` checks the answer itself.
+  mock.route("GET", "/api/custom-emoji/remote", ({ url }) =>
+    url.searchParams.get("u").includes("0-test-gone") ? { status: 404, body: { error: "not found" } } : undefined,
+  );
   mock.route("POST", "/api/custom-emoji", () => ({ status: 201, body: { name: "x" } }));
   mock.route("DELETE", "/api/custom-emoji", ({ body }) => {
     pack.splice(pack.findIndex((row) => row.name === body.name), 1);
@@ -37,6 +42,8 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   messages[117].spans = [{ t: "text", v: "nice " }, emoji("party", "0-test-1"), { t: "text", v: " work" }];
   Object.assign(messages[118], { spans: [emoji("check", "0-test-2")], jumbo: true });
   messages[119].reactions = [wave];
+  const gone = { emoji: `tlcustom-${AMS}/0-test-gone/views/imgo`, label: "custom emoji", custom: true, art: remote("0-test-gone"), count: 1, mine: false, supported: false };
+  messages[115].reactions = [gone];
 
   const calls = (line) => mock.take().filter((call) => call.line === line);
   const click = (selector) => page.ev((to) => document.querySelector(to).click(), selector);
@@ -50,13 +57,20 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
     return [inline?.alt, inline?.title, Boolean(jumbo), pill?.alt, inline?.complete && inline.naturalWidth > 0];
   });
   check("an emoji in a message, a jumbo one and a custom reaction are drawn", drawn.join() === ":party:,:party:,true,:wave:,true", drawn);
+  await quiet();
+  const fallback = await page.ev(() => {
+    const row = [...document.querySelectorAll(".msg-row")].find((node) => node.querySelector(".body")?.textContent.startsWith("pack 115"));
+    const pill = row?.querySelector(".reaction");
+    return [pill?.querySelector(".custom-emoji-text")?.textContent, Boolean(pill?.querySelector("img"))];
+  });
+  check("a custom reaction whose picture is gone shows its text", fallback.join() === "custom emoji,false", fallback);
 
   mock.take();
-  await click(".reaction:has(.custom-emoji-reaction)");
+  await click(".reaction:has(img.custom-emoji-reaction)");
   await quiet();
   const put = calls("PUT /api/chats/c4/messages/m119/custom-reactions");
   check("pressing a custom reaction joins it", put.length === 1 && put[0].body.key === KEY && /^[0-9a-f]{32}$/.test(put[0].body.id), put);
-  await click(".reaction:has(.custom-emoji-reaction)");
+  await click(".reaction:has(img.custom-emoji-reaction)");
   await quiet();
   const removed = calls("DELETE /api/chats/c4/messages/m119/custom-reactions");
   check("pressing my own takes it back", removed.length === 1 && JSON.stringify(removed[0].body) === JSON.stringify({ key: KEY }), removed);

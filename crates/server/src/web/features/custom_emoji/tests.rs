@@ -157,6 +157,71 @@ async fn art_another_request_is_fetching_is_waited_for() {
     assert_eq!(*teams.asked.lock().unwrap(), [file, file]);
 }
 
+/// Teams answers the file (`content/imgpsh`) with the first status, every other view with the
+/// second; 200 is a fetch that stored the bytes.
+struct Answers(u16, u16);
+
+impl Calls for Answers {
+    fn upload_emoji<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        unreachable!()
+    }
+    fn react_custom<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        unreachable!()
+    }
+    fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let status = if url.ends_with("/content/imgpsh") {
+            self.0
+        } else {
+            self.1
+        };
+        let problem = match status {
+            200 => return Box::pin(async { Ok(true) }),
+            0 => graph::Error::NotAMember,
+            status => graph::Error::Session(session::Error::api(status, url, json!({}))),
+        };
+        Box::pin(async move { Err(teams_core::Error::Graph(problem)) })
+    }
+}
+
+/// An emoji whose AMS object is gone: 404, so the page draws its name, and the page does not ask
+/// again soon. Any view that may still come stays a 502, to be asked again.
+#[tokio::test]
+async fn art_teams_no_longer_has_is_not_found() {
+    use axum::http::header::CACHE_CONTROL;
+    let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
+    let url = "https://fr-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d4-9/views/imgo";
+    // What a 200 for the file leaves in the cache: no art.
+    cache(&state, &views(url)[0], b"BM nope".to_vec());
+    // The file, then the rendition; 0 is a refusal to a non-member.
+    for (statuses, answer) in [
+        ((404, 404), StatusCode::NOT_FOUND),
+        ((403, 410), StatusCode::NOT_FOUND),
+        ((0, 404), StatusCode::NOT_FOUND),
+        ((404, 500), StatusCode::BAD_GATEWAY),
+        ((503, 404), StatusCode::BAD_GATEWAY),
+        ((200, 404), StatusCode::BAD_GATEWAY),
+        ((401, 401), StatusCode::BAD_GATEWAY),
+    ] {
+        let teams = Answers(statuses.0, statuses.1);
+        let got = fetched_art(&state, &teams, &views(url)).await.unwrap_err();
+        assert_eq!(got.status(), answer, "{statuses:?}");
+        let cache = got.headers().get(CACHE_CONTROL);
+        let wanted = (answer == StatusCode::NOT_FOUND).then_some("private, max-age=60");
+        assert_eq!(cache.map(|value| value.to_str().unwrap()), wanted);
+    }
+}
+
 /// The sender's file is drawn only within the limits of a pack; Teams' rendition otherwise.
 #[tokio::test]
 async fn an_original_too_large_gives_way_to_the_rendition() {
