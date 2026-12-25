@@ -258,12 +258,17 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await press(2);
   check("Ctrl+Enter sends", sends() === 1);
   undo();
-  await ev(() => new Promise((done) => setTimeout(done, 2100)));
   mock.take();
-  await ev(() => document.querySelector(".composer-input").blur());
-  await paste("again");
-  await quiet();
-  check("it reads again after a pause", reads(mock.take()) === 1);
+  // Focus again until the pause is over. On a slow machine a key above can come after the first
+  // pause and read stale once more, which doubles the next pause: wait up to 10 s, not 2.1.
+  let reread = 0;
+  for (const end = Date.now() + 10000; reread === 0 && Date.now() < end; ) {
+    await ev(() => document.querySelector(".composer-input").blur());
+    await paste("again");
+    await quiet();
+    reread = reads(mock.take());
+  }
+  check("it reads again after a pause", reread === 1, reread);
   await press();
   check("and a fresh answer lets Enter send", sends() === 1);
 
