@@ -100,7 +100,7 @@ pub struct TeamsTools {
     connection_id: String,
     writers: Arc<Mutex<Vec<String>>>,
     /// Every tool, for calls. On a read-only server call_with_outcomes refuses a hidden tool
-    /// before it runs, and the tool's own policy check stays behind that.
+    /// before it runs, and the tool's own checks stay behind that.
     tool_router: ToolRouter<Self>,
     /// What tools/list and get_tool show: on a read-only server, only the read-only tools.
     listed: ToolRouter<Self>,
@@ -1627,7 +1627,7 @@ impl TeamsTools {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.clone();
-        // On a read-only server only listed tools run; this answers before the tool's own policy check.
+        // On a read-only server only listed tools run; this answers before the tool's own checks.
         if self.read_only && !self.listed.has_route(&tool) && self.tool_router.has_route(&tool) {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "{tool} is not available: this server is read-only"
