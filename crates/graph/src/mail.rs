@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use session::{GRAPH, Request, Scope};
 
-use crate::client::{BATCH_SIZE, Graph};
+use crate::client::Graph;
 use crate::error::{Error, Result};
 use crate::models::Photo;
 use crate::people::decode_binary;
@@ -31,6 +31,12 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 const SUMMARY_FIELDS: &str = "id,subject,from,receivedDateTime,bodyPreview,isRead,hasAttachments";
 const MESSAGE_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,bodyPreview,isRead,hasAttachments,body";
 const FOLDER_FIELDS: &str = "id,displayName,unreadItemCount,totalItemCount,childFolderCount";
+/// How many lookups a folder read sends to the mailbox at once. Outlook allows four concurrent
+/// requests per app and mailbox and answers 429 with a Retry-After of seconds past that
+/// (learn.microsoft.com/graph/throttling-limits#outlook-service-limits). The mail view reads one
+/// list page and maybe one message beside the folders; other readers of the mailbox can still
+/// take the rest.
+const MAILBOX_AT_ONCE: usize = 2;
 const ATTACHMENT_FIELDS: &str = "id,name,size,contentType,isInline";
 const FILE_ATTACHMENT: &str = "#microsoft.graph.fileAttachment";
 
@@ -102,17 +108,20 @@ impl Graph {
             })
             .collect();
         // A mailbox without an archive answers 404 for it: that folder is just not well known.
-        let known: Vec<Option<String>> = self
-            .session()
-            .batch(&requests, &scope)
-            .await?
-            .into_iter()
-            .map(|answer| {
-                (answer.is_success())
-                    .then(|| answer.body.get("id")?.as_str().map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
+        let mut known: Vec<Option<String>> = Vec::with_capacity(requests.len());
+        for round in rounds(&requests) {
+            known.extend(
+                self.session()
+                    .batch(round, &scope)
+                    .await?
+                    .into_iter()
+                    .map(|answer| {
+                        (answer.is_success())
+                            .then(|| answer.body.get("id")?.as_str().map(str::to_owned))
+                            .flatten()
+                    }),
+            );
+        }
         let folders = parse_folders(&body, &known);
         let parents: Vec<&str> = folders
             .iter()
@@ -120,7 +129,7 @@ impl Graph {
             .map(|folder| folder.id.as_str())
             .collect();
         let mut children = Vec::new();
-        for chunk in parents.chunks(BATCH_SIZE) {
+        for chunk in rounds(&parents) {
             let requests: Vec<Request> = chunk
                 .iter()
                 .map(|id| {
@@ -239,6 +248,11 @@ struct RawFolder {
     total_item_count: u32,
     #[serde(default)]
     child_folder_count: u32,
+}
+
+/// The lookups of a folder read, in rounds sent one after the other.
+fn rounds<T>(lookups: &[T]) -> std::slice::Chunks<'_, T> {
+    lookups.chunks(MAILBOX_AT_ONCE)
 }
 
 /// `known[i]` is the id of `WELL_KNOWN_FOLDERS[i]`, when the mailbox has it.
@@ -396,6 +410,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Every batch of a folder read goes out in rounds that leave the mail view its two reads
+    /// under Outlook's four.
+    #[test]
+    fn a_folder_read_stays_under_outlooks_concurrency_limit() {
+        const OUTLOOK_CONCURRENT: usize = 4;
+        const MAIL_VIEW_READS_BESIDE: usize = 2;
+        let parents = ["p"; 7];
+        let sizes = rounds(&WELL_KNOWN_FOLDERS).map(<[_]>::len);
+        for size in sizes.chain(rounds(&parents).map(<[_]>::len)) {
+            assert!(
+                size + MAIL_VIEW_READS_BESIDE <= OUTLOOK_CONCURRENT,
+                "{size} lookups at once"
+            );
+        }
+        let source = include_str!("mail.rs");
+        let read = source
+            .split("pub async fn mail_folders")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .unwrap();
+        assert_eq!(read.matches(".batch(").count(), 2, "both lookups batch");
+        assert_eq!(
+            read.matches("in rounds(").count(),
+            2,
+            "each batch is a round"
+        );
+    }
 
     /// Mail.Read only: this file may hold no request that writes, and never sends mail.
     #[test]
