@@ -21,7 +21,8 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   mock.route("GET", "/api/custom-emoji", () => ({ body: { emoji: pack } }));
   mock.route("GET", /^\/api\/custom-emoji\/([^/]+)\/art$/, picture);
   mock.route("GET", "/api/custom-emoji/remote", picture);
-  // The server's answer for art whose AMS object is gone.
+  // The server's answer for art whose AMS object is gone. The page draws any failed picture as its
+  // text; the Rust test `art_teams_no_longer_has_is_not_found` checks the answer itself.
   mock.route("GET", "/api/custom-emoji/remote", ({ url }) =>
     url.searchParams.get("u").includes("0-test-gone") ? { status: 404, body: { error: "not found" } } : undefined,
   );
@@ -65,11 +66,11 @@ export default async function ({ mock, page, check, quiet, start, openChat, coun
   check("a custom reaction whose picture is gone shows its text", fallback.join() === "custom emoji,false", fallback);
 
   mock.take();
-  await click(".reaction:has(.custom-emoji-reaction)");
+  await click(".reaction:has(img.custom-emoji-reaction)");
   await quiet();
   const put = calls("PUT /api/chats/c4/messages/m119/custom-reactions");
   check("pressing a custom reaction joins it", put.length === 1 && put[0].body.key === KEY && /^[0-9a-f]{32}$/.test(put[0].body.id), put);
-  await click(".reaction:has(.custom-emoji-reaction)");
+  await click(".reaction:has(img.custom-emoji-reaction)");
   await quiet();
   const removed = calls("DELETE /api/chats/c4/messages/m119/custom-reactions");
   check("pressing my own takes it back", removed.length === 1 && JSON.stringify(removed[0].body) === JSON.stringify({ key: KEY }), removed);

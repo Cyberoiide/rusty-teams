@@ -644,11 +644,16 @@ async fn fetched_art(
             }
         }
     }
-    // No view of the object is left: the page draws the emoji's name instead.
-    Err(if gone { no_picture() } else { answer })
+    // No view of the object is left: the page draws the emoji's name instead. Kept briefly, as a
+    // view published late (`chatsvc::links::fetch_image_view`) also answers 404 at first.
+    Err(if gone {
+        no_picture("private, max-age=60")
+    } else {
+        answer
+    })
 }
 
-/// Teams refuses the object for good: it was deleted, or this account may not read it.
+/// Teams refuses the object: it was deleted, or this account may not read it.
 fn is_gone(problem: &teams_core::Error) -> bool {
     use teams_core::Error;
     match problem {

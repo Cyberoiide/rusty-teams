@@ -157,8 +157,9 @@ async fn art_another_request_is_fetching_is_waited_for() {
     assert_eq!(*teams.asked.lock().unwrap(), [file, file]);
 }
 
-/// Teams answers every view with `status`.
-struct Answers(u16);
+/// Teams answers the file (`content/imgpsh`) with the first status, every other view with the
+/// second; 200 is a fetch that stored the bytes.
+struct Answers(u16, u16);
 
 impl Calls for Answers {
     fn upload_emoji<'a>(
@@ -179,30 +180,45 @@ impl Calls for Answers {
         unreachable!()
     }
     fn fetch_emoji<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<bool>> {
-        let problem = session::Error::api(self.0, url, json!({}));
-        Box::pin(async move { Err(teams_core::Error::Graph(graph::Error::Session(problem))) })
+        let status = if url.ends_with("/content/imgpsh") {
+            self.0
+        } else {
+            self.1
+        };
+        let problem = match status {
+            200 => return Box::pin(async { Ok(true) }),
+            0 => graph::Error::NotAMember,
+            status => graph::Error::Session(session::Error::api(status, url, json!({}))),
+        };
+        Box::pin(async move { Err(teams_core::Error::Graph(problem)) })
     }
 }
 
 /// An emoji whose AMS object is gone: 404, so the page draws its name, and the page does not ask
-/// again soon. A failing Teams stays a 502, to be asked again.
+/// again soon. Any view that may still come stays a 502, to be asked again.
 #[tokio::test]
 async fn art_teams_no_longer_has_is_not_found() {
     use axum::http::header::CACHE_CONTROL;
     let state = state_on(Arc::new(store::Store::open_in_memory().unwrap()));
     let url = "https://fr-prod.asyncgw.teams.microsoft.com/v1/objects/0-x-d4-9/views/imgo";
-    for status in [403, 404, 410] {
-        let answer = fetched_art(&state, &Answers(status), &views(url))
-            .await
-            .unwrap_err();
-        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{status}");
-        assert_eq!(answer.headers()[CACHE_CONTROL], "private, max-age=600");
-    }
-    for status in [401, 500, 503] {
-        let answer = fetched_art(&state, &Answers(status), &views(url))
-            .await
-            .unwrap_err();
-        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY, "{status}");
+    // What a 200 for the file leaves in the cache: no art.
+    cache(&state, &views(url)[0], b"BM nope".to_vec());
+    // The file, then the rendition; 0 is a refusal to a non-member.
+    for (statuses, answer) in [
+        ((404, 404), StatusCode::NOT_FOUND),
+        ((403, 410), StatusCode::NOT_FOUND),
+        ((0, 404), StatusCode::NOT_FOUND),
+        ((404, 500), StatusCode::BAD_GATEWAY),
+        ((503, 404), StatusCode::BAD_GATEWAY),
+        ((200, 404), StatusCode::BAD_GATEWAY),
+        ((401, 401), StatusCode::BAD_GATEWAY),
+    ] {
+        let teams = Answers(statuses.0, statuses.1);
+        let got = fetched_art(&state, &teams, &views(url)).await.unwrap_err();
+        assert_eq!(got.status(), answer, "{statuses:?}");
+        let cache = got.headers().get(CACHE_CONTROL);
+        let wanted = (answer == StatusCode::NOT_FOUND).then_some("private, max-age=60");
+        assert_eq!(cache.map(|value| value.to_str().unwrap()), wanted);
     }
 }
 

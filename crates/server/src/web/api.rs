@@ -290,13 +290,12 @@ pub(crate) fn picture(bytes: Vec<u8>, content_type: &str) -> Response {
         .into_response()
 }
 
-/// 404 for a picture Teams has not got, which a page opened again soon does not ask for again.
-pub(crate) fn no_picture() -> Response {
+/// 404 for a picture Teams has not got, which a page opened again within `cache` does not ask for.
+pub(crate) fn no_picture(cache: &'static str) -> Response {
     let mut answer = not_found();
-    answer.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=600"),
-    );
+    answer
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
     answer
 }
 
@@ -310,7 +309,7 @@ pub async fn avatar(State(state): State<Arc<WebState>>, Path(user_id): Path<Stri
         })) => picture(bytes, &content_type),
         // Teams has no photo of them: a page opened again soon does not ask again. Shorter than
         // the hour after which the server tries a missing picture again.
-        Ok(Some(_)) => no_picture(),
+        Ok(Some(_)) => no_picture("private, max-age=600"),
         // Not fetched yet: it may come any moment.
         Ok(None) => not_found(),
         Err(problem) => failed(problem),
