@@ -1323,6 +1323,43 @@ dialog {
   background: none;
 }
 
+/* Words over a control (ui.js hint), here who reacted. A click goes through it. */
+.hint {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: max-content;
+  max-width: min(260px, calc(100vw - 16px));
+  overflow: hidden;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  color: var(--foreground);
+  background: var(--popup);
+  box-shadow: 0 0 2px #0000003d, 0 8px 16px #00000047;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.reaction-who {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.reaction-who-emoji {
+  font-size: 24px;
+  line-height: 32px;
+}
+
+.reaction-who-code {
+  color: var(--text-soft);
+}
+
 .menu {
   min-width: 188px;
   padding: 4px;

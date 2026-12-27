@@ -801,6 +801,8 @@ pub struct ReactionSummary {
     pub emoji: String,
     pub count: usize,
     pub mine: bool,
+    /// The reactions behind `count`, in their stored order.
+    pub reactors: Vec<ReactionInfo>,
 }
 
 pub fn reaction_summaries(
@@ -817,6 +819,7 @@ pub fn reaction_summaries(
                     emoji,
                     count: 0,
                     mine: false,
+                    reactors: Vec::new(),
                 });
                 summaries.len() - 1
             }
@@ -824,6 +827,7 @@ pub fn reaction_summaries(
         let summary = &mut summaries[position];
         summary.count += 1;
         summary.mine |= my_user_id.is_some() && reaction.user_id.as_deref() == my_user_id;
+        summary.reactors.push(reaction);
     }
     summaries
 }
@@ -1540,19 +1544,22 @@ mod tests {
         ]"#
         .to_owned();
         let summaries = reaction_summaries(&stored, Some("me"));
+        let seen: Vec<(&str, usize, bool, Vec<&str>)> = summaries
+            .iter()
+            .map(|summary| {
+                let users = summary
+                    .reactors
+                    .iter()
+                    .filter_map(|reactor| reactor.user_id.as_deref())
+                    .collect();
+                (summary.emoji.as_str(), summary.count, summary.mine, users)
+            })
+            .collect();
         assert_eq!(
-            summaries,
-            vec![
-                ReactionSummary {
-                    emoji: "\u{1F44D}".to_owned(),
-                    count: 3,
-                    mine: true
-                },
-                ReactionSummary {
-                    emoji: "\u{2764}".to_owned(),
-                    count: 2,
-                    mine: false
-                },
+            seen,
+            [
+                ("\u{1F44D}", 3, true, vec!["a", "me", "b"]),
+                ("\u{2764}", 2, false, vec!["a", "c"]),
             ]
         );
         assert!(

@@ -13,6 +13,7 @@ use mcp::{SourceError, TeamsSource};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use store::{MemberRecord, MessageRecord, Store};
+use teams_core::{ReactionInfo, ReactionSummary};
 
 use super::teams::{self, Failure, Read, Sent};
 use super::{Change, WebState, features, spans};
@@ -25,6 +26,8 @@ const MAX_EDGE: u32 = 2048;
 /// Reads of older history for one request, when what Teams answers has nothing to show.
 pub(crate) const MAX_OLDER_READS: usize = 3;
 const UNKNOWN_USER: &str = "Unknown user";
+/// A reaction by someone nobody can name, as in the activity feed.
+const UNKNOWN_REACTOR: &str = "Unknown";
 /// Pictures are other people's bytes: never run as a page, never sniffed into one.
 const PICTURE_CSP: &str = "default-src 'none'";
 /// A GIF past these is scaled to a still frame instead: past the limits of
@@ -197,10 +200,13 @@ pub(crate) fn message_json(
             })
         })
         .collect();
-    let reactions: Vec<Value> = extras
-        .reactions
+    // Not `extras.reactions`: those have no people.
+    let summaries = teams_core::reaction_summaries(record, me);
+    let names = reactor_names(&state.store, &summaries, me);
+    let reactions: Vec<Value> = summaries
         .iter()
-        .map(|reaction| {
+        .zip(names)
+        .map(|(reaction, names)| {
             json!({
                 "emoji": reaction.emoji,
                 // The name of an organisation's own emoji, whose `emoji` is a raw key.
@@ -209,6 +215,7 @@ pub(crate) fn message_json(
                 "mine": reaction.mine,
                 // Whether `set_reaction` takes it.
                 "supported": source.reaction_supported(&reaction.emoji),
+                "names": names,
             })
         })
         .collect();
@@ -234,6 +241,46 @@ pub(crate) fn message_json(
         features::decorate(state, record, fields);
     }
     message
+}
+
+/// Who is behind each of `summaries`: "You" first, then the others as stored. A name Teams did
+/// not send is the store's name for that user, as for a sender without one.
+fn reactor_names(
+    store: &Store,
+    summaries: &[ReactionSummary],
+    me: Option<&str>,
+) -> Vec<Vec<String>> {
+    fn stored(reactor: &ReactionInfo) -> Option<&str> {
+        reactor.user_name.as_deref().filter(|name| !name.is_empty())
+    }
+    let unnamed: Vec<String> = summaries
+        .iter()
+        .flat_map(|summary| &summary.reactors)
+        .filter(|reactor| stored(reactor).is_none())
+        .filter_map(|reactor| reactor.user_id.clone())
+        .collect();
+    let found = store.display_names(&unnamed).unwrap_or_default();
+    let is_me = |reactor: &ReactionInfo| me.is_some() && reactor.user_id.as_deref() == me;
+    let name = |reactor: &ReactionInfo| {
+        if is_me(reactor) {
+            return "You".to_owned();
+        }
+        stored(reactor)
+            .or_else(|| {
+                let user_id = reactor.user_id.as_ref()?;
+                found.get(user_id).map(String::as_str)
+            })
+            .unwrap_or(UNKNOWN_REACTOR)
+            .to_owned()
+    };
+    summaries
+        .iter()
+        .map(|summary| {
+            let mut reactors: Vec<&ReactionInfo> = summary.reactors.iter().collect();
+            reactors.sort_by_key(|reactor| !is_me(reactor));
+            reactors.into_iter().map(name).collect()
+        })
+        .collect()
 }
 
 /// A call or roster notice in Teams wording; `None` for a message someone wrote.
@@ -520,7 +567,7 @@ mod tests {
         assert_eq!(first["system"], Value::Null);
         assert_eq!(
             first["reactions"],
-            json!([{"emoji": "\u{1F44D}", "label": null, "count": 2, "mine": false, "supported": true}])
+            json!([{"emoji": "\u{1F44D}", "label": null, "count": 2, "mine": false, "supported": true, "names": ["Jonas Ortega", "Lea Schneider"]}])
         );
         assert_eq!(
             first["spans"][1],
@@ -661,7 +708,42 @@ mod tests {
         let page = get_json(addr, path, &cookie).await;
         assert_eq!(
             page["messages"][0]["reactions"],
-            json!([{"emoji": key, "label": "party-cat", "count": 1, "mine": false, "supported": false}])
+            json!([{"emoji": key, "label": "party-cat", "count": 1, "mine": false, "supported": false, "names": ["Lea Schneider"]}])
+        );
+    }
+
+    /// The page shows who reacted: me first, a name Teams did not send looked up by user id.
+    #[tokio::test]
+    async fn a_reaction_names_the_people_behind_it() {
+        let store = demo_store();
+        let reactions = json!([
+            {"reaction_type": "like", "user_id": "demo-lea", "user_name": "Lea Schneider"},
+            {"reaction_type": "like", "user_id": "demo-me", "user_name": "Dana Demo"},
+            {"reaction_type": "like", "user_id": "demo-jonas"},
+            {"reaction_type": "like", "user_id": "demo-nobody", "user_name": ""},
+            {"reaction_type": "like"}
+        ]);
+        store
+            .upsert_messages(&[MessageRecord {
+                conversation_id: "19:demo-lunch@thread.v2".to_owned(),
+                message_id: "reacted-1".to_owned(),
+                created_at: Utc::now(),
+                body_html: "<p>hi</p>".to_owned(),
+                attachments_json: "[]".to_owned(),
+                reactions_json: reactions.to_string(),
+                mentions_json: "[]".to_owned(),
+                links_json: "[]".to_owned(),
+                ..MessageRecord::default()
+            }])
+            .unwrap();
+        let (addr, cookie) = start(store).await;
+        let path = "/api/chats/19%3Ademo-lunch%40thread.v2/messages?limit=1";
+        let page = get_json(addr, path, &cookie).await;
+        let reaction = &page["messages"][0]["reactions"][0];
+        assert_eq!(reaction["count"], 5);
+        assert_eq!(
+            reaction["names"],
+            json!(["You", "Lea Schneider", "Jonas Ortega", "Unknown", "Unknown"])
         );
     }
 
