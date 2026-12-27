@@ -80,12 +80,15 @@ export function hint(anchor, content) {
     const left = Math.min(at.left + (at.width - width) / 2, document.documentElement.clientWidth - width - EDGE);
     const above = at.top - ANCHOR_GAP - height;
     node.style.left = `${Math.max(left, EDGE)}px`;
-    node.style.top = `${above >= EDGE ? above : at.bottom + ANCHOR_GAP}px`;
+    const top = above >= EDGE ? above : at.bottom + ANCHOR_GAP;
+    // A short window may have no room either way: it then lies over the anchor, which keeps the click.
+    node.style.top = `${Math.max(EDGE, Math.min(top, window.innerHeight - height - EDGE))}px`;
     window.addEventListener("scroll", hide, true);
   };
   anchor.addEventListener("pointerenter", (event) => event.pointerType !== "touch" && show());
   anchor.addEventListener("pointerleave", hide);
-  anchor.addEventListener("focus", () => anchor.matches(":focus-visible") && show());
+  // A frame later: focus scrolls the anchor into view, and that scroll would close it at once.
+  anchor.addEventListener("focus", () => requestAnimationFrame(() => anchor.matches(":focus-visible") && show()));
   anchor.addEventListener("blur", hide);
   anchor.addEventListener("keydown", (event) => event.key === "Escape" && hide());
 }

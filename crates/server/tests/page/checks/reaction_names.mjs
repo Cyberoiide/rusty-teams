@@ -84,11 +84,33 @@ export default async function ({ mock, page, check, quiet, start, openChat }) {
   await page.ev(`document.querySelector(".composer-input").focus()`);
   await key("Shift", 16);
   await page.ev(`${pill(0)}.focus()`);
+  await quiet();
   let hint = await shown();
   check("keyboard focus shows the names", hint?.lines.join("|") === "👍|Ann Other|Bo Third", hint);
   await key("Escape", 27);
   check("Escape hides them", (await shown()) === null);
   await page.ev(`${pill(0)}.blur()`);
+
+  // Tab can reach a pill that is out of sight: the scroll that brings it in must not close the popup.
+  await page.ev(async () => {
+    document.querySelector(".timeline").scrollTop = 0;
+    for (let frame = 0; frame < 2; frame++) await new Promise(requestAnimationFrame);
+  });
+  await page.ev(`${pill(0)}.focus()`);
+  await quiet();
+  hint = await shown();
+  check("focus on a pill out of sight shows the names", hint?.inside === true, hint);
+  await page.ev(`${pill(0)}.blur()`);
+
+  // A window too short for the long popup above or below the pill.
+  await page.size(844, 340);
+  await quiet();
+  await hover(1);
+  hint = await shown();
+  check("short window: the popup is inside it", hint?.inside === true, hint);
+  await away();
+  await page.size(1440, 900);
+  await quiet();
 
   mock.take();
   const at = await centre(0);

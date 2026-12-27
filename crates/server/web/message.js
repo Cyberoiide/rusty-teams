@@ -123,7 +123,9 @@ function reactions(message, ctx) {
       pill.setAttribute("aria-label", `${reaction.label || reaction.emoji} ${reaction.count}: ${names.join(", ")}`);
       // The popup names a custom emoji: the browser's own tooltip would lie over it.
       pill.querySelector("img")?.removeAttribute("title");
-      hint(pill, () => whoReacted(draw(), custom && reaction.label, names));
+      // An emoji without a name is labelled "custom emoji": no code to show.
+      const code = custom && !reaction.label?.includes(" ") && reaction.label;
+      hint(pill, () => whoReacted(draw(), code, names));
     }
     line.append(pill);
   }
