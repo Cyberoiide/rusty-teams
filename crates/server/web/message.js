@@ -7,7 +7,7 @@ import { el, icon } from "./dom.js";
 import { app, guard, messageActions, messageParts, reactionRenderers, shown } from "./registry.js";
 import { renderSpans } from "./spans.js";
 import { clock, dayLabel, sameDay } from "./time.js";
-import { menu, onLongPress } from "./ui.js";
+import { hint, menu, onLongPress } from "./ui.js";
 
 const AVATAR_SIZE = 28;
 const CORNER = 14;
@@ -20,6 +20,7 @@ const IMAGE_MAX_HEIGHT = 300;
 const IMAGE_MIN_SIDE = 48;
 const IMAGE_FALLBACK = [240, 160];
 const SENDING = "Sending…";
+const NAMES_SHOWN = 10;
 
 const encode = encodeURIComponent;
 
@@ -88,22 +89,44 @@ async function react(message, reaction, ctx) {
   }
 }
 
+// Over a pill: the emoji, a custom one's code, and who reacted with it.
+function whoReacted(emoji, code, names) {
+  const more = names.length - NAMES_SHOWN;
+  return el(
+    "span",
+    "reaction-who",
+    el("span", "reaction-who-emoji", emoji),
+    code ? el("span", "reaction-who-code", `:${code}:`) : null,
+    ...names.slice(0, NAMES_SHOWN).map((name) => el("span", null, name)),
+    more > 0 ? el("span", null, `+${more} more`) : null,
+  );
+}
+
 function reactions(message, ctx) {
   const line = el("div", "reactions");
   for (const reaction of message.reactions || []) {
     const custom = reactionRenderers.find((entry) => guard(() => entry.matches(reaction), false));
     const toggle = custom?.toggle ? (...args) => guard(() => custom.toggle(...args)) : react;
-    const drawn = custom && guard(() => custom.draw(reaction, message, ctx));
+    const draw = () => (custom && guard(() => custom.draw(reaction, message, ctx))) || reaction.label || reaction.emoji;
     const pill = el(
       "button",
       reaction.mine ? "reaction mine" : "reaction",
-      el("span", "reaction-emoji", drawn || reaction.label || reaction.emoji),
+      el("span", "reaction-emoji", draw()),
       el("span", "reaction-count", String(reaction.count)),
     );
     pill.type = "button";
     pill.disabled = !reaction.supported && !custom?.toggle;
     pill.setAttribute("aria-pressed", String(reaction.mine));
     pill.addEventListener("click", () => toggle(message, reaction, ctx));
+    const names = reaction.names || [];
+    if (names.length > 0) {
+      pill.setAttribute("aria-label", `${reaction.label || reaction.emoji} ${reaction.count}: ${names.join(", ")}`);
+      // The popup names a custom emoji: the browser's own tooltip would lie over it.
+      pill.querySelector("img")?.removeAttribute("title");
+      // An emoji without a name is labelled "custom emoji": no code to show.
+      const code = custom && !reaction.label?.includes(" ") && reaction.label;
+      hint(pill, () => whoReacted(draw(), code, names));
+    }
     line.append(pill);
   }
   return line;

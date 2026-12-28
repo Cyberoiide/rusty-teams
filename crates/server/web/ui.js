@@ -57,6 +57,42 @@ export function popup(anchor, content, onClose) {
   return () => node.close();
 }
 
+// Shows `content()` over `anchor` while the mouse is on it or the keyboard is at it; touch has
+// none. It takes no click. In the top layer, so that nothing clips it, and inside `anchor`, so
+// that it goes when the anchor is drawn again.
+export function hint(anchor, content) {
+  let node = null;
+  const hide = () => {
+    node?.remove();
+    node = null;
+    window.removeEventListener("scroll", hide, true);
+  };
+  const show = () => {
+    if (node) return;
+    node = el("span", "hint", content());
+    node.popover = "manual";
+    // The anchor's label says the same.
+    node.setAttribute("aria-hidden", "true");
+    anchor.append(node);
+    node.showPopover();
+    const at = anchor.getBoundingClientRect();
+    const { width, height } = node.getBoundingClientRect();
+    const left = Math.min(at.left + (at.width - width) / 2, document.documentElement.clientWidth - width - EDGE);
+    const above = at.top - ANCHOR_GAP - height;
+    node.style.left = `${Math.max(left, EDGE)}px`;
+    const top = above >= EDGE ? above : at.bottom + ANCHOR_GAP;
+    // A short window may have no room either way: it then lies over the anchor, which keeps the click.
+    node.style.top = `${Math.max(EDGE, Math.min(top, window.innerHeight - height - EDGE))}px`;
+    window.addEventListener("scroll", hide, true);
+  };
+  anchor.addEventListener("pointerenter", (event) => event.pointerType !== "touch" && show());
+  anchor.addEventListener("pointerleave", hide);
+  // A frame later: focus scrolls the anchor into view, and that scroll would close it at once.
+  anchor.addEventListener("focus", () => requestAnimationFrame(() => anchor.matches(":focus-visible") && show()));
+  anchor.addEventListener("blur", hide);
+  anchor.addEventListener("keydown", (event) => event.key === "Escape" && hide());
+}
+
 // `items`: `{ label, icon, run, danger, checked, disabled }`, `{ node }` for a line of its own (a
 // node, or a function of `close` that gives one), or `null` for a line between two groups.
 export function menu(anchor, items) {
