@@ -420,9 +420,10 @@ impl<T: CardTransport> Calendar<T> {
         }
         // Graph refuses to email an organizer who asked for no responses, but takes the answer
         // without one. A typed comment would be lost that way, so then the refusal stands.
+        // shortcut: the caller is not told that no email went out; return it if a UI must say so.
         if answer.status == BAD_REQUEST
             && send_response
-            && comment.is_empty()
+            && comment.trim().is_empty()
             && self
                 .fetch_event(&event_id)
                 .await
@@ -1136,6 +1137,28 @@ mod tests {
         assert!(sent[1].1.contains("responseRequested"));
         assert_eq!(sent[2].1, sent[0].1);
         assert_eq!(sent[2].2, Some(json!({"sendResponse": false})));
+    }
+
+    #[tokio::test]
+    async fn the_answer_without_an_email_goes_to_the_looked_up_event() {
+        let calendar = Calendar::with_transport(
+            Scripted::new(vec![
+                (404, json!({"error": {"message": "not found"}})),
+                (200, json!({"value": [{"id": "graph-id"}]})),
+                refused(),
+                (200, json!({"responseRequested": false})),
+                (202, Value::Null),
+            ]),
+            "emea",
+        );
+        // A space left in the box is no comment.
+        calendar
+            .respond("mt-id", Some("uid-1"), Reply::Accept, true, " ")
+            .await
+            .unwrap();
+        let sent = calendar.transport.sent.lock().unwrap();
+        assert!(sent[3].1.contains("/graph-id?"));
+        assert!(sent[4].1.ends_with("/graph-id/accept"));
     }
 
     #[tokio::test]
