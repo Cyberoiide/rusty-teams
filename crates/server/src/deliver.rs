@@ -227,8 +227,8 @@ async fn send<R: Remote>(
     }
 }
 
-/// Whether Teams cannot have the write, and what to tell the agent: like `loggable`, never what a
-/// service answered.
+/// Whether Teams cannot have the write, and what to tell the agent: like `loggable`, never a
+/// service's message, at most its error code.
 fn failure(error: &Error) -> (bool, String) {
     let never_left = never_left(error);
     let reason = loggable(error);
