@@ -138,7 +138,7 @@ pub fn never_left(error: &teams_core::Error) -> bool {
 }
 
 /// Error text fit for a log line. A service answer, a parser error or a page exception can quote
-/// message content, so those become fixed text; an HTTP error keeps only its status. The matches
+/// message content, so those become fixed text; an HTTP error keeps only its status and Graph's error code. The matches
 /// are exhaustive so a new variant has to be classified here.
 pub fn loggable(error: &teams_core::Error) -> String {
     use teams_core::Error;
