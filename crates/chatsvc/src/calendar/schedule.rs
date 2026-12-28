@@ -518,14 +518,12 @@ impl<T: CardTransport> Calendar<T> {
         send_response: bool,
         comment: &str,
     ) -> Result<session::ApiResponse> {
-        let request = Request::with_body(
-            Method::Post,
-            reply_url(event_id, reply),
-            json!({
-                "comment": if send_response { comment } else { "" },
-                "sendResponse": send_response,
-            }),
-        );
+        // Graph answers 400 to a `comment` member, also "", when no response is sent.
+        let mut body = json!({"sendResponse": send_response});
+        if send_response && !comment.is_empty() {
+            body["comment"] = json!(comment);
+        }
+        let request = Request::with_body(Method::Post, reply_url(event_id, reply), body);
         self.transport
             .send(request, Scope::graph(CALENDARS_SCOPE))
             .await
@@ -938,10 +936,19 @@ mod tests {
             sent[0].1,
             "https://graph.microsoft.com/v1.0/me/events/AAMk%3D/tentativelyAccept"
         );
-        assert_eq!(
-            sent[0].2,
-            Some(json!({"comment": "", "sendResponse": false}))
-        );
+        // Graph answers 400 to any comment, also "", when no response is sent.
+        assert_eq!(sent[0].2, Some(json!({"sendResponse": false})));
+    }
+
+    #[tokio::test]
+    async fn respond_without_a_comment_posts_no_comment() {
+        let calendar = Calendar::with_transport(Scripted::new(vec![(202, Value::Null)]), "emea");
+        calendar
+            .respond("AAMk=", None, Reply::Decline, true, "")
+            .await
+            .unwrap();
+        let sent = calendar.transport.sent.lock().unwrap();
+        assert_eq!(sent[0].2, Some(json!({"sendResponse": true})));
     }
 
     #[tokio::test]
