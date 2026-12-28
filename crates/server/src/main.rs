@@ -138,8 +138,8 @@ pub fn never_left(error: &teams_core::Error) -> bool {
 }
 
 /// Error text fit for a log line. A service answer, a parser error or a page exception can quote
-/// message content, so those become fixed text; an HTTP error keeps only its status. The matches
-/// are exhaustive so a new variant has to be classified here.
+/// message content, so those become fixed text. An HTTP error keeps only its status and Graph's
+/// error code. The matches are exhaustive so a new variant has to be classified here.
 pub fn loggable(error: &teams_core::Error) -> String {
     use teams_core::Error;
     match error {
@@ -170,10 +170,23 @@ fn loggable_graph(error: &graph::Error) -> String {
     }
 }
 
+/// Graph's error code, such as `ErrorInvalidRequest`. Never its message: that can name people.
+fn error_code(body: &serde_json::Value) -> Option<&str> {
+    body.pointer("/error/code")
+        .and_then(serde_json::Value::as_str)
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 pub fn loggable_session(error: &session::Error) -> String {
     use session::Error;
     match error {
-        Error::Api { status, .. } => format!("HTTP {status}"),
+        Error::Api { status, body, .. } => match error_code(body) {
+            Some(code) => format!("HTTP {status} {code}"),
+            None => format!("HTTP {status}"),
+        },
         error if needs_sign_in(error) => sign_in_message(error),
         Error::Cdp(_) => "browser protocol error".to_owned(),
         Error::WriteInterrupted(_) => {
@@ -555,6 +568,32 @@ mod tests {
             serde_json::json!({ "error": { "message": "echoed message text" } }),
         )));
         assert_eq!(loggable(&error), "HTTP 400");
+    }
+
+    #[test]
+    fn logged_http_errors_name_the_code_and_nothing_else() {
+        let logged = |code: &str| {
+            loggable_session(&session::Error::api(
+                400,
+                "https://example.test/x",
+                serde_json::json!({ "error": { "code": code, "message": "echoed message text" } }),
+            ))
+        };
+        assert_eq!(
+            logged("ErrorInvalidRequest"),
+            "HTTP 400 ErrorInvalidRequest"
+        );
+        assert_eq!(logged("Request_BadRequest"), "HTTP 400 Request_BadRequest");
+        // Anything that could be an id, an address or text stays out.
+        for code in [
+            "AAMk1234==",
+            "ada@example.test",
+            "two words",
+            "",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(logged(code), "HTTP 400", "{code}");
+        }
     }
 
     #[test]

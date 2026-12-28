@@ -12,6 +12,7 @@ const GRAPH_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
 const GRAPH_DATE_FORMAT: &str = "%Y-%m-%d";
 const TIME_ZONE: &str = "UTC";
 const ONLINE_PROVIDER: &str = "teamsForBusiness";
+const BAD_REQUEST: u16 = 400;
 const NOT_FOUND: u16 = 404;
 const WORK_WEEK: [Weekday; 5] = [
     Weekday::Mon,
@@ -298,7 +299,7 @@ fn event_item_url(event_id: &str) -> String {
 
 // Include `body` — series occurrences often have an empty bodyPreview while the
 // full HTML agenda lives in body.content (body_preview_text already falls back).
-const EVENT_DETAIL_SELECT: &str = "id,subject,body,bodyPreview,location,attendees,type,seriesMasterId,isOnlineMeeting,onlineMeeting,organizer,isAllDay,isCancelled,originalStartTimeZone";
+const EVENT_DETAIL_SELECT: &str = "id,subject,body,bodyPreview,location,attendees,type,seriesMasterId,isOnlineMeeting,onlineMeeting,organizer,isAllDay,isCancelled,originalStartTimeZone,responseRequested";
 
 fn event_details_url(event_id: &str) -> String {
     format!(
@@ -407,23 +408,33 @@ impl<T: CardTransport> Calendar<T> {
         send_response: bool,
         comment: &str,
     ) -> Result<()> {
-        let answer = self
-            .send_reply(event_id, reply, send_response, comment)
+        let mut event_id = event_id.to_owned();
+        let mut answer = self
+            .send_reply(&event_id, reply, send_response, comment)
             .await?;
+        if let Some(ical_uid) = ical_uid.filter(|_| answer.status == NOT_FOUND) {
+            event_id = self.graph_event_id(ical_uid).await?;
+            answer = self
+                .send_reply(&event_id, reply, send_response, comment)
+                .await?;
+        }
+        // Graph refuses to email an organizer who asked for no responses, but takes the answer
+        // without one. A typed comment would be lost that way, so then the refusal stands.
+        // shortcut: the caller is not told that no email went out; return it if a UI must say so.
+        if answer.status == BAD_REQUEST
+            && send_response
+            && comment.trim().is_empty()
+            && self
+                .fetch_event(&event_id)
+                .await
+                .is_ok_and(|event| event.body["responseRequested"] == false)
+        {
+            answer = self.send_reply(&event_id, reply, false, "").await?;
+        }
         if answer.is_success() {
             return Ok(());
         }
-        let Some(ical_uid) = ical_uid.filter(|_| answer.status == NOT_FOUND) else {
-            return Err(api_error(answer, &reply_url(event_id, reply)));
-        };
-        let graph_id = self.graph_event_id(ical_uid).await?;
-        let retried = self
-            .send_reply(&graph_id, reply, send_response, comment)
-            .await?;
-        if retried.is_success() {
-            return Ok(());
-        }
-        Err(api_error(retried, &reply_url(&graph_id, reply)))
+        Err(api_error(answer, &reply_url(&event_id, reply)))
     }
 
     pub async fn forward(
@@ -518,14 +529,12 @@ impl<T: CardTransport> Calendar<T> {
         send_response: bool,
         comment: &str,
     ) -> Result<session::ApiResponse> {
-        let request = Request::with_body(
-            Method::Post,
-            reply_url(event_id, reply),
-            json!({
-                "comment": if send_response { comment } else { "" },
-                "sendResponse": send_response,
-            }),
-        );
+        // Graph answers 400 to a `comment` member, also "", when no response is sent.
+        let mut body = json!({"sendResponse": send_response});
+        if send_response && !comment.is_empty() {
+            body["comment"] = json!(comment);
+        }
+        let request = Request::with_body(Method::Post, reply_url(event_id, reply), body);
         self.transport
             .send(request, Scope::graph(CALENDARS_SCOPE))
             .await
@@ -938,10 +947,19 @@ mod tests {
             sent[0].1,
             "https://graph.microsoft.com/v1.0/me/events/AAMk%3D/tentativelyAccept"
         );
-        assert_eq!(
-            sent[0].2,
-            Some(json!({"comment": "", "sendResponse": false}))
-        );
+        // Graph answers 400 to any comment, also "", when no response is sent.
+        assert_eq!(sent[0].2, Some(json!({"sendResponse": false})));
+    }
+
+    #[tokio::test]
+    async fn respond_without_a_comment_posts_no_comment() {
+        let calendar = Calendar::with_transport(Scripted::new(vec![(202, Value::Null)]), "emea");
+        calendar
+            .respond("AAMk=", None, Reply::Decline, true, "")
+            .await
+            .unwrap();
+        let sent = calendar.transport.sent.lock().unwrap();
+        assert_eq!(sent[0].2, Some(json!({"sendResponse": true})));
     }
 
     #[tokio::test]
@@ -1095,6 +1113,72 @@ mod tests {
         let sent = calendar.transport.sent.lock().unwrap();
         assert!(sent[1].1.contains("iCalUId%20eq%20'uid-1'"));
         assert!(sent[2].1.ends_with("/graph-id/decline"));
+    }
+
+    fn refused() -> (u16, Value) {
+        (400, json!({"error": {"code": "ErrorInvalidRequest"}}))
+    }
+
+    #[tokio::test]
+    async fn an_organizer_who_wants_no_response_gets_the_answer_without_an_email() {
+        let calendar = Calendar::with_transport(
+            Scripted::new(vec![
+                refused(),
+                (200, json!({"responseRequested": false})),
+                (202, Value::Null),
+            ]),
+            "emea",
+        );
+        calendar
+            .respond("AAMk=", None, Reply::Accept, true, "")
+            .await
+            .unwrap();
+        let sent = calendar.transport.sent.lock().unwrap();
+        assert!(sent[1].1.contains("responseRequested"));
+        assert_eq!(sent[2].1, sent[0].1);
+        assert_eq!(sent[2].2, Some(json!({"sendResponse": false})));
+    }
+
+    #[tokio::test]
+    async fn the_answer_without_an_email_goes_to_the_looked_up_event() {
+        let calendar = Calendar::with_transport(
+            Scripted::new(vec![
+                (404, json!({"error": {"message": "not found"}})),
+                (200, json!({"value": [{"id": "graph-id"}]})),
+                refused(),
+                (200, json!({"responseRequested": false})),
+                (202, Value::Null),
+            ]),
+            "emea",
+        );
+        // A space left in the box is no comment.
+        calendar
+            .respond("mt-id", Some("uid-1"), Reply::Accept, true, " ")
+            .await
+            .unwrap();
+        let sent = calendar.transport.sent.lock().unwrap();
+        assert!(sent[3].1.contains("/graph-id?"));
+        assert!(sent[4].1.ends_with("/graph-id/accept"));
+    }
+
+    #[tokio::test]
+    async fn any_other_refused_answer_is_not_sent_again() {
+        // A wanted response, then a typed comment, which a resend would lose.
+        for (comment, answers, requests) in [
+            (
+                "",
+                vec![refused(), (200, json!({"responseRequested": true}))],
+                2,
+            ),
+            ("See you there", vec![refused()], 1),
+        ] {
+            let calendar = Calendar::with_transport(Scripted::new(answers), "emea");
+            let answered = calendar
+                .respond("AAMk=", None, Reply::Accept, true, comment)
+                .await;
+            assert!(answered.is_err());
+            assert_eq!(calendar.transport.sent.lock().unwrap().len(), requests);
+        }
     }
 
     #[tokio::test]
