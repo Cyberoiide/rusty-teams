@@ -96,6 +96,8 @@ export default async function ({ mock, page, check, quiet, start }) {
     canvas.getContext("2d").fillRect(0, 0, 400, 300);
     return canvas.toDataURL("image/jpeg").split(",")[1];
   });
+  await tell({ type: "status", signed_in: false, repairing: false, number: "42" });
+  check("no number before its page is shown", await page.ev(() => document.querySelector(".signin-embed-number").hidden));
   await tell({ type: "frame", data: frame });
   check("a frame shows the login", await page.until(() => document.querySelector(".signin-embed-screen").naturalWidth === 400));
   check("and it says that Microsoft asks", (await statusLine()) === "Microsoft asks you to sign in" && (await stageShown()));

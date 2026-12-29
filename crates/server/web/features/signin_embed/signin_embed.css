@@ -31,14 +31,11 @@
   text-align: center;
 }
 
-.signin-embed-number[hidden] {
-  display: none;
-}
-
 .signin-embed-stage {
   position: relative;
   flex: none;
-  height: min(620px, calc(100vh - 200px));
+  /* Less the texts and the number above it. */
+  height: min(620px, calc(100vh - 270px));
   display: flex;
   align-items: flex-start;
   justify-content: center;

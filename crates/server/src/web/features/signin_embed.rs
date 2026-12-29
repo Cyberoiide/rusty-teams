@@ -25,6 +25,7 @@ use tokio::time::Instant;
 
 use super::for_engines;
 use crate::web::api::{error, failed, json};
+use crate::web::teams::lock;
 use crate::web::{WebState, session};
 
 /// How often the background check looks at the sign-in.
@@ -98,6 +99,7 @@ pub struct SignIn {
     viewers: AtomicUsize,
     repairing: AtomicBool,
     last_try: Mutex<Option<Instant>>,
+    phone_asked: Mutex<Option<Instant>>,
     /// Set at [`boot`]: it asks Microsoft whether the login still renews.
     teams: OnceLock<::session::Session>,
 }
@@ -125,6 +127,16 @@ impl SignIn {
         self.repairing.load(Ordering::SeqCst)
     }
 
+    /// False for [`RETRY_EVERY`] after the owner's phone was asked: a page that loads again, or a
+    /// browser that starts again, does not ask again.
+    pub fn may_ask_phone(&self) -> bool {
+        lock(&self.phone_asked).is_none_or(|at| at.elapsed() >= RETRY_EVERY)
+    }
+
+    pub fn asked_phone(&self) {
+        *lock(&self.phone_asked) = Some(Instant::now());
+    }
+
     /// The sign-in just moved on: the next repair waits from here.
     pub fn tried(&self) {
         *self.last_try() = Some(Instant::now());
@@ -147,9 +159,7 @@ impl SignIn {
 
     /// The last repair, or the last page that left.
     fn last_try(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
-        self.last_try
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.last_try)
     }
 }
 
@@ -515,6 +525,17 @@ mod tests {
             !sign_in.claim(usize::MAX, RETRY_FOR_VIEWER),
             "one repair at a time"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_phone_is_asked_once_per_ten_minutes() {
+        let sign_in = SignIn::default();
+        assert!(sign_in.may_ask_phone());
+        sign_in.asked_phone();
+        wait(RETRY_EVERY - Duration::from_secs(1)).await;
+        assert!(!sign_in.may_ask_phone());
+        wait(Duration::from_secs(1)).await;
+        assert!(sign_in.may_ask_phone());
     }
 
     #[tokio::test(start_paused = true)]

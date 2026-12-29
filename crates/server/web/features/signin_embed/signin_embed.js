@@ -1,7 +1,7 @@
 // Signing in to Teams inside the app. The server first tries to sign in by itself; only when
-// Microsoft asks for the user does the panel show that login page, streamed over /signin/ws, which
-// opens with the session cookie, and the number for the Authenticator app. It opens from the notice
-// in the list, never by itself. Frames are pictures of the Microsoft login and keys carry passwords:
+// Microsoft asks for the user does the panel show that login page and the number for the
+// Authenticator app, both sent over /signin/ws, which opens with the session cookie. It opens from
+// the notice in the list, never by itself. Frames are pictures of the Microsoft login and keys carry passwords:
 // nothing here is logged or kept, and what the hidden field gets leaves it at once.
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
@@ -91,12 +91,13 @@ function openPanel() {
     }
     say(
       "Microsoft asks you to sign in",
-      "This is the sign-in page of Microsoft or your organization. If it offers your Authenticator app, the request goes to your phone by itself. Otherwise click or tap the page and type your password.",
+      "This is the sign-in page of Microsoft or your organization. The number for your Authenticator app shows here. If no request reaches your phone, choose \"Use an app instead\" on the page or type your password.",
     );
   }
 
   function showNumber(text) {
-    if (number.textContent === text) return;
+    // Without the login page yet: the next status brings it again.
+    if (number.textContent === text || (text && stage.hidden)) return;
     number.textContent = text;
     number.hidden = !text;
     describe();

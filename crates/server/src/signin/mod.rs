@@ -22,7 +22,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Runtime;
 use crate::web::features::signin_embed::{self, SignIn};
-use input::{ClientMessage, cdp_command, device_metrics};
+use input::{ClientMessage, MouseEvent, cdp_command, device_metrics};
 
 const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = include_str!("signin.js");
@@ -159,6 +159,7 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
             continue;
         };
         let cast = Cast {
+            sign_in: &sign_in,
             browser: &runtime.browser,
             pipe: &pipe,
             target: &target,
@@ -306,6 +307,7 @@ async fn current_login(browser: &Browser) -> Result<Option<String>, browser::Bro
 
 /// One tab streamed to one page.
 struct Cast<'a> {
+    sign_in: &'a SignIn,
     browser: &'a Browser,
     pipe: &'a PipeConnection,
     target: &'a str,
@@ -396,6 +398,8 @@ impl Cast<'_> {
         let (browser, pipe) = (self.browser, self.pipe);
         // Until the first frame there is no image to point at; mouse input waits for it.
         let mut scale = f64::NAN;
+        // Someone clicked or typed: the page is theirs, and nothing is chosen for them any more.
+        let mut touched = false;
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -430,13 +434,22 @@ impl Cast<'_> {
                     // trace. A message over the size limit is a socket error and ends the stream above.
                     let Some(Ok(Message::Text(text))) = message else { continue };
                     let Ok(message) = serde_json::from_str::<ClientMessage>(text.as_str()) else { continue };
+                    touched |= !matches!(message, ClientMessage::Mouse { event: MouseEvent::Move, .. });
                     if let Some((method, params)) = cdp_command(&message, scale) {
                         call(pipe, method, params, Some(session)).await;
                     }
                 }
                 _ = ticker.tick() => {
                     let signed_in = browser.teams_sign_in_ready().await;
-                    let number = authenticator_number(pipe, session).await;
+                    let may_ask = !touched && self.sign_in.may_ask_phone();
+                    let number = match authenticator(pipe, session, may_ask).await {
+                        Some(Value::Bool(true)) => {
+                            self.sign_in.asked_phone();
+                            None
+                        }
+                        Some(Value::String(number)) => Some(number),
+                        _ => None,
+                    };
                     if send(socket, status_message(signed_in, false, number.as_deref())).await.is_err() {
                         return false;
                     }
@@ -453,13 +466,12 @@ impl Cast<'_> {
     }
 }
 
-/// Takes the login on to the Authenticator app where Microsoft offers it, and gives the number to
-/// enter there once it is shown.
-async fn authenticator_number(pipe: &PipeConnection, session: &str) -> Option<String> {
-    let expression = format!("{AUTHENTICATOR}({})", json!(MICROSOFT_LOGIN));
+/// What `authenticator.js` answers in the login tab.
+async fn authenticator(pipe: &PipeConnection, session: &str, may_ask: bool) -> Option<Value> {
+    let expression = format!("{AUTHENTICATOR}({}, {may_ask})", json!(MICROSOFT_LOGIN));
     let params = json!({ "expression": expression, "returnByValue": true });
     let answer = call(pipe, "Runtime.evaluate", params, Some(session)).await?;
-    Some(answer.pointer("/result/value")?.as_str()?.to_owned())
+    answer.pointer("/result/value").cloned()
 }
 
 /// `method` on the browser, or on the tab of `session`; `None` when it failed or timed out.
@@ -683,6 +695,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&status_message(true, false, None)).unwrap(),
             json!({"type": "status", "signed_in": true, "repairing": false, "number": null})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&status_message(false, false, Some("07"))).unwrap(),
+            json!({"type": "status", "signed_in": false, "repairing": false, "number": "07"})
         );
     }
 
