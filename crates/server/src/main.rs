@@ -322,6 +322,10 @@ async fn run(arguments: Arguments) -> Result<(), String> {
             .map_err(|error| format!("no browser: {error}"))?;
     require_pipe(&config)?;
     let browser = browser::Browser::new(config);
+    browser.set_login_hint({
+        let store = store.clone();
+        move || web::features::signin_embed::stored_email(&store)
+    });
     browser
         .ensure_running()
         .await
@@ -378,7 +382,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         web_token,
         web: web.clone(),
     });
-    web::features::signin_embed::boot(&runtime);
+    web::features::signin_embed::boot(&runtime, session.clone());
     // Up before sign-in, so the sign-in page is reachable. Until then reads answer what the cache
     // has, and what only Teams knows (images, the calendar, transcripts) answers NotConnected.
     // Writes and reactions are taken; those still waiting at sign-in are answered stale, unsent.

@@ -1,5 +1,6 @@
-// The sign-in panel: it opens on a sign-out, streams the login over a stand-in socket, takes
-// taps, swipes and a phone's keyboard, stays closed once dismissed, and reloads when signed in.
+// The sign-in panel: the notice opens it, it says the server signs in by itself, streams the login
+// over a stand-in socket only once there is one, takes taps, swipes and a phone's keyboard, and
+// reloads when signed in.
 
 // Every page asks once it is signed out; like `--demo`, there is no sign-in to show by default.
 export function routes(mock) {
@@ -42,10 +43,6 @@ function fakeSockets() {
   }
   Object.assign(Fake, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Fake;
-  // A page loaded in the background, for the check that it opens nothing by itself.
-  if (sessionStorage.getItem("check.hidden")) {
-    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
-  }
 }
 
 export default async function ({ mock, page, check, quiet, start }) {
@@ -74,15 +71,22 @@ export default async function ({ mock, page, check, quiet, start }) {
     return page.until(() => document.querySelector(".signin-embed-dialog") === null);
   };
 
-  check("a sign-out opens the panel", await page.until(() => document.querySelector(".signin-embed-dialog") !== null));
-  await page.until(() => window.signinSockets.at(-1)?.sent.length > 0);
-  let opened = await socket();
+  const openPanel = async () => {
+    await page.until(() => document.querySelector(".sidebar-notice .notice-action") !== null);
+    await page.ev(() => document.querySelector(".sidebar-notice .notice-action").click());
+    return page.until(() => window.signinSockets.at(-1)?.readyState === 1);
+  };
+  const stageShown = () => page.ev(() => !document.querySelector(".signin-embed-stage").hidden);
+
+  await page.until(() => document.querySelector(".sidebar-notice .notice-action") !== null);
+  await quiet();
+  check("a sign-out opens nothing by itself", await page.ev(() => document.querySelector(".signin-embed-dialog") === null && window.signinSockets.length === 0));
+  check("the notice opens the panel", await openPanel());
+  const opened = await socket();
   check("it opens the sign-in socket, with no token", opened?.url.endsWith("/signin/ws") && opened.sent.every((m) => m.type !== "auth"), opened);
-  const [viewport] = await take();
-  check("it tells the size it has", viewport?.type === "viewport" && viewport.width > 600 && viewport.height > 300, viewport);
 
   await tell({ type: "status", signed_in: false, repairing: true });
-  check("a silent repair says so", (await statusLine()) === "Signing in");
+  check("the server signs in by itself: it says so and shows no page", (await statusLine()) === "Signing in..." && !(await stageShown()));
 
   // A frame of 400x300, drawn in the page.
   const frame = await page.ev(() => {
@@ -92,9 +96,32 @@ export default async function ({ mock, page, check, quiet, start }) {
     canvas.getContext("2d").fillRect(0, 0, 400, 300);
     return canvas.toDataURL("image/jpeg").split(",")[1];
   });
+  await tell({ type: "status", signed_in: false, repairing: false, number: "42" });
+  check("no number before its page is shown", await page.ev(() => document.querySelector(".signin-embed-number").hidden));
   await tell({ type: "frame", data: frame });
   check("a frame shows the login", await page.until(() => document.querySelector(".signin-embed-screen").naturalWidth === 400));
-  check("and the line says to sign in", (await statusLine()) === "Sign in below");
+  check("and it says that Microsoft asks", (await statusLine()) === "Microsoft asks you to sign in" && (await stageShown()));
+  await page.until(() => window.signinSockets.at(-1).sent.length > 0);
+  const [viewport] = await take();
+  check("it tells the size it has", viewport?.type === "viewport" && viewport.width > 500 && viewport.width < 700 && viewport.height > 300, viewport);
+
+  const number = () => page.ev(() => {
+    const node = document.querySelector(".signin-embed-number");
+    return node.hidden ? null : node.textContent;
+  });
+  await tell({ type: "status", signed_in: false, repairing: false, number: "42" });
+  check("the number for the Authenticator app is shown", (await number()) === "42" && (await statusLine()) === "Enter this number in your Authenticator app");
+  await tell({ type: "status", signed_in: false, repairing: false, number: null });
+  check("and goes once it is over", (await number()) === null && (await statusLine()) === "Microsoft asks you to sign in");
+  await tell({ type: "status", signed_in: false, repairing: false, number: "17" });
+
+  await tell({ type: "status", signed_in: false, repairing: true });
+  check(
+    "once the login is over, its picture goes",
+    (await statusLine()) === "Signing in..." && !(await stageShown()) && (await number()) === null && (await page.ev(() => !document.querySelector(".signin-embed-screen").hasAttribute("src"))),
+  );
+  await tell({ type: "frame", data: frame });
+  await page.until(() => document.querySelector(".signin-embed-screen").naturalWidth === 400 && window.signinSockets.at(-1).sent.length > 0);
 
   // Pointer events at the middle of the picture.
   const pointer = (type, pointerType, dy = 0) =>
@@ -175,16 +202,15 @@ export default async function ({ mock, page, check, quiet, start }) {
   await showPage("hidden");
   check(
     "a page in the background ends its stream",
-    await page.ev(() => window.signinSockets.at(-1).readyState === 3 && document.querySelector(".signin-embed-screen").hidden),
+    (await page.ev(() => window.signinSockets.at(-1).readyState === 3)) && !(await stageShown()) && (await statusLine()) === "Connecting...",
   );
-  check("with no picture it says it connects", (await statusLine()) === "Connecting...");
   await showPage("visible");
   check(
     "and starts it again when looked at",
     await page.until((streams) => window.signinSockets.length === streams + 1 && window.signinSockets.at(-1).readyState === 1, streams),
   );
   await tell({ type: "frame", data: frame });
-  await page.until(() => !document.querySelector(".signin-embed-screen").hidden);
+  await page.until(() => !document.querySelector(".signin-embed-stage").hidden && window.signinSockets.at(-1).sent.length > 0);
   await take();
 
   await page.size(390, 844, true);
@@ -212,15 +238,16 @@ export default async function ({ mock, page, check, quiet, start }) {
   await page.send("Page.reload");
   await page.until(() => document.querySelector(".sidebar-notice .notice-action") !== null);
   await quiet();
-  check("a dismissed panel stays closed after a reload", await page.ev(() => document.querySelector(".signin-embed-dialog") === null));
-  await page.ev(() => document.querySelector(".sidebar-notice .notice-action").click());
-  check("the notice opens it again", await page.until(() => window.signinSockets.at(-1)?.readyState === 1));
+  check("the notice opens it again", await openPanel());
 
+  await page.ev(() => window.signinSockets.at(-1).end(1006));
+  check("a lost server is not Microsoft's silence", (await statusLine()) === "Reconnecting...");
+  await page.until(() => window.signinSockets.at(-1)?.readyState === 1);
   await page.ev(() => window.signinSockets.at(-1).end(4401));
-  check("a refused socket points at the sign-in page", (await statusLine()).includes("Use the sign-in page"));
+  check("a refused socket points at the sign-in page", await page.ev(() => !document.querySelector(".signin-embed-fallback").hidden && document.querySelector(".signin-embed-detail").textContent.includes("Use the sign-in page")));
   await closePanel();
 
-  // Signed in: the panel closes and the app loads again, and a later sign-out opens it again.
+  // Signed in: the panel closes and the app loads again.
   await page.ev(() => document.querySelector(".sidebar-notice .notice-action").click());
   await page.until(() => window.signinSockets.at(-1)?.readyState === 1);
   await page.ev(() => void (window.before = true));
@@ -230,18 +257,7 @@ export default async function ({ mock, page, check, quiet, start }) {
   await quiet();
   check("signed in: no panel", await page.ev(() => document.querySelector(".signin-embed-dialog") === null));
 
-  // Signed out while in the background: nothing opens until the page is looked at.
   signedIn = false;
-  await page.ev(() => sessionStorage.setItem("check.hidden", "1"));
-  await page.send("Page.reload");
-  await page.until(() => document.querySelector(".sidebar-notice .notice-action") !== null);
-  await quiet();
-  check("a page in the background opens no panel", await page.ev(() => document.querySelector(".signin-embed-dialog") === null && window.signinSockets.length === 0));
-  await page.ev(() => sessionStorage.removeItem("check.hidden"));
-  await showPage("visible");
-  check("looked at, it opens", await page.until(() => document.querySelector(".signin-embed-dialog") !== null));
-  await closePanel();
-  await page.ev(() => localStorage.removeItem("rt.signin-dismissed"));
 
   // Without a browser to sign in with (`--demo`): a placeholder, no socket.
   available = false;

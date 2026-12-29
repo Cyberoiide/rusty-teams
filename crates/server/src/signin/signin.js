@@ -22,7 +22,9 @@ let socket = null;
 
 tokenField.value = sessionStorage.getItem(TOKEN_KEY) || '';
 
+// Not in the background: while someone looks, the sign-in may ask their phone.
 function connect() {
+  if (document.hidden) return;
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) {
     statusLine.textContent = 'Enter the web token';
@@ -39,9 +41,13 @@ function connect() {
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if (message.type === 'status') {
-      // While the server loads Teams again for a silent sign-in, no login is shown.
-      statusLine.textContent = message.signed_in ? 'Signed in' : message.repairing ? 'Signing in' : 'Sign in below';
-      if (message.signed_in) screen.removeAttribute('src');
+      // While the server signs in by itself there is no login to show.
+      const line = message.signed_in ? 'Signed in'
+        : message.repairing ? 'Signing in'
+          : message.number ? `Enter ${message.number} in your Authenticator app` : 'Sign in below';
+      // A screen reader says it again whenever it is set.
+      if (statusLine.textContent !== line) statusLine.textContent = line;
+      if (message.signed_in || message.repairing) screen.removeAttribute('src');
     } else if (message.type === 'frame') {
       screen.src = 'data:image/jpeg;base64,' + message.data;
     }
@@ -134,6 +140,11 @@ document.addEventListener('paste', (event) => {
   if (document.activeElement !== screen) return;
   event.preventDefault();
   sendText(event.clipboardData.getData('text'));
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) socket?.close();
+  else if (!socket) connect();
 });
 
 connect();

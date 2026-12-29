@@ -17,14 +17,18 @@ use axum::routing::get;
 use base64::Engine as _;
 use browser::{Browser, PipeConnection};
 use serde_json::{Value, json};
+use session::Session;
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Runtime;
 use crate::web::features::signin_embed::{self, SignIn};
-use input::{ClientMessage, cdp_command, device_metrics};
+use input::{ClientMessage, MouseEvent, cdp_command, device_metrics};
 
 const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = include_str!("signin.js");
+/// Run in the login tab while someone watches it.
+const AUTHENTICATOR: &str = include_str!("authenticator.js");
+const MICROSOFT_LOGIN: &str = "https://login.microsoftonline.com";
 // It drives a remote browser: no other site may frame it.
 const CSP: &str = "default-src 'self'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -32,6 +36,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const UNAUTHORIZED: u16 = 4401;
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long asking Microsoft whether the login still renews may take.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A client that takes no message for this long (asleep, half-open TCP) counts as gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -78,12 +84,28 @@ async fn websocket(
         .on_upgrade(move |socket| serve(socket, runtime, by_cookie))
 }
 
-/// The login tab to show: the newest login page, else the Teams tab.
+/// The page that asks its user to sign in: the newest Microsoft login, else the page of the
+/// organisation that the login went on to. Never Teams itself: it shows cached chats while it is
+/// signed out, which look signed in. Beside a Teams tab, a page of the organisation is left over
+/// from an earlier login.
+pub fn login_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
+    let newest = |wanted: fn(&browser::Tab) -> bool| tabs.iter().rev().find(|tab| wanted(tab));
+    newest(|tab| tab.login).or_else(|| match teams_tab(tabs) {
+        Some(_) => None,
+        None => newest(|tab| tab.secure && tab.app.is_none()),
+    })
+}
+
+fn teams_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
+    tabs.iter().find(|tab| tab.app == Some(browser::App::Teams))
+}
+
+/// The tab a silent sign-in loads again: the newest login page, else the Teams tab.
 pub fn pick_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
     tabs.iter()
         .rev()
         .find(|tab| tab.login)
-        .or_else(|| tabs.iter().find(|tab| tab.app == Some(browser::App::Teams)))
+        .or_else(|| teams_tab(tabs))
 }
 
 /// `by_cookie`: the web app's own page, signed in already; else the token comes first.
@@ -99,7 +121,9 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
     let sign_in = runtime.web.ext::<SignIn>();
     let _viewer = sign_in.join();
     if !runtime.browser.teams_sign_in_ready().await {
-        signin_embed::repair_for_viewer(&runtime);
+        // Not known counts as open: another page may be typing in it.
+        let login_open = !matches!(current_login(&runtime.browser).await, Ok(None));
+        signin_embed::repair_for_viewer(&runtime, login_open);
     }
     // The size the page asked the login to be drawn at, for a phone.
     let mut metrics = None;
@@ -109,23 +133,33 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
     while wait_tick(&mut socket, &mut ticker, &mut metrics).await {
         let signed_in = runtime.browser.teams_sign_in_ready().await;
         let repairing = sign_in.repairing();
-        if send(&mut socket, status_message(signed_in, repairing))
+        let listed = if signed_in || repairing {
+            Ok(None)
+        } else {
+            current_login(&runtime.browser).await
+        };
+        let unknown = listed.is_err();
+        let login = listed.unwrap_or_default();
+        // Without a login to show, the page says that the sign-in runs by itself.
+        let by_itself = !signed_in && login.is_none();
+        if send(&mut socket, status_message(signed_in, by_itself, None))
             .await
             .is_err()
         {
             return;
         }
-        // While Teams loads again for a silent sign-in, the page says so and shows no login.
-        if signed_in || repairing {
+        if signed_in || repairing || unknown {
             continue;
         }
-        let (Some(pipe), Some(target)) = (
-            runtime.browser.pipe(),
-            current_target(&runtime.browser).await,
-        ) else {
+        let Some(target) = login else {
+            signin_embed::repair_for_viewer(&runtime, false);
+            continue;
+        };
+        let Some(pipe) = runtime.browser.pipe() else {
             continue;
         };
         let cast = Cast {
+            sign_in: &sign_in,
             browser: &runtime.browser,
             pipe: &pipe,
             target: &target,
@@ -133,6 +167,8 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
         if !cast.run(&mut socket, &mut ticker, &mut metrics).await {
             return;
         }
+        // The login may be done: Teams gets time to load before the next silent try.
+        sign_in.tried();
     }
 }
 
@@ -201,11 +237,28 @@ pub fn reload_plan(tabs: &[browser::Tab]) -> Reload<'_> {
     }
 }
 
-/// Loads the login again for a silent sign-in, by [`reload_plan`].
-pub async fn reload_login(browser: &Browser) {
+/// Loads the login again for a silent sign-in, by [`reload_plan`]. A login that Microsoft refuses
+/// to renew is removed first: with it Teams only loads its cached chats again, which look signed
+/// in, and never opens the Microsoft sign-in.
+pub async fn reload_login(browser: &Browser, teams: &Session, email: Option<&str>) {
     let Ok(tabs) = browser.tabs().await else {
         return;
     };
+    // Removing would take the state of an open login from under it.
+    if login_tab(&tabs).is_none() {
+        match tokio::time::timeout(REFUSAL_TIMEOUT, teams.forget_refused_sign_in(email)).await {
+            Ok(Ok(true)) => {
+                log::info!("Microsoft refuses to renew the Teams login: removed it");
+                return;
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => log::info!(
+                "Teams login not checked: {}",
+                crate::loggable_session(&error)
+            ),
+            Err(_) => log::info!("Teams login not checked: no answer in time"),
+        }
+    }
     match reload_plan(&tabs) {
         Reload::Tab(target) => {
             // No pipe: teams-server refuses to start without one (`require_pipe`), nothing to try.
@@ -247,21 +300,22 @@ pub async fn reload_login(browser: &Browser) {
     }
 }
 
-async fn current_target(browser: &Browser) -> Option<String> {
-    let tabs = browser.tabs().await.ok()?;
-    pick_tab(&tabs).map(|tab| tab.id.clone())
+async fn current_login(browser: &Browser) -> Result<Option<String>, browser::BrowserError> {
+    let tabs = browser.tabs().await?;
+    Ok(login_tab(&tabs).map(|tab| tab.id.clone()))
 }
 
 /// One tab streamed to one page.
 struct Cast<'a> {
+    sign_in: &'a SignIn,
     browser: &'a Browser,
     pipe: &'a PipeConnection,
     target: &'a str,
 }
 
 impl Cast<'_> {
-    /// Streams `target` until the tab goes away, a newer tab should be shown, or Teams is signed
-    /// in. The tab is drawn at the size `metrics` asks for while it streams. False once the
+    /// Streams `target` until it is no login page any more, a newer one should be shown, or Teams
+    /// is signed in. The tab is drawn at the size `metrics` asks for while it streams. False once the
     /// socket closed.
     async fn run(
         &self,
@@ -344,6 +398,8 @@ impl Cast<'_> {
         let (browser, pipe) = (self.browser, self.pipe);
         // Until the first frame there is no image to point at; mouse input waits for it.
         let mut scale = f64::NAN;
+        // Someone clicked or typed: the page is theirs, and nothing is chosen for them any more.
+        let mut touched = false;
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -378,19 +434,29 @@ impl Cast<'_> {
                     // trace. A message over the size limit is a socket error and ends the stream above.
                     let Some(Ok(Message::Text(text))) = message else { continue };
                     let Ok(message) = serde_json::from_str::<ClientMessage>(text.as_str()) else { continue };
+                    touched |= !matches!(message, ClientMessage::Mouse { event: MouseEvent::Move, .. });
                     if let Some((method, params)) = cdp_command(&message, scale) {
                         call(pipe, method, params, Some(session)).await;
                     }
                 }
                 _ = ticker.tick() => {
                     let signed_in = browser.teams_sign_in_ready().await;
-                    if send(socket, status_message(signed_in, false)).await.is_err() {
+                    let may_ask = !touched && self.sign_in.may_ask_phone();
+                    let number = match authenticator(pipe, session, may_ask).await {
+                        Some(Value::Bool(true)) => {
+                            self.sign_in.asked_phone();
+                            None
+                        }
+                        Some(Value::String(number)) => Some(number),
+                        _ => None,
+                    };
+                    if send(socket, status_message(signed_in, false, number.as_deref())).await.is_err() {
                         return false;
                     }
                     // A failed tab listing is no reason to restart: a closed tab ends `events`.
-                    let moved = current_target(browser)
-                        .await
-                        .is_some_and(|picked| picked != self.target);
+                    let moved = browser.tabs().await.is_ok_and(|tabs| {
+                        login_tab(&tabs).is_none_or(|tab| tab.id != self.target)
+                    });
                     if signed_in || moved {
                         return true;
                     }
@@ -398,6 +464,14 @@ impl Cast<'_> {
             }
         }
     }
+}
+
+/// What `authenticator.js` answers in the login tab.
+async fn authenticator(pipe: &PipeConnection, session: &str, may_ask: bool) -> Option<Value> {
+    let expression = format!("{AUTHENTICATOR}({}, {may_ask})", json!(MICROSOFT_LOGIN));
+    let params = json!({ "expression": expression, "returnByValue": true });
+    let answer = call(pipe, "Runtime.evaluate", params, Some(session)).await?;
+    answer.pointer("/result/value").cloned()
 }
 
 /// `method` on the browser, or on the tab of `session`; `None` when it failed or timed out.
@@ -426,9 +500,11 @@ async fn bounded<E>(send: impl std::future::Future<Output = Result<(), E>>) -> R
     }
 }
 
-/// `repairing`: Teams loads again for a silent sign-in, and no login is shown meanwhile.
-fn status_message(signed_in: bool, repairing: bool) -> String {
-    json!({"type": "status", "signed_in": signed_in, "repairing": repairing}).to_string()
+/// `repairing`: there is no login to show, the sign-in runs by itself. `number`: to be entered in
+/// the Authenticator app.
+fn status_message(signed_in: bool, repairing: bool, number: Option<&str>) -> String {
+    json!({"type": "status", "signed_in": signed_in, "repairing": repairing, "number": number})
+        .to_string()
 }
 
 struct Frame {
@@ -533,6 +609,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_login_page_is_shown_never_teams() {
+        let shown = |tabs: &[browser::Tab]| login_tab(tabs).map(|tab| tab.id.clone());
+        let teams = || tab("TEAMS", Some(browser::App::Teams), false);
+        assert_eq!(shown(&[teams()]), None);
+        assert_eq!(shown(&[]), None);
+        assert_eq!(
+            shown(&[
+                tab("LOGIN-1", None, true),
+                teams(),
+                tab("LOGIN-2", None, true)
+            ]),
+            Some("LOGIN-2".to_owned())
+        );
+        // Microsoft sent the login on to the organisation's own page.
+        assert_eq!(shown(&[tab("ORG", None, false)]), Some("ORG".to_owned()));
+        // Left over from an earlier login: it must not keep a dead login from being removed.
+        assert_eq!(shown(&[teams(), tab("ORG", None, false)]), None);
+        let mut blank = tab("BLANK", None, false);
+        blank.secure = false;
+        assert_eq!(shown(&[blank]), None);
+    }
+
+    #[test]
     fn a_repair_reloads_the_login_tab_and_opens_none() {
         // Signed out, the Teams tab has moved to the login: no tab is Teams any more.
         let tabs = [tab("LOGIN", None, true), tab("OTHER", None, false)];
@@ -594,8 +693,12 @@ mod tests {
     #[test]
     fn status_names_sign_in() {
         assert_eq!(
-            serde_json::from_str::<Value>(&status_message(true, false)).unwrap(),
-            json!({"type": "status", "signed_in": true, "repairing": false})
+            serde_json::from_str::<Value>(&status_message(true, false, None)).unwrap(),
+            json!({"type": "status", "signed_in": true, "repairing": false, "number": null})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&status_message(false, false, Some("07"))).unwrap(),
+            json!({"type": "status", "signed_in": false, "repairing": false, "number": "07"})
         );
     }
 

@@ -38,7 +38,7 @@ fn decorate(&self, state: &Arc<WebState>, record: &MessageRecord, message: &mut 
 - **Tell the page**: `state.changes.send(Change::Chat(id))`, `Change::List`, or `Change::Event { kind: "typing", data: json!({...}) }` for your `live` handler. No message text in it.
 - **Demo chats** are older than 3000 minutes. `add_chat` gives its messages; change them and store them again with `demo::save_messages`.
 - **Tests**: `web/testing.rs` has `start_demo()`, `start_live(&fake, config)`, `get_json`, `write`.
-- Only for the sign-in: `signin_embed::boot(&runtime)` runs at server start, `runtime.web` is the `WebState`. The cookie check is still inside `require_session` of `web/session.rs`.
+- Only for the sign-in: `signin_embed::boot(&runtime, session)` runs at server start, `runtime.web` is the `WebState`. The cookie check is still inside `require_session` of `web/session.rs`.
 
 ## Page
 
@@ -76,7 +76,7 @@ import { app, handlers, headerTabs, live, messageActions, rail, views } from "..
 
 **A row is drawn again** whenever its message changes. Keep what must outlive that in your module, by message id (`const open = new Map()`), draw it in a `messageParts` entry, and call `ctx.redraw(message.id)`. A node you keep and give back again is moved, not rebuilt. Menus and dialogs are not inside the row, so they stay open.
 
-**`app`** is the running page, for use inside callbacks: `me`, `chats()`, `chat(id)`, `refreshList()`, `drawRail()`, `redraw()`, `teamsSignedIn()`, `root`, `islands` (append an `.island` for a side panel), `failed(error)` (give it every failed call), and
+**`app`** is the running page, for use inside callbacks: `me`, `chats()`, `chat(id)`, `refreshList()`, `drawRail()`, `redraw()`, `root`, `islands` (append an `.island` for a side panel), `failed(error)` (give it every failed call), and
 - `app.conversation`: `current()`, `message(id)`, `refresh()`, `redraw(id)`, `reveal(messageId)`, `showTab(id)` (a `headerTabs` id, or `"chat"`), `keepUnread(kept = true, again = true)` (after "mark as unread"; `false` when that failed; gives whether it was kept unread before; `again` false does not mark read again what was marked before). `chatHref(id, messageId)` of `dom.js` is the address of a message.
 - `app.composer`: `chatId`, `key`, `kind` (`"chat"`), `mode` (what `setMode` gave, or `null`), `input`, `sendButton`, `insert(text)`, `submit()`, `refresh()`, `setMode({ title, preview, initialText, submit(payload) })`. With `initialText` it is an edit and the draft waits; without, a reply that keeps the draft. `setMode(null)` ends it.
 

@@ -6,6 +6,7 @@ export function routes(mock) {
   mock.route("GET", "/api/settings/chats", () => ({
     body: { read_receipts: true, message_density: "comfy", enter_key: "send" },
   }));
+  mock.route("GET", "/api/signin/email", () => ({ body: { email: "ada@example.test" } }));
   mock.route("GET", "/api/orgs", () => ({
     body: {
       orgs: [
@@ -57,7 +58,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const titles = await ev(() => [...document.querySelectorAll(".settings-title")].map((node) => node.textContent));
   check(
     "the sections of every feature, ours first and last",
-    titles[0] === "Appearance" && titles[1] === "Chats" && titles.at(-2) === "Organizations" && titles.at(-1) === "Agents" &&
+    titles[0] === "Appearance" && titles[1] === "Sign-in" && titles[2] === "Chats" && titles.at(-2) === "Organizations" && titles.at(-1) === "Agents" &&
       titles.includes("Notifications") && titles.includes("Custom emoji"),
     titles,
   );
@@ -110,6 +111,33 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await start();
   check("unreadable regional settings are automatic", (await handlers()).every((value) => value === null));
 
+  // The address that Microsoft's sign-in opens with, saved once the box is left.
+  await go("#/settings");
+  const email = (type) =>
+    ev((type) => {
+      const box = document.querySelector('input[type="email"]');
+      if (type !== null) {
+        box.value = type;
+        box.dispatchEvent(new Event("change"));
+      }
+      return box.value;
+    }, type);
+  check("the sign-in address is shown", (await email(null)) === "ada@example.test");
+  let savedEmail = null;
+  mock.route("PUT", "/api/signin/email", ({ body }) =>
+    body.email.includes("@") ? { body: { email: (savedEmail = body.email.trim()) } } : { status: 400, body: { error: "email" } },
+  );
+  await email(" grace@example.test ");
+  await quiet();
+  check("a new one is saved", savedEmail === "grace@example.test" && (await email(null)) === savedEmail, savedEmail);
+  await email("grace");
+  await quiet();
+  check(
+    "one that is no address says so",
+    await ev(() => [...document.querySelectorAll(".settings-more-problem")].some((node) => node.textContent.includes("not an email address"))),
+  );
+  await go("#/");
+
   // The account's chat settings: written only on a change of the user's.
   await go("#/settings");
   mock.take();
@@ -127,7 +155,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   const refuse = mock.route("PUT", "/api/settings/chats", () => ({ status: 502, body: { error: "teams" } }));
   await control("Read receipts", "(node) => node.click()", "input");
   await quiet();
-  const after = [await control("Read receipts", "(node) => node.checked", "input"), await ev(() => document.querySelector(".settings-more-problem").textContent)];
+  const after = [await control("Read receipts", "(node) => node.checked", "input"), await ev(() => [...document.querySelectorAll(".settings-more-problem")].map((node) => node.textContent).join(""))];
   check("a refused change goes back and says so", after[0] === true && after[1].startsWith("Not saved"), after);
   refuse();
 
@@ -293,7 +321,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   undo = mock.route("GET", PATH, () => old.held);
   await ev(() => void (location.hash = "#/settings"));
   await quiet(1);
-  const stale = await ev(() => document.querySelector(".settings-section:nth-child(2)").textContent);
+  const stale = await ev(() => document.querySelector(".settings-section:nth-child(3)").textContent);
   check("settings never read from Teams say so", stale.includes("Teams could not be reached: last known settings."), stale);
   await choose("When writing a message, press Enter to", "new_line");
   await quiet(1);
@@ -322,13 +350,13 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   reading.release(account("send"));
   await quiet(1);
   const during = await ev(() =>
-    [...document.querySelectorAll(".settings-section:nth-child(2) select, .settings-section:nth-child(2) input")].map((node) => node.disabled),
+    [...document.querySelectorAll(".settings-section:nth-child(3) select, .settings-section:nth-child(3) input")].map((node) => node.disabled),
   );
   check("while a change is saved, every chat control stays disabled", during.length === 3 && during.every(Boolean), during);
   saving.release(account("send", { message_density: "compact" }));
   await quiet();
   const settled = await ev(() =>
-    [...document.querySelectorAll(".settings-section:nth-child(2) select, .settings-section:nth-child(2) input")].map((node) => node.disabled),
+    [...document.querySelectorAll(".settings-section:nth-child(3) select, .settings-section:nth-child(3) input")].map((node) => node.disabled),
   );
   check("and usable again once it settled, with the saved value", settled.every((off) => !off) && (await control("Message density", "(node) => node.value")) === "compact", settled);
   undoRead();
@@ -399,7 +427,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   stopOldSave();
   check("a save from a signed-out account leaves no stale controls", await ev(() => {
-    const chats = document.querySelector(".settings-section:nth-child(2)");
+    const chats = document.querySelector(".settings-section:nth-child(3)");
     return !chats.querySelector("select, input") && chats.textContent.includes("The chat settings could not be read.");
   }));
 

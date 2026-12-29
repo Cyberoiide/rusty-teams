@@ -531,7 +531,6 @@ function createShell(status, firstList = null) {
     drawRail,
     redraw,
     failed,
-    teamsSignedIn: () => teamsSignedIn,
   });
 
   show(root);
