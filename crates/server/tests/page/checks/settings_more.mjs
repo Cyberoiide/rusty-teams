@@ -134,7 +134,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   check(
     "one that is no address says so",
-    await ev(() => [...document.querySelectorAll(".settings-more-problem")].some((node) => node.textContent.includes("no email address"))),
+    await ev(() => [...document.querySelectorAll(".settings-more-problem")].some((node) => node.textContent.includes("not an email address"))),
   );
   await go("#/");
 
@@ -321,7 +321,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   undo = mock.route("GET", PATH, () => old.held);
   await ev(() => void (location.hash = "#/settings"));
   await quiet(1);
-  const stale = await ev(() => document.querySelector(".settings-section:nth-child(2)").textContent);
+  const stale = await ev(() => document.querySelector(".settings-section:nth-child(3)").textContent);
   check("settings never read from Teams say so", stale.includes("Teams could not be reached: last known settings."), stale);
   await choose("When writing a message, press Enter to", "new_line");
   await quiet(1);
@@ -350,13 +350,13 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   reading.release(account("send"));
   await quiet(1);
   const during = await ev(() =>
-    [...document.querySelectorAll(".settings-section:nth-child(2) select, .settings-section:nth-child(2) input")].map((node) => node.disabled),
+    [...document.querySelectorAll(".settings-section:nth-child(3) select, .settings-section:nth-child(3) input")].map((node) => node.disabled),
   );
   check("while a change is saved, every chat control stays disabled", during.length === 3 && during.every(Boolean), during);
   saving.release(account("send", { message_density: "compact" }));
   await quiet();
   const settled = await ev(() =>
-    [...document.querySelectorAll(".settings-section:nth-child(2) select, .settings-section:nth-child(2) input")].map((node) => node.disabled),
+    [...document.querySelectorAll(".settings-section:nth-child(3) select, .settings-section:nth-child(3) input")].map((node) => node.disabled),
   );
   check("and usable again once it settled, with the saved value", settled.every((off) => !off) && (await control("Message density", "(node) => node.value")) === "compact", settled);
   undoRead();
@@ -427,7 +427,7 @@ export default async function ({ mock, page, check, quiet, hold, start, openChat
   await quiet();
   stopOldSave();
   check("a save from a signed-out account leaves no stale controls", await ev(() => {
-    const chats = document.querySelector(".settings-section:nth-child(2)");
+    const chats = document.querySelector(".settings-section:nth-child(3)");
     return !chats.querySelector("select, input") && chats.textContent.includes("The chat settings could not be read.");
   }));
 

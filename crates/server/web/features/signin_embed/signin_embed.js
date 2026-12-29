@@ -1,6 +1,6 @@
-// Signing in to Teams inside the app. The server first signs in by itself, which mostly works; only
-// when Microsoft asks for the user does the panel show that login page, streamed over /signin/ws,
-// which opens with the session cookie. It opens from the notice in the list, never by itself. Frames are pictures of the Microsoft login and
+// Signing in to Teams inside the app. The server first tries to sign in by itself; only when
+// Microsoft asks for the user does the panel show that login page, streamed over /signin/ws, which
+// opens with the session cookie. It opens from the notice in the list, never by itself. Frames are pictures of the Microsoft login and
 // keys carry passwords: nothing here is logged or kept, and what the hidden field gets leaves it
 // at once.
 import { api } from "../../api.js";
@@ -72,13 +72,18 @@ function openPanel() {
     detail.textContent = text;
   }
 
-  // The server signs in by itself, or connects: there is no page to show.
-  function wait() {
-    if (stage.hidden && slow) return;
+  function hideLogin() {
+    clearTimeout(slow);
+    slow = null;
     stage.hidden = true;
     screen.removeAttribute("src");
+  }
+
+  // The server signs in by itself: there is no page to show.
+  function wait() {
+    if (slow) return;
+    hideLogin();
     say("Signing in...", "Asking Microsoft. If the server can do it on its own, you need to do nothing.");
-    clearTimeout(slow);
     slow = setTimeout(() => {
       say("Still signing in...", "Microsoft has not answered yet. The server keeps trying: you can close this and come back.");
     }, SLOW_MS);
@@ -92,7 +97,7 @@ function openPanel() {
     stage.hidden = false;
     say(
       "Microsoft asks you to sign in",
-      "This is Microsoft's own page. Click it and type your password. If it shows a number, enter that number in your Authenticator app.",
+      "This is the sign-in page of Microsoft or your organization. Click or tap it and type your password. If it shows a number, enter that number in your Authenticator app.",
     );
   }
 
@@ -102,13 +107,13 @@ function openPanel() {
     const was = socket;
     socket = null;
     was?.close();
-    wait();
+    hideLogin();
+    say("Connecting...");
   }
 
   function stop() {
     stopped = true;
     pause();
-    clearTimeout(slow);
     sizes.disconnect();
     document.removeEventListener("visibilitychange", onVisibility);
   }
@@ -175,6 +180,7 @@ function openPanel() {
     ws.onmessage = (event) => {
       if (socket !== ws) return;
       const message = JSON.parse(event.data);
+      fallback.hidden = true;
       if (message.type === "frame") {
         showLogin(message.data);
       } else if (message.type === "status") {
@@ -186,13 +192,13 @@ function openPanel() {
       if (socket !== ws) return;
       socket = null;
       if (stopped) return;
-      wait();
+      hideLogin();
       if (event.code === UNAUTHORIZED) {
-        clearTimeout(slow);
         say("This page cannot open the sign-in here", "Use the sign-in page.");
         fallback.hidden = false;
         return;
       }
+      say("Reconnecting...", "The server cannot be reached.");
       retry = setTimeout(connect, RECONNECT_MS);
     };
   }
@@ -302,13 +308,13 @@ function openPanel() {
     sendText(event.clipboardData.getData("text"));
   });
 
-  wait();
+  hideLogin();
+  say("Connecting...");
   available().then((yes) => {
     if (stopped) return;
     if (!yes) {
       stage.replaceChildren(el("div", "signin-embed-placeholder", "The server's sign-in page shows here."));
       stage.hidden = false;
-      clearTimeout(slow);
       say("Signing in is not available in demo mode.");
       return;
     }
@@ -323,7 +329,7 @@ handlers.signIn = () => openPanel();
 live.push({
   id: "signin-embed",
   type: "status",
-  async handle({ data }) {
+  handle({ data }) {
     if (data.teams_signed_in) panel?.finish();
   },
 });

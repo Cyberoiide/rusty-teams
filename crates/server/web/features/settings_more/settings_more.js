@@ -151,7 +151,7 @@ function signIn() {
         box.value = (await api("PUT", "/api/signin/email", { email: box.value })).email;
       } catch (error) {
         app.failed(error);
-        problem.textContent = error.code === "email" ? "Not saved: that is no email address." : "Not saved. Try again.";
+        problem.textContent = error.code === "email" ? "Not saved: that is not an email address." : "Not saved. Try again.";
       }
     }),
   );

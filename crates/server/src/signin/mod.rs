@@ -83,10 +83,18 @@ async fn websocket(
 
 /// The page that asks its user to sign in: the newest Microsoft login, else the page of the
 /// organisation that the login went on to. Never Teams itself: it shows cached chats while it is
-/// signed out, which look signed in.
+/// signed out, which look signed in. Beside a Teams tab, a page of the organisation is left over
+/// from an earlier login.
 pub fn login_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
     let newest = |wanted: fn(&browser::Tab) -> bool| tabs.iter().rev().find(|tab| wanted(tab));
-    newest(|tab| tab.login).or_else(|| newest(|tab| tab.secure && tab.app.is_none()))
+    newest(|tab| tab.login).or_else(|| match teams_tab(tabs) {
+        Some(_) => None,
+        None => newest(|tab| tab.secure && tab.app.is_none()),
+    })
+}
+
+fn teams_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
+    tabs.iter().find(|tab| tab.app == Some(browser::App::Teams))
 }
 
 /// The tab a silent sign-in loads again: the newest login page, else the Teams tab.
@@ -94,7 +102,7 @@ pub fn pick_tab(tabs: &[browser::Tab]) -> Option<&browser::Tab> {
     tabs.iter()
         .rev()
         .find(|tab| tab.login)
-        .or_else(|| tabs.iter().find(|tab| tab.app == Some(browser::App::Teams)))
+        .or_else(|| teams_tab(tabs))
 }
 
 /// `by_cookie`: the web app's own page, signed in already; else the token comes first.
@@ -110,7 +118,8 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
     let sign_in = runtime.web.ext::<SignIn>();
     let _viewer = sign_in.join();
     if !runtime.browser.teams_sign_in_ready().await {
-        let login_open = current_login(&runtime.browser).await.is_some();
+        // Not known counts as open: another page may be typing in it.
+        let login_open = !matches!(current_login(&runtime.browser).await, Ok(None));
         signin_embed::repair_for_viewer(&runtime, login_open);
     }
     // The size the page asked the login to be drawn at, for a phone.
@@ -121,11 +130,13 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
     while wait_tick(&mut socket, &mut ticker, &mut metrics).await {
         let signed_in = runtime.browser.teams_sign_in_ready().await;
         let repairing = sign_in.repairing();
-        let login = if signed_in || repairing {
-            None
+        let listed = if signed_in || repairing {
+            Ok(None)
         } else {
             current_login(&runtime.browser).await
         };
+        let unknown = listed.is_err();
+        let login = listed.unwrap_or_default();
         // Without a login to show, the page says that the sign-in runs by itself.
         let by_itself = !signed_in && login.is_none();
         if send(&mut socket, status_message(signed_in, by_itself))
@@ -134,7 +145,7 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
         {
             return;
         }
-        if signed_in || repairing {
+        if signed_in || repairing || unknown {
             continue;
         }
         let Some(target) = login else {
@@ -285,9 +296,9 @@ pub async fn reload_login(browser: &Browser, teams: &Session, email: Option<&str
     }
 }
 
-async fn current_login(browser: &Browser) -> Option<String> {
-    let tabs = browser.tabs().await.ok()?;
-    login_tab(&tabs).map(|tab| tab.id.clone())
+async fn current_login(browser: &Browser) -> Result<Option<String>, browser::BrowserError> {
+    let tabs = browser.tabs().await?;
+    Ok(login_tab(&tabs).map(|tab| tab.id.clone()))
 }
 
 /// One tab streamed to one page.
@@ -585,13 +596,12 @@ mod tests {
             Some("LOGIN-2".to_owned())
         );
         // Microsoft sent the login on to the organisation's own page.
-        assert_eq!(
-            shown(&[teams(), tab("ORG", None, false)]),
-            Some("ORG".to_owned())
-        );
+        assert_eq!(shown(&[tab("ORG", None, false)]), Some("ORG".to_owned()));
+        // Left over from an earlier login: it must not keep a dead login from being removed.
+        assert_eq!(shown(&[teams(), tab("ORG", None, false)]), None);
         let mut blank = tab("BLANK", None, false);
         blank.secure = false;
-        assert_eq!(shown(&[teams(), blank]), None);
+        assert_eq!(shown(&[blank]), None);
     }
 
     #[test]

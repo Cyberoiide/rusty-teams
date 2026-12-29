@@ -103,6 +103,14 @@ export default async function ({ mock, page, check, quiet, start }) {
   const [viewport] = await take();
   check("it tells the size it has", viewport?.type === "viewport" && viewport.width > 500 && viewport.width < 700 && viewport.height > 300, viewport);
 
+  await tell({ type: "status", signed_in: false, repairing: true });
+  check(
+    "once the login is over, its picture goes",
+    (await statusLine()) === "Signing in..." && !(await stageShown()) && (await page.ev(() => !document.querySelector(".signin-embed-screen").hasAttribute("src"))),
+  );
+  await tell({ type: "frame", data: frame });
+  await page.until(() => document.querySelector(".signin-embed-screen").naturalWidth === 400 && window.signinSockets.at(-1).sent.length > 0);
+
   // Pointer events at the middle of the picture.
   const pointer = (type, pointerType, dy = 0) =>
     page.ev((type, pointerType, dy) => {
@@ -182,7 +190,7 @@ export default async function ({ mock, page, check, quiet, start }) {
   await showPage("hidden");
   check(
     "a page in the background ends its stream",
-    (await page.ev(() => window.signinSockets.at(-1).readyState === 3)) && !(await stageShown()),
+    (await page.ev(() => window.signinSockets.at(-1).readyState === 3)) && !(await stageShown()) && (await statusLine()) === "Connecting...",
   );
   await showPage("visible");
   check(
@@ -220,6 +228,9 @@ export default async function ({ mock, page, check, quiet, start }) {
   await quiet();
   check("the notice opens it again", await openPanel());
 
+  await page.ev(() => window.signinSockets.at(-1).end(1006));
+  check("a lost server is not Microsoft's silence", (await statusLine()) === "Reconnecting...");
+  await page.until(() => window.signinSockets.at(-1)?.readyState === 1);
   await page.ev(() => window.signinSockets.at(-1).end(4401));
   check("a refused socket points at the sign-in page", await page.ev(() => !document.querySelector(".signin-embed-fallback").hidden && document.querySelector(".signin-embed-detail").textContent.includes("Use the sign-in page")));
   await closePanel();

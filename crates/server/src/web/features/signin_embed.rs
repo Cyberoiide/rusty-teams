@@ -74,7 +74,9 @@ async fn save_email(State(state): State<Arc<WebState>>, body: Bytes) -> Response
     let Some(email) = body["email"].as_str().map(str::trim) else {
         return error(StatusCode::BAD_REQUEST, "email");
     };
-    let address = email.contains('@')
+    let address = email
+        .split_once('@')
+        .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty())
         && email.len() <= MAX_EMAIL_BYTES
         && !email.contains(|c: char| c.is_whitespace() || c.is_control());
     if !email.is_empty() && !address {
@@ -397,7 +399,13 @@ mod tests {
                 .contains("200")
         );
         assert_eq!(stored_email(&store).as_deref(), Some("ada@example.test"));
-        for bad in [r#"{"email":"ada"}"#, r#"{"email":"a b@c"}"#, r#"{}"#, "no"] {
+        for bad in [
+            r#"{"email":"ada"}"#,
+            r#"{"email":"ada@"}"#,
+            r#"{"email":"a b@c"}"#,
+            r#"{}"#,
+            "no",
+        ] {
             assert!(put(bad).await.0.contains("400"), "{bad}");
         }
         assert_eq!(stored_email(&store).as_deref(), Some("ada@example.test"));

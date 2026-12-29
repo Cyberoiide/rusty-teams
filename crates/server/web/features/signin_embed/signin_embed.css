@@ -98,9 +98,13 @@
     padding: 12px 12px 8px;
   }
 
-  .signin-embed,
-  .signin-embed-dialog .dialog-content {
+  .signin-embed {
     height: 100%;
+  }
+
+  /* The login needs what the keyboard leaves. */
+  .keyboard .signin-embed-detail {
+    display: none;
   }
 
   .signin-embed-stage {
