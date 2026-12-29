@@ -1,8 +1,8 @@
 // Signing in to Teams inside the app. The server first tries to sign in by itself; only when
 // Microsoft asks for the user does the panel show that login page and the number for the
 // Authenticator app, both sent over /signin/ws, which opens with the session cookie. It opens from
-// the notice in the list, never by itself. Frames are pictures of the Microsoft login and keys carry passwords:
-// nothing here is logged or kept, and what the hidden field gets leaves it at once.
+// the notice in the list, never by itself. Frames are pictures of the Microsoft login and keys carry
+// passwords: nothing here is logged or kept, and what the hidden field gets leaves it at once.
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
 import { handlers, live } from "../../registry.js";
