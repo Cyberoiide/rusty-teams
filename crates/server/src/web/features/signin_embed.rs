@@ -1,7 +1,8 @@
 //! Signing in to Teams from inside the web app. The sign-in socket of `crate::signin` also opens
 //! with the session cookie, from a page of an allowed origin. A lost sign-in is first repaired
 //! without anyone watching, by loading the login tab again: the broker's SSO cookie often signs
-//! it in.
+//! it in. A login that Microsoft refuses to renew is removed for that (`Session::
+//! forget_refused_sign_in`).
 //!
 //! Hooks of every feature are in `mod.rs`; crates/server/web/README.md shows them.
 
@@ -11,32 +12,43 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::http::header::ORIGIN;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
-use serde_json::json;
+use serde_json::{Value, json};
+use store::Store;
 use teams_core::BoxFuture;
 use tokio::time::Instant;
 
 use super::for_engines;
-use crate::web::api::json;
+use crate::web::api::{error, failed, json};
 use crate::web::{WebState, session};
 
 /// How often the background check looks at the sign-in.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 /// At most one silent repair in this time, whoever asked for it.
 const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// The same for a page that asks to sign in while no login is open: a repair wipes nothing typed,
+/// but a sign-in just done needs this long to load Teams.
+const RETRY_FOR_VIEWER: Duration = Duration::from_secs(90);
 /// How long a repair waits for Teams to be signed in again.
 const WAIT_FOR_SIGN_IN: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_secs(2);
+/// Store key of the address that Microsoft's sign-in opens with.
+const EMAIL_KEY: &str = "signin_email";
+/// The longest address mail allows.
+const MAX_EMAIL_BYTES: usize = 254;
 
 pub struct Feature;
 
 impl super::Feature for Feature {
     fn routes(&self) -> Router<Arc<WebState>> {
-        Router::new().route("/api/signin/status", get(status))
+        Router::new()
+            .route("/api/signin/status", get(status))
+            .route("/api/signin/email", get(email).put(save_email))
     }
 }
 
@@ -44,6 +56,34 @@ impl super::Feature for Feature {
 /// no sign-in socket.
 async fn status(State(state): State<Arc<WebState>>) -> Response {
     json(json!({ "available": !state.demo }))
+}
+
+/// The address that Microsoft's sign-in opens with, when one is set.
+pub fn stored_email(store: &Store) -> Option<String> {
+    let email = store.meta(EMAIL_KEY).ok().flatten();
+    email.filter(|email| !email.is_empty())
+}
+
+async fn email(State(state): State<Arc<WebState>>) -> Response {
+    json(json!({ "email": stored_email(&state.store).unwrap_or_default() }))
+}
+
+/// `PUT /api/signin/email` with `{"email": "..."}`; an empty one asks for the address again.
+async fn save_email(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let Some(email) = body["email"].as_str().map(str::trim) else {
+        return error(StatusCode::BAD_REQUEST, "email");
+    };
+    let address = email.contains('@')
+        && email.len() <= MAX_EMAIL_BYTES
+        && !email.contains(|c: char| c.is_whitespace() || c.is_control());
+    if !email.is_empty() && !address {
+        return error(StatusCode::BAD_REQUEST, "email");
+    }
+    match state.store.set_meta(EMAIL_KEY, email) {
+        Ok(()) => json(json!({ "email": email })),
+        Err(problem) => failed(problem),
+    }
 }
 
 /// The engine calls of this feature.
@@ -83,12 +123,18 @@ impl SignIn {
         self.repairing.load(Ordering::SeqCst)
     }
 
-    /// Takes the one repair of the next [`RETRY_EVERY`], when at most `viewers` pages watch. A
-    /// repair reloads the tab, which would wipe what a watching page has typed.
-    fn claim(&self, viewers: usize) -> bool {
+    /// The sign-in just moved on: the next repair waits from here.
+    pub fn tried(&self) {
+        *self.last_try() = Some(Instant::now());
+    }
+
+    /// Takes a repair when none ran for `every` and at most `viewers` pages watch. A repair
+    /// reloads the tab, which would wipe what a watching page has typed.
+    fn claim(&self, viewers: usize, every: Duration) -> bool {
         let mut last = self.last_try();
         if self.viewers.load(Ordering::SeqCst) > viewers
-            || last.is_some_and(|at| at.elapsed() < RETRY_EVERY)
+            || self.repairing()
+            || last.is_some_and(|at| at.elapsed() < every)
         {
             return false;
         }
@@ -133,7 +179,7 @@ where
         tokio::time::sleep(CHECK_EVERY).await;
         let out = !ready().await;
         // Out at two checks in a row: not a first start that is still signing in.
-        if out && was_out && sign_in.claim(0) {
+        if out && was_out && sign_in.claim(0, RETRY_EVERY) {
             repair(&sign_in, &ready, reload()).await;
         }
         was_out = out;
@@ -151,11 +197,15 @@ fn ready(browser: &browser::Browser) -> impl Fn() -> BoxFuture<'static, bool> + 
 fn reload(
     browser: &browser::Browser,
     teams: ::session::Session,
+    store: Arc<Store>,
 ) -> impl Fn() -> BoxFuture<'static, ()> + Send + 'static {
     let browser = browser.clone();
     move || {
         let (browser, teams) = (browser.clone(), teams.clone());
-        Box::pin(async move { crate::signin::reload_login(&browser, &teams).await })
+        let email = stored_email(&store);
+        Box::pin(async move {
+            crate::signin::reload_login(&browser, &teams, email.as_deref()).await;
+        })
     }
 }
 
@@ -164,20 +214,27 @@ pub fn boot(runtime: &Arc<crate::Runtime>, teams: ::session::Session) {
     let browser = &runtime.browser;
     let sign_in = runtime.web.ext::<SignIn>();
     let _ = sign_in.teams.set(teams.clone());
-    tokio::spawn(watch(sign_in, ready(browser), reload(browser, teams)));
+    let reload = reload(browser, teams, runtime.web.store.clone());
+    tokio::spawn(watch(sign_in, ready(browser), reload));
 }
 
-/// A page opened the sign-in while Teams is signed out: unless another page watches or a repair
-/// ran lately, try silently before the page shows the login.
-pub fn repair_for_viewer(runtime: &Arc<crate::Runtime>) {
+/// A page asks to sign in while Teams is signed out: unless a repair ran lately, try silently
+/// before it shows a login. With `login_open`, another page may be typing in it.
+pub fn repair_for_viewer(runtime: &Arc<crate::Runtime>, login_open: bool) {
     let sign_in = runtime.web.ext::<SignIn>();
     let Some(teams) = sign_in.teams.get().cloned() else {
         return;
     };
-    if !sign_in.claim(1) {
+    let (viewers, every) = if login_open {
+        (1, RETRY_EVERY)
+    } else {
+        (usize::MAX, RETRY_FOR_VIEWER)
+    };
+    if !sign_in.claim(viewers, every) {
         return;
     }
-    let (ready, reload) = (ready(&runtime.browser), reload(&runtime.browser, teams));
+    let ready = ready(&runtime.browser);
+    let reload = reload(&runtime.browser, teams, runtime.web.store.clone());
     tokio::spawn(async move { repair(&sign_in, &ready, reload()).await });
 }
 
@@ -323,6 +380,31 @@ mod tests {
         assert_eq!(status, json!({"available": false}));
     }
 
+    #[tokio::test]
+    async fn the_sign_in_address_is_kept_and_checked() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (addr, cookie) = testing::serve(testing::state_on(store.clone())).await;
+        let path = "/api/signin/email";
+        assert_eq!(
+            testing::get_json(addr, path, &cookie).await,
+            json!({"email": ""})
+        );
+        let put = |body: &'static str| testing::write(addr, "PUT", path, &cookie, body);
+        assert!(
+            put(r#"{"email":" ada@example.test "}"#)
+                .await
+                .0
+                .contains("200")
+        );
+        assert_eq!(stored_email(&store).as_deref(), Some("ada@example.test"));
+        for bad in [r#"{"email":"ada"}"#, r#"{"email":"a b@c"}"#, r#"{}"#, "no"] {
+            assert!(put(bad).await.0.contains("400"), "{bad}");
+        }
+        assert_eq!(stored_email(&store).as_deref(), Some("ada@example.test"));
+        assert!(put(r#"{"email":""}"#).await.0.contains("200"));
+        assert_eq!(stored_email(&store), None);
+    }
+
     /// A fake browser: how often Teams was loaded again, and whether it is signed in.
     #[derive(Default)]
     struct Fake {
@@ -398,14 +480,33 @@ mod tests {
         wait(RETRY_EVERY * 3).await;
         assert_eq!(fake.reloads.load(Ordering::SeqCst), 0);
         // The one watching page may start a repair before it shows the login; a second may not.
-        assert!(!sign_in.claim(0));
+        assert!(!sign_in.claim(0, RETRY_EVERY));
         let second = sign_in.join();
-        assert!(!sign_in.claim(1));
+        assert!(!sign_in.claim(1, RETRY_EVERY));
         drop(second);
-        assert!(!sign_in.claim(1), "a page that left counts as a try");
+        assert!(
+            !sign_in.claim(1, RETRY_EVERY),
+            "a page that left counts as a try"
+        );
         drop(viewer);
         wait(CHECK_EVERY * 2).await;
         assert_eq!(fake.reloads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_an_open_login_a_page_need_not_wait_ten_minutes() {
+        let sign_in = Arc::new(SignIn::default());
+        let _viewers = (sign_in.join(), sign_in.join());
+        // The background tries every ten minutes, so its last try is nearly always recent.
+        sign_in.tried();
+        wait(RETRY_FOR_VIEWER).await;
+        assert!(!sign_in.claim(1, RETRY_EVERY));
+        assert!(sign_in.claim(usize::MAX, RETRY_FOR_VIEWER));
+        wait(RETRY_FOR_VIEWER).await;
+        assert!(
+            !sign_in.claim(usize::MAX, RETRY_FOR_VIEWER),
+            "one repair at a time"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -415,11 +516,11 @@ mod tests {
         // A phone asleep while its user is in Authenticator, after a long look at the login.
         wait(Duration::from_secs(11 * 60)).await;
         drop(viewer);
-        assert!(!sign_in.claim(0));
-        assert!(!sign_in.claim(1));
+        assert!(!sign_in.claim(0, RETRY_EVERY));
+        assert!(!sign_in.claim(1, RETRY_EVERY));
         wait(RETRY_EVERY - Duration::from_secs(1)).await;
-        assert!(!sign_in.claim(0));
+        assert!(!sign_in.claim(0, RETRY_EVERY));
         wait(Duration::from_secs(1)).await;
-        assert!(sign_in.claim(0));
+        assert!(sign_in.claim(0, RETRY_EVERY));
     }
 }

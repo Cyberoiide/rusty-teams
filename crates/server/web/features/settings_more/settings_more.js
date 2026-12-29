@@ -125,6 +125,45 @@ function appearance() {
   return el("div", "settings-more-section", box, hint("Kept in this browser only."));
 }
 
+// The address that Microsoft's sign-in page opens with, saved once the box is left.
+function signIn() {
+  const box = el("input", "settings-more-select");
+  box.type = "email";
+  box.autocomplete = "email";
+  box.placeholder = "you@company.com";
+  box.disabled = true;
+  const problem = el("p", "settings-more-problem");
+  problem.setAttribute("role", "alert");
+  api("GET", "/api/signin/email").then(
+    ({ email }) => {
+      box.value = email;
+      box.disabled = false;
+    },
+    (error) => {
+      app.failed(error);
+      problem.textContent = "The address could not be read.";
+    },
+  );
+  box.addEventListener("change", () =>
+    guard(async () => {
+      problem.textContent = "";
+      try {
+        box.value = (await api("PUT", "/api/signin/email", { email: box.value })).email;
+      } catch (error) {
+        app.failed(error);
+        problem.textContent = error.code === "email" ? "Not saved: that is no email address." : "Not saved. Try again.";
+      }
+    }),
+  );
+  return el(
+    "div",
+    "settings-more-section",
+    el("div", "settings-more-rows", row("Email address", "Microsoft's sign-in page opens with it filled in", box)),
+    problem,
+    hint("Kept on this server and sent to Microsoft when you sign in."),
+  );
+}
+
 const DENSITY = [
   ["comfy", "Comfy"],
   ["compact", "Compact"],
@@ -257,6 +296,7 @@ function agents() {
 }
 
 section("appearance", 10, "Appearance", appearance);
+section("sign-in", 15, "Sign-in", signIn);
 section("chats", 20, "Chats", chats);
 section("organizations", 200, "Organizations", orgs);
 section("agents", 210, "Agents", agents);

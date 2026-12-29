@@ -1,15 +1,16 @@
-// Signing in to Teams inside the app: a panel shows the server's own login tab, streamed over
-// /signin/ws, which opens with the session cookie. Frames are pictures of the Microsoft login and
+// Signing in to Teams inside the app. The server first signs in by itself, which mostly works; only
+// when Microsoft asks for the user does the panel show that login page, streamed over /signin/ws,
+// which opens with the session cookie. It opens from the notice in the list, never by itself. Frames are pictures of the Microsoft login and
 // keys carry passwords: nothing here is logged or kept, and what the hidden field gets leaves it
 // at once.
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
-import { app, handlers, live } from "../../registry.js";
+import { handlers, live } from "../../registry.js";
 import { dialog } from "../../ui.js";
 
-const DISMISSED_KEY = "rt.signin-dismissed";
 const UNAUTHORIZED = 4401;
 const RECONNECT_MS = 2000;
+const SLOW_MS = 60_000;
 // The server drops longer text whole.
 const MAX_TEXT_BYTES = 4096;
 // A finger that moves less than this taps; further, it scrolls the login.
@@ -25,23 +26,6 @@ const BUTTONS = { 0: "left", 2: "right" };
 
 let panel = null;
 
-function setDismissed(dismissed) {
-  try {
-    if (dismissed) localStorage.setItem(DISMISSED_KEY, "1");
-    else localStorage.removeItem(DISMISSED_KEY);
-  } catch {
-    // Private mode: the panel opens again on the next load.
-  }
-}
-
-function dismissed() {
-  try {
-    return localStorage.getItem(DISMISSED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
 // False in demo mode, which has no browser to sign in with.
 async function available() {
   try {
@@ -53,12 +37,13 @@ async function available() {
 
 function openPanel() {
   if (panel) return;
-  const status = el("p", "signin-embed-status", "Connecting...");
-  status.setAttribute("role", "status");
+  const status = el("p", "signin-embed-status");
+  const detail = el("p", "signin-embed-detail");
+  const words = el("div", null, status, detail);
+  words.setAttribute("role", "status");
   const screen = el("img", "signin-embed-screen");
   screen.alt = "The sign-in page";
   screen.draggable = false;
-  screen.hidden = true;
   // A phone opens its keyboard only for a focused field; this one is never seen.
   const keys = el("input", "signin-embed-keys");
   keys.type = "text";
@@ -73,13 +58,43 @@ function openPanel() {
   fallback.href = "/signin";
   fallback.target = "_blank";
   fallback.rel = "noopener noreferrer";
-  const body = el("div", "signin-embed", status, stage, fallback);
+  fallback.hidden = true;
+  const body = el("div", "signin-embed", words, stage, fallback);
 
   let socket = null;
   let stopped = false;
-  let finished = false;
   let retry = null;
+  let slow = null;
   const sizes = new ResizeObserver(() => sendViewport());
+
+  function say(title, text = "") {
+    status.textContent = title;
+    detail.textContent = text;
+  }
+
+  // The server signs in by itself, or connects: there is no page to show.
+  function wait() {
+    if (stage.hidden && slow) return;
+    stage.hidden = true;
+    screen.removeAttribute("src");
+    say("Signing in...", "Asking Microsoft. If the server can do it on its own, you need to do nothing.");
+    clearTimeout(slow);
+    slow = setTimeout(() => {
+      say("Still signing in...", "Microsoft has not answered yet. The server keeps trying: you can close this and come back.");
+    }, SLOW_MS);
+  }
+
+  function showLogin(data) {
+    screen.src = `data:image/jpeg;base64,${data}`;
+    if (!stage.hidden) return;
+    clearTimeout(slow);
+    slow = null;
+    stage.hidden = false;
+    say(
+      "Microsoft asks you to sign in",
+      "This is Microsoft's own page. Click it and type your password. If it shows a number, enter that number in your Authenticator app.",
+    );
+  }
 
   // Ends the stream; `connect` starts it again.
   function pause() {
@@ -87,14 +102,13 @@ function openPanel() {
     const was = socket;
     socket = null;
     was?.close();
-    screen.hidden = true;
-    screen.removeAttribute("src");
-    status.textContent = "Connecting...";
+    wait();
   }
 
   function stop() {
     stopped = true;
     pause();
+    clearTimeout(slow);
     sizes.disconnect();
     document.removeEventListener("visibilitychange", onVisibility);
   }
@@ -115,15 +129,11 @@ function openPanel() {
     onClose() {
       stop();
       panel = null;
-      // Stays closed until the next sign-out; the notice in the list remains.
-      if (!finished) setDismissed(true);
     },
   });
   body.closest("dialog")?.classList.add("signin-embed-dialog");
   panel = {
     finish() {
-      finished = true;
-      setDismissed(false);
       shown.close();
       location.reload();
     },
@@ -152,6 +162,7 @@ function openPanel() {
 
   // The server draws the login at the size of a narrow page, so Microsoft serves its phone layout.
   function sendViewport() {
+    if (stage.hidden) return;
     send({ type: "viewport", width: stage.clientWidth, height: stage.clientHeight });
   }
 
@@ -165,28 +176,23 @@ function openPanel() {
       if (socket !== ws) return;
       const message = JSON.parse(event.data);
       if (message.type === "frame") {
-        screen.src = `data:image/jpeg;base64,${message.data}`;
-        screen.hidden = false;
-        status.textContent = "Sign in below";
+        showLogin(message.data);
       } else if (message.type === "status") {
         if (message.signed_in) return panel?.finish();
-        if (message.repairing) {
-          screen.hidden = true;
-          status.textContent = "Signing in";
-        } else if (screen.hidden) status.textContent = "Connecting...";
+        if (message.repairing) wait();
       }
     };
     ws.onclose = (event) => {
       if (socket !== ws) return;
       socket = null;
-      screen.hidden = true;
-      screen.removeAttribute("src");
       if (stopped) return;
+      wait();
       if (event.code === UNAUTHORIZED) {
-        status.textContent = "This page cannot open the sign-in here. Use the sign-in page.";
+        clearTimeout(slow);
+        say("This page cannot open the sign-in here", "Use the sign-in page.");
+        fallback.hidden = false;
         return;
       }
-      status.textContent = "Reconnecting...";
       retry = setTimeout(connect, RECONNECT_MS);
     };
   }
@@ -296,12 +302,14 @@ function openPanel() {
     sendText(event.clipboardData.getData("text"));
   });
 
+  wait();
   available().then((yes) => {
     if (stopped) return;
     if (!yes) {
       stage.replaceChildren(el("div", "signin-embed-placeholder", "The server's sign-in page shows here."));
-      status.textContent = "Signing in is not available in demo mode.";
-      fallback.hidden = true;
+      stage.hidden = false;
+      clearTimeout(slow);
+      say("Signing in is not available in demo mode.");
       return;
     }
     sizes.observe(stage);
@@ -310,28 +318,12 @@ function openPanel() {
   });
 }
 
-// Opens the panel by itself, on a sign-out seen by a page someone looks at.
-async function offer() {
-  if (panel || dismissed() || document.visibilityState !== "visible" || !(await available())) return;
-  if (!panel && app.teamsSignedIn?.() === false) openPanel();
-}
-
 handlers.signIn = () => openPanel();
 
 live.push({
   id: "signin-embed",
   type: "status",
   async handle({ data }) {
-    if (data.teams_signed_in) {
-      setDismissed(false);
-      panel?.finish();
-      return;
-    }
-    offer();
+    if (data.teams_signed_in) panel?.finish();
   },
-});
-
-// Signed out while in the background: offered once it is looked at.
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && app.teamsSignedIn?.() === false) offer();
 });

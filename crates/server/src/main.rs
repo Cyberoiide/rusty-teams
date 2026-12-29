@@ -322,6 +322,10 @@ async fn run(arguments: Arguments) -> Result<(), String> {
             .map_err(|error| format!("no browser: {error}"))?;
     require_pipe(&config)?;
     let browser = browser::Browser::new(config);
+    browser.set_login_hint({
+        let store = store.clone();
+        move || web::features::signin_embed::stored_email(&store)
+    });
     browser
         .ensure_running()
         .await

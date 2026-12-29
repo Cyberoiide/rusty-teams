@@ -1,37 +1,42 @@
-/* The sign-in panel: big enough on a desktop to read the login, the whole screen on a phone. */
+/* The sign-in panel: small while the server signs in by itself, then as big as Microsoft's own
+   sign-in window; the whole screen on a phone. */
 .signin-embed-dialog {
-  width: min(1040px, calc(100vw - 32px));
-  height: min(860px, calc(100vh - 32px));
-}
-
-.signin-embed-dialog .dialog-content {
-  height: 100%;
+  width: min(600px, calc(100vw - 32px));
 }
 
 .signin-embed {
-  height: 100%;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
 .signin-embed-status {
-  flex: none;
   margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.signin-embed-detail {
+  margin: 4px 0 0;
   font-size: 13px;
+  line-height: 1.45;
   color: var(--text-soft);
 }
 
 .signin-embed-stage {
   position: relative;
-  flex: 1;
-  min-height: 0;
+  flex: none;
+  height: min(620px, calc(100vh - 200px));
   display: flex;
   align-items: flex-start;
   justify-content: center;
   overflow: hidden;
   border-radius: 8px;
   background: var(--background);
+}
+
+.signin-embed-stage[hidden] {
+  display: none;
 }
 
 .signin-embed-screen {
@@ -93,7 +98,15 @@
     padding: 12px 12px 8px;
   }
 
+  .signin-embed,
+  .signin-embed-dialog .dialog-content {
+    height: 100%;
+  }
+
   .signin-embed-stage {
+    flex: 1;
+    height: auto;
+    min-height: 0;
     border-radius: 0;
     margin: 0 -12px;
   }

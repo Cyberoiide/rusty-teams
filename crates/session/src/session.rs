@@ -23,6 +23,8 @@ pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:9222";
 pub const PERSONAL_SESSION_WITHDRAWN: &str =
     "the personal session no longer matches the expected account";
 pub const UNSEAL_SCRIPT: &str = include_str!("../assets/unseal.js");
+/// Page script: whether Microsoft's sign-in host can be reached, as `signInHostAnswers` in `fetch.js`.
+const SIGN_IN_HOST_ANSWERS: &str = "fetch('https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration', {mode: 'no-cors', cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(5000)}).then(() => true, () => false)";
 /// Page function: true when Teams web asks the active account to sign in again.
 pub const ASKS_FOR_SIGN_IN_SCRIPT: &str = include_str!("../assets/asks_for_sign_in.js");
 pub(crate) static FETCH_SCRIPT: LazyLock<String> = LazyLock::new(|| {
@@ -828,13 +830,23 @@ impl Session {
 
     /// Like [`Session::forget_dead_sign_in`], for a login that Microsoft refuses to renew right
     /// now. A login that renews, or that cannot be checked (no network), is never touched.
-    pub async fn forget_refused_sign_in(&self) -> Result<bool> {
+    /// `login_hint` is the address the Microsoft sign-in opens with.
+    pub async fn forget_refused_sign_in(&self, login_hint: Option<&str>) -> Result<bool> {
         // Forced: a token that is still valid does not say whether the login can be renewed.
         let scope = Scope::new(crate::IC3, "Teams.AccessAsUser.All");
         match self.access_token(App::Teams, &scope, true).await {
             Err(error) if error.refresh_refused() => {
-                self.forget_sign_in(&crate::forget_sign_in::forget_refused_sign_in_script())
-                    .await
+                // Offline for a day, the page finds every refresh token expired and asks nobody.
+                let answers = self
+                    .evaluate_in_allowing(App::Teams, SIGN_IN_HOST_ANSWERS, Duration::ZERO, false)
+                    .await?;
+                if answers != Some(Value::Bool(true)) {
+                    return Ok(false);
+                }
+                self.forget_sign_in(&crate::forget_sign_in::forget_refused_sign_in_script(
+                    login_hint,
+                ))
+                .await
             }
             Err(error) => Err(error),
             Ok(_) => Ok(false),
@@ -1519,15 +1531,31 @@ mod tests {
                 "refreshError": "invalid_grant: AADSTS70043: The refresh token has expired"
             }),
             json!(true),
+            json!(true),
         ]);
         let session = native_session(tab.clone()).await;
-        assert!(session.forget_refused_sign_in().await.unwrap());
+        assert!(session.forget_refused_sign_in(None).await.unwrap());
         let ran = tab.expressions();
-        assert_eq!(ran.len(), 2);
+        assert_eq!(ran.len(), 3);
         assert!(forced_in(&ran[0]), "a token still valid says nothing here");
-        assert!(ran[1].contains("removeItem") && ran[1].contains("location.replace"));
+        assert!(ran[2].contains("removeItem") && ran[2].contains("location.replace"));
         // Teams web itself need not have noticed: its cached chats look signed in.
-        assert!(!ran[1].contains("UserAuthState"));
+        assert!(!ran[2].contains("UserAuthState"));
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_is_kept_while_the_sign_in_host_does_not_answer() {
+        let tab = ScriptedTab::answering(vec![
+            json!({
+                "noToken": true,
+                "refreshError": "interaction_required: all refresh tokens expired"
+            }),
+            json!(false),
+            json!(true),
+        ]);
+        let session = native_session(tab.clone()).await;
+        assert!(!session.forget_refused_sign_in(None).await.unwrap());
+        assert_eq!(tab.expressions().len(), 2, "nothing is removed");
     }
 
     #[tokio::test]
@@ -1540,7 +1568,7 @@ mod tests {
         ] {
             let tab = ScriptedTab::answering(vec![answer.clone(), json!(true)]);
             let session = native_session(tab.clone()).await;
-            let removed = session.forget_refused_sign_in().await;
+            let removed = session.forget_refused_sign_in(None).await;
             assert!(!matches!(removed, Ok(true)), "{answer}");
             assert_eq!(tab.expressions().len(), 1, "{answer}");
         }
