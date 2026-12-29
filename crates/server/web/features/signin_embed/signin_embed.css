@@ -23,6 +23,18 @@
   color: var(--text-soft);
 }
 
+.signin-embed-number {
+  margin: 8px 0 4px;
+  font-size: 56px;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+}
+
+.signin-embed-number[hidden] {
+  display: none;
+}
+
 .signin-embed-stage {
   position: relative;
   flex: none;

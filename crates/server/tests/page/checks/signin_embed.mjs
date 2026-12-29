@@ -103,10 +103,20 @@ export default async function ({ mock, page, check, quiet, start }) {
   const [viewport] = await take();
   check("it tells the size it has", viewport?.type === "viewport" && viewport.width > 500 && viewport.width < 700 && viewport.height > 300, viewport);
 
+  const number = () => page.ev(() => {
+    const node = document.querySelector(".signin-embed-number");
+    return node.hidden ? null : node.textContent;
+  });
+  await tell({ type: "status", signed_in: false, repairing: false, number: "42" });
+  check("the number for the Authenticator app is shown", (await number()) === "42" && (await statusLine()) === "Enter this number in your Authenticator app");
+  await tell({ type: "status", signed_in: false, repairing: false, number: null });
+  check("and goes once it is over", (await number()) === null && (await statusLine()) === "Microsoft asks you to sign in");
+  await tell({ type: "status", signed_in: false, repairing: false, number: "17" });
+
   await tell({ type: "status", signed_in: false, repairing: true });
   check(
     "once the login is over, its picture goes",
-    (await statusLine()) === "Signing in..." && !(await stageShown()) && (await page.ev(() => !document.querySelector(".signin-embed-screen").hasAttribute("src"))),
+    (await statusLine()) === "Signing in..." && !(await stageShown()) && (await number()) === null && (await page.ev(() => !document.querySelector(".signin-embed-screen").hasAttribute("src"))),
   );
   await tell({ type: "frame", data: frame });
   await page.until(() => document.querySelector(".signin-embed-screen").naturalWidth === 400 && window.signinSockets.at(-1).sent.length > 0);

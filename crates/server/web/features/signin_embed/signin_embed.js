@@ -1,8 +1,8 @@
 // Signing in to Teams inside the app. The server first tries to sign in by itself; only when
 // Microsoft asks for the user does the panel show that login page, streamed over /signin/ws, which
-// opens with the session cookie. It opens from the notice in the list, never by itself. Frames are pictures of the Microsoft login and
-// keys carry passwords: nothing here is logged or kept, and what the hidden field gets leaves it
-// at once.
+// opens with the session cookie, and the number for the Authenticator app. It opens from the notice
+// in the list, never by itself. Frames are pictures of the Microsoft login and keys carry passwords:
+// nothing here is logged or kept, and what the hidden field gets leaves it at once.
 import { api } from "../../api.js";
 import { el } from "../../dom.js";
 import { handlers, live } from "../../registry.js";
@@ -39,7 +39,9 @@ function openPanel() {
   if (panel) return;
   const status = el("p", "signin-embed-status");
   const detail = el("p", "signin-embed-detail");
-  const words = el("div", null, status, detail);
+  const number = el("p", "signin-embed-number");
+  number.hidden = true;
+  const words = el("div", null, status, detail, number);
   words.setAttribute("role", "status");
   const screen = el("img", "signin-embed-screen");
   screen.alt = "The sign-in page";
@@ -77,6 +79,27 @@ function openPanel() {
     slow = null;
     stage.hidden = true;
     screen.removeAttribute("src");
+    showNumber("");
+  }
+
+  // What the login page on the screen asks for.
+  function describe() {
+    if (stage.hidden) return;
+    if (number.textContent) {
+      say("Enter this number in your Authenticator app", "Microsoft has sent a request to your phone.");
+      return;
+    }
+    say(
+      "Microsoft asks you to sign in",
+      "This is the sign-in page of Microsoft or your organization. If it offers your Authenticator app, the request goes to your phone by itself. Otherwise click or tap the page and type your password.",
+    );
+  }
+
+  function showNumber(text) {
+    if (number.textContent === text) return;
+    number.textContent = text;
+    number.hidden = !text;
+    describe();
   }
 
   // The server signs in by itself: there is no page to show.
@@ -95,10 +118,7 @@ function openPanel() {
     clearTimeout(slow);
     slow = null;
     stage.hidden = false;
-    say(
-      "Microsoft asks you to sign in",
-      "This is the sign-in page of Microsoft or your organization. Click or tap it and type your password. If it shows a number, enter that number in your Authenticator app.",
-    );
+    describe();
   }
 
   // Ends the stream; `connect` starts it again.
@@ -186,6 +206,7 @@ function openPanel() {
       } else if (message.type === "status") {
         if (message.signed_in) return panel?.finish();
         if (message.repairing) wait();
+        else showNumber(message.number || "");
       }
     };
     ws.onclose = (event) => {

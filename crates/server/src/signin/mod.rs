@@ -26,6 +26,9 @@ use input::{ClientMessage, cdp_command, device_metrics};
 
 const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = include_str!("signin.js");
+/// Run in the login tab while someone watches it.
+const AUTHENTICATOR: &str = include_str!("authenticator.js");
+const MICROSOFT_LOGIN: &str = "https://login.microsoftonline.com";
 // It drives a remote browser: no other site may frame it.
 const CSP: &str = "default-src 'self'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -139,7 +142,7 @@ async fn serve(mut socket: WebSocket, runtime: Arc<Runtime>, by_cookie: bool) {
         let login = listed.unwrap_or_default();
         // Without a login to show, the page says that the sign-in runs by itself.
         let by_itself = !signed_in && login.is_none();
-        if send(&mut socket, status_message(signed_in, by_itself))
+        if send(&mut socket, status_message(signed_in, by_itself, None))
             .await
             .is_err()
         {
@@ -433,7 +436,8 @@ impl Cast<'_> {
                 }
                 _ = ticker.tick() => {
                     let signed_in = browser.teams_sign_in_ready().await;
-                    if send(socket, status_message(signed_in, false)).await.is_err() {
+                    let number = authenticator_number(pipe, session).await;
+                    if send(socket, status_message(signed_in, false, number.as_deref())).await.is_err() {
                         return false;
                     }
                     // A failed tab listing is no reason to restart: a closed tab ends `events`.
@@ -447,6 +451,15 @@ impl Cast<'_> {
             }
         }
     }
+}
+
+/// Takes the login on to the Authenticator app where Microsoft offers it, and gives the number to
+/// enter there once it is shown.
+async fn authenticator_number(pipe: &PipeConnection, session: &str) -> Option<String> {
+    let expression = format!("{AUTHENTICATOR}({})", json!(MICROSOFT_LOGIN));
+    let params = json!({ "expression": expression, "returnByValue": true });
+    let answer = call(pipe, "Runtime.evaluate", params, Some(session)).await?;
+    Some(answer.pointer("/result/value")?.as_str()?.to_owned())
 }
 
 /// `method` on the browser, or on the tab of `session`; `None` when it failed or timed out.
@@ -475,9 +488,11 @@ async fn bounded<E>(send: impl std::future::Future<Output = Result<(), E>>) -> R
     }
 }
 
-/// `repairing`: there is no login to show, the sign-in runs by itself.
-fn status_message(signed_in: bool, repairing: bool) -> String {
-    json!({"type": "status", "signed_in": signed_in, "repairing": repairing}).to_string()
+/// `repairing`: there is no login to show, the sign-in runs by itself. `number`: to be entered in
+/// the Authenticator app.
+fn status_message(signed_in: bool, repairing: bool, number: Option<&str>) -> String {
+    json!({"type": "status", "signed_in": signed_in, "repairing": repairing, "number": number})
+        .to_string()
 }
 
 struct Frame {
@@ -666,8 +681,8 @@ mod tests {
     #[test]
     fn status_names_sign_in() {
         assert_eq!(
-            serde_json::from_str::<Value>(&status_message(true, false)).unwrap(),
-            json!({"type": "status", "signed_in": true, "repairing": false})
+            serde_json::from_str::<Value>(&status_message(true, false, None)).unwrap(),
+            json!({"type": "status", "signed_in": true, "repairing": false, "number": null})
         );
     }
 
