@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -56,6 +56,8 @@ pub struct SignIn {
     viewers: AtomicUsize,
     repairing: AtomicBool,
     last_try: Mutex<Option<Instant>>,
+    /// Set at [`boot`]: it asks Microsoft whether the login still renews.
+    teams: OnceLock<::session::Session>,
 }
 
 /// A page connected to the sign-in socket; it leaves when dropped.
@@ -146,32 +148,36 @@ fn ready(browser: &browser::Browser) -> impl Fn() -> BoxFuture<'static, bool> + 
     }
 }
 
-fn reload(browser: &browser::Browser) -> impl Fn() -> BoxFuture<'static, ()> + Send + 'static {
+fn reload(
+    browser: &browser::Browser,
+    teams: ::session::Session,
+) -> impl Fn() -> BoxFuture<'static, ()> + Send + 'static {
     let browser = browser.clone();
     move || {
-        let browser = browser.clone();
-        Box::pin(async move { crate::signin::reload_login(&browser).await })
+        let (browser, teams) = (browser.clone(), teams.clone());
+        Box::pin(async move { crate::signin::reload_login(&browser, &teams).await })
     }
 }
 
 /// Called once when the server starts, before anyone signed in, and never in demo mode.
-pub fn boot(runtime: &Arc<crate::Runtime>) {
+pub fn boot(runtime: &Arc<crate::Runtime>, teams: ::session::Session) {
     let browser = &runtime.browser;
-    tokio::spawn(watch(
-        runtime.web.ext::<SignIn>(),
-        ready(browser),
-        reload(browser),
-    ));
+    let sign_in = runtime.web.ext::<SignIn>();
+    let _ = sign_in.teams.set(teams.clone());
+    tokio::spawn(watch(sign_in, ready(browser), reload(browser, teams)));
 }
 
 /// A page opened the sign-in while Teams is signed out: unless another page watches or a repair
 /// ran lately, try silently before the page shows the login.
 pub fn repair_for_viewer(runtime: &Arc<crate::Runtime>) {
     let sign_in = runtime.web.ext::<SignIn>();
+    let Some(teams) = sign_in.teams.get().cloned() else {
+        return;
+    };
     if !sign_in.claim(1) {
         return;
     }
-    let (ready, reload) = (ready(&runtime.browser), reload(&runtime.browser));
+    let (ready, reload) = (ready(&runtime.browser), reload(&runtime.browser, teams));
     tokio::spawn(async move { repair(&sign_in, &ready, reload()).await });
 }
 

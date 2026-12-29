@@ -16,12 +16,22 @@ pub enum AfterForget {
 }
 
 pub fn forget_sign_in_script(after: AfterForget) -> String {
+    script(crate::ASKS_FOR_SIGN_IN_SCRIPT, after)
+}
+
+/// The same removal without asking Teams web, for a login that Microsoft refused to renew: Teams
+/// can stay on its cached chats without noticing.
+pub(crate) fn forget_refused_sign_in_script() -> String {
+    script("() => true", AfterForget::Teams)
+}
+
+fn script(asks: &str, after: AfterForget) -> String {
     let next = match after {
         AfterForget::Blank => "'about:blank'",
         AfterForget::Teams => "location.origin + '/'",
     };
     SCRIPT
-        .replace("__ASKS_FOR_SIGN_IN__", crate::ASKS_FOR_SIGN_IN_SCRIPT)
+        .replace("__ASKS_FOR_SIGN_IN__", asks)
         .replace("__NEXT__", next)
 }
 

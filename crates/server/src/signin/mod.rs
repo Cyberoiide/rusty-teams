@@ -17,6 +17,7 @@ use axum::routing::get;
 use base64::Engine as _;
 use browser::{Browser, PipeConnection};
 use serde_json::{Value, json};
+use session::Session;
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Runtime;
@@ -32,6 +33,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const UNAUTHORIZED: u16 = 4401;
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long asking Microsoft whether the login still renews may take.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A client that takes no message for this long (asleep, half-open TCP) counts as gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -201,11 +204,28 @@ pub fn reload_plan(tabs: &[browser::Tab]) -> Reload<'_> {
     }
 }
 
-/// Loads the login again for a silent sign-in, by [`reload_plan`].
-pub async fn reload_login(browser: &Browser) {
+/// Loads the login again for a silent sign-in, by [`reload_plan`]. A login that Microsoft refuses
+/// to renew is removed first: with it Teams only loads its cached chats again, which look signed
+/// in, and never opens the Microsoft sign-in.
+pub async fn reload_login(browser: &Browser, session: &Session) {
     let Ok(tabs) = browser.tabs().await else {
         return;
     };
+    // An open login page may be half filled in.
+    if !tabs.iter().any(|tab| tab.login) {
+        match tokio::time::timeout(REFUSAL_TIMEOUT, session.forget_refused_sign_in()).await {
+            Ok(Ok(true)) => {
+                log::info!("Microsoft refuses to renew the Teams login: removed it");
+                return;
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => log::info!(
+                "Teams login not checked: {}",
+                crate::loggable_session(&error)
+            ),
+            Err(_) => log::info!("Teams login not checked: no answer in time"),
+        }
+    }
     match reload_plan(&tabs) {
         Reload::Tab(target) => {
             // No pipe: teams-server refuses to start without one (`require_pipe`), nothing to try.

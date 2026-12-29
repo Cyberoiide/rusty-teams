@@ -38,7 +38,7 @@ fn decorate(&self, state: &Arc<WebState>, record: &MessageRecord, message: &mut 
 - **Tell the page**: `state.changes.send(Change::Chat(id))`, `Change::List`, or `Change::Event { kind: "typing", data: json!({...}) }` for your `live` handler. No message text in it.
 - **Demo chats** are older than 3000 minutes. `add_chat` gives its messages; change them and store them again with `demo::save_messages`.
 - **Tests**: `web/testing.rs` has `start_demo()`, `start_live(&fake, config)`, `get_json`, `write`.
-- Only for the sign-in: `signin_embed::boot(&runtime)` runs at server start, `runtime.web` is the `WebState`. The cookie check is still inside `require_session` of `web/session.rs`.
+- Only for the sign-in: `signin_embed::boot(&runtime, session)` runs at server start, `runtime.web` is the `WebState`. The cookie check is still inside `require_session` of `web/session.rs`.
 
 ## Page
 
